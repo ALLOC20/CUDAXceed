@@ -2275,7 +2275,9 @@ void test_universal_rope_templates_and_think_parser() {
 
 void write_minimal_gguf(const std::filesystem::path& path,
                         const std::vector<std::pair<std::string, float>>& f32_kvs,
-                        const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>>& tensors) {
+                        const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>>& tensors,
+                        const std::string& arch = {},
+                        const std::vector<std::pair<std::string, uint32_t>>& u32_kvs = {}) {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   AXD_EXPECT(static_cast<bool>(out), "write_minimal_gguf opens temp file");
   auto w32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
@@ -2288,7 +2290,17 @@ void write_minimal_gguf(const std::filesystem::path& path,
   out.write("GGUF", 4);
   w32(3u);  // GGUF v3
   w64(static_cast<uint64_t>(tensors.size()));
-  w64(static_cast<uint64_t>(f32_kvs.size()));
+  w64(static_cast<uint64_t>(f32_kvs.size() + u32_kvs.size() + !arch.empty()));
+  if (!arch.empty()) {
+    wstr("general.architecture");
+    w32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+    wstr(arch);
+  }
+  for (const auto& [k, v] : u32_kvs) {
+    wstr(k);
+    w32(static_cast<uint32_t>(vx::gguf::ValueType::U32));
+    w32(v);
+  }
   for (const auto& [k, v] : f32_kvs) {
     wstr(k);
     w32(static_cast<uint32_t>(vx::gguf::ValueType::F32));
@@ -2315,6 +2327,37 @@ void write_minimal_gguf(const std::filesystem::path& path,
     const uint64_t tpad = ((nbytes + 31ull) & ~31ull) - nbytes;
     for (uint64_t i = 0; i < tpad; ++i) out.put('\0');
   }
+}
+
+void test_muse_gguf_rope() {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("axd_muse_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+  std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>> tensors;
+  tensors.emplace_back("token_embd.weight", std::vector<uint64_t>{32, 32}, std::vector<float>(1024));
+  tensors.emplace_back("output_norm.weight", std::vector<uint64_t>{32}, std::vector<float>(32));
+  for (int l = 0; l < 4; ++l) {
+    const auto prefix = "blk." + std::to_string(l) + ".";
+    for (auto name : {"attn_norm", "ffn_norm"})
+      tensors.emplace_back(prefix + name + ".weight", std::vector<uint64_t>{32}, std::vector<float>(32));
+    for (auto name : {"attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"})
+      tensors.emplace_back(prefix + name + ".weight", std::vector<uint64_t>{32, 32}, std::vector<float>(1024));
+  }
+  auto load = [&](const std::string& arch, bool override_neox = false) {
+    std::vector<std::pair<std::string, uint32_t>> kvs = {
+        {arch + ".block_count", 4}, {arch + ".embedding_length", 32}, {arch + ".attention.head_count", 1}};
+    if (override_neox) kvs.emplace_back(arch + ".rope.is_neox", 1);
+    write_minimal_gguf(path, {{arch + ".rope.freq_base", 500000.f}, {arch + ".rope.freq_base_swa", 12345.f}},
+                       tensors, arch, kvs);
+    auto mf = vx::gguf::ModelFiles::open(path);
+    return axd::model::bind_dense_gguf(mf).spec;
+  };
+  const auto spec = load("muse-glimmer");
+  AXD_EXPECT(!spec.rope_neox, "community Muse uses adjacent RoPE pairs");
+  AXD_EXPECT(spec.layers[0].rope_base == 12345.f && spec.layers[0].rope_dim == 32, "Muse SWA frequency");
+  AXD_EXPECT(spec.layers[3].rope_dim == 0, "Muse global layers use NoPE despite scalar frequency");
+  AXD_EXPECT(load("muse-glimmer", true).rope_neox, "explicit RoPE layout takes precedence");
+  AXD_EXPECT(load("muse_glimmer").rope_neox, "native Muse retains split-half RoPE");
+  std::filesystem::remove(path);
 }
 
 void test_v070_commercial_features() {
@@ -4862,6 +4905,7 @@ int main() {
     test_dense_multimodel_rope_and_presets();
     test_universal_ggml_kquant_dequant();
     test_universal_rope_templates_and_think_parser();
+    test_muse_gguf_rope();
     test_v070_commercial_features();
     test_v040_usability_suite();
     test_engram_adapter_vxeg_and_tree_gather();
