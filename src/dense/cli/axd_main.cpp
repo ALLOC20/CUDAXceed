@@ -786,6 +786,7 @@ struct DenseServeParsedArgs {
   double geglu_skip = 0.0;
   double dma_ratio = -1.0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
+  bool vram_margin_explicit = false;
   bool kv_q8 = true;
   bool kv_fp4 = false;
   std::vector<std::string> lora_specs;
@@ -1153,6 +1154,7 @@ DenseServeParsedArgs parse_dense_serve_cli_args(int argc,
     else if (a == "--dma-ratio") out.dma_ratio = axd::cli::parse_strict_double_flag(next(), "--dma-ratio");
     else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
       out.vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
+      out.vram_margin_explicit = true;
     }
     else if (parse_dense_bool_arg(a, "--kv-q8", bval)) {
       if (bval) { explicit_kv_norm = "i8"; explicit_kv_raw = "kv-q8"; kv_from_cli = true; }
@@ -1574,6 +1576,7 @@ int cmd_plan(int argc, char** argv) {
     else if (a == "--dma-ratio") popts.dma_share_override = axd::cli::parse_strict_double_flag(next(), "--dma-ratio");
     else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
       popts.wddm_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
+      popts.vram_margin_explicit = true;
     }
     else if (!a.empty() && a[0] != '-' && !cli_positional_model_seen) { model_path = std::string(a); cli_positional_model_seen = true; }
     else {
@@ -2556,6 +2559,7 @@ int cmd_run(int argc, char** argv) {
   double geglu_skip = 0.0;
   double dma_ratio = -1.0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
+  bool vram_margin_explicit = false;
   float relax_r = 0.0f;        // Default 100% strict lossless
   float relax_r_prose = 0.0f;  // Default 100% strict lossless
   bool no_relax = false;
@@ -2712,6 +2716,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--dma-ratio") dma_ratio = axd::cli::parse_strict_double_flag(next(), "--dma-ratio");
     else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
       vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
+      vram_margin_explicit = true;
     }
     else if (parse_dense_bool_arg(a, "--kv-q8", bval)) { if (bval) { kv_q8 = true; kv_fp4 = false; } }
     else if (parse_dense_bool_arg(a, "--kv-f16", bval)) { if (bval) { kv_q8 = false; kv_fp4 = false; } }
@@ -2868,6 +2873,7 @@ int cmd_run(int argc, char** argv) {
   popts.lora_vram_bytes += engram_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
+  popts.vram_margin_explicit = vram_margin_explicit;
   popts.cpu_geglu_skip_ratio = geglu_skip;
   popts.dma_share_override = dma_ratio;
   popts.enforce_host_ram_preflight = true;
@@ -3377,6 +3383,7 @@ struct DenseServeLoadParams {
   double geglu_skip = 0.0;
   double dma_ratio = -1.0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
+  bool vram_margin_explicit = false;
   bool kv_q8 = true;
   bool kv_fp4 = false;
   std::vector<std::string> lora_specs;
@@ -3480,6 +3487,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   popts.lora_vram_bytes += engram_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = lp.vram_margin_bytes;
+  popts.vram_margin_explicit = lp.vram_margin_explicit;
   popts.cpu_geglu_skip_ratio = lp.geglu_skip;
   popts.dma_share_override = lp.dma_ratio;
   popts.enforce_host_ram_preflight = true;
@@ -3710,6 +3718,7 @@ int cmd_serve(int argc, char** argv) {
   lp.geglu_skip = parsed.geglu_skip;
   lp.dma_ratio = parsed.dma_ratio;
   lp.vram_margin_bytes = parsed.vram_margin_bytes;
+  lp.vram_margin_explicit = parsed.vram_margin_explicit;
   lp.kv_q8 = parsed.kv_q8;
   lp.kv_fp4 = parsed.kv_fp4;
   lp.lora_specs = std::move(parsed.lora_specs);

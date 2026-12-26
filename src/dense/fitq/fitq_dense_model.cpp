@@ -621,10 +621,6 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
     vx::fail("bind_dense_fitq2: '{}' is a standalone DFlash drafter checkpoint, not a Dense LM",
              vx::platform::path_to_utf8(path));
   }
-  if (!fm.names().experts.empty()) {
-    vx::fail("bind_dense_fitq2: '{}' is an MoE FITQ 2.0 model (meta.names.experts='{}')",
-             vx::platform::path_to_utf8(path), fm.names().experts);
-  }
 
   nlohmann::json root_cfg;
   const std::filesystem::path cfg_path = fm.folder() / "config.json";
@@ -662,8 +658,15 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
       vx::fail("bind_dense_fitq2: '{}' has MoE model_type '{}'", vx::platform::path_to_utf8(path), mt);
     }
   }
+  const std::string exp_key = fm.names().experts;
   for (const auto& rec : fm.records()) {
-    if (rec.name.find(".experts.") != std::string::npos ||
+    const bool matches_named_experts =
+        !exp_key.empty() &&
+        (rec.name.find("." + exp_key + ".") != std::string::npos ||
+         rec.name.find("." + exp_key + "_") != std::string::npos ||
+         rec.name.rfind(exp_key + ".", 0) == 0);
+    if (matches_named_experts ||
+        rec.name.find(".experts.") != std::string::npos ||
         rec.name.find("ffn_gate_exps") != std::string::npos ||
         rec.name.find(".moe.") != std::string::npos) {
       vx::fail("bind_dense_fitq2: '{}' contains MoE tensor '{}'", vx::platform::path_to_utf8(path), rec.name);
@@ -713,6 +716,21 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
         }
       }
     } catch (...) {
+    }
+  }
+  if (s.chat_template_hint == axd::model::ChatTemplateKind::Auto) {
+    const std::filesystem::path jinja_path = fm.folder() / "chat_template.jinja";
+    if (std::filesystem::exists(jinja_path)) {
+      try {
+        std::ifstream in(jinja_path, std::ios::binary);
+        if (in) {
+          std::string tmpl((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+          if (!tmpl.empty()) {
+            s.chat_template_hint = axd::model::detect_chat_template_from_jinja(tmpl);
+          }
+        }
+      } catch (...) {
+      }
     }
   }
   auto append_eos_ids = [&](const nlohmann::json& j) {

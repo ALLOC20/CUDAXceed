@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -688,6 +689,18 @@ struct Fitq2DenseFfnCpuPool::Impl {
   bool busy = false;
   uint64_t gen = 0;
 
+  // Persistent inner worker pool (avoids spawning/joining OS threads 3x per layer = 156x per token!)
+  std::mutex work_mtx;
+  std::condition_variable work_cv_go;
+  std::condition_variable work_cv_done;
+  bool work_stop = false;
+  uint64_t work_gen = 0;
+  int work_remaining = 0;
+  int work_total_tiles = 0;
+  int work_active_threads = 1;
+  const std::function<void(int, int)>* work_fn = nullptr;
+  std::vector<std::thread> workers;
+
   DenseFfnJob2 cur_job{};
   std::vector<float> gate_buf;
   std::vector<float> up_buf;
@@ -701,7 +714,18 @@ struct Fitq2DenseFfnCpuPool::Impl {
 
   std::thread runner;
 
-  Impl(int nt, CpuIsa i) : n_threads(std::max(1, nt)), isa(i) {
+  static int resolve_pool_threads(int nt) {
+    if (nt > 0) return nt;
+    const unsigned hc = std::thread::hardware_concurrency();
+    const int p_cores = (hc >= 2u) ? static_cast<int>(hc / 2u) : 1;
+    return std::clamp(p_cores, 1, 32);
+  }
+
+  Impl(int nt, CpuIsa i) : n_threads(resolve_pool_threads(nt)), isa(i) {
+    workers.reserve(static_cast<size_t>(std::max(0, n_threads - 1)));
+    for (int t = 1; t < n_threads; ++t) {
+      workers.emplace_back([this, t]() { worker_loop(t); });
+    }
     runner = std::thread([this]() { loop(); });
   }
 
@@ -712,6 +736,104 @@ struct Fitq2DenseFfnCpuPool::Impl {
     }
     cv_start.notify_all();
     if (runner.joinable()) runner.join();
+    {
+      std::lock_guard<std::mutex> lk(work_mtx);
+      work_stop = true;
+    }
+    work_cv_go.notify_all();
+    for (auto& w : workers) {
+      if (w.joinable()) w.join();
+    }
+  }
+
+  void worker_loop(int tid) {
+    uint64_t seen = 0;
+    for (;;) {
+      int total_tiles = 0;
+      int eff_t = 1;
+      const std::function<void(int, int)>* fn = nullptr;
+      {
+        std::unique_lock<std::mutex> lk(work_mtx);
+        work_cv_go.wait(lk, [&]() { return work_stop || work_gen != seen; });
+        if (work_stop) return;
+        seen = work_gen;
+        total_tiles = work_total_tiles;
+        eff_t = work_active_threads;
+        fn = work_fn;
+      }
+      if (tid < eff_t && fn) {
+        const int a = (total_tiles * tid) / eff_t;
+        const int b = (total_tiles * (tid + 1)) / eff_t;
+        if (a < b) (*fn)(a, b);
+      }
+      {
+        std::lock_guard<std::mutex> lk(work_mtx);
+        if (--work_remaining == 0) {
+          work_cv_done.notify_one();
+        }
+      }
+    }
+  }
+
+  void parallel_tiles(int total_tiles, const std::function<void(int, int)>& fn) {
+    if (total_tiles <= 0) return;
+    const int eff_t = std::clamp(n_threads, 1, total_tiles);
+    if (eff_t <= 1 || workers.empty()) {
+      fn(0, total_tiles);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(work_mtx);
+      work_total_tiles = total_tiles;
+      work_active_threads = eff_t;
+      work_fn = &fn;
+      work_remaining = static_cast<int>(workers.size());
+      ++work_gen;
+    }
+    work_cv_go.notify_all();
+    const int a0 = 0;
+    const int b0 = total_tiles / eff_t;
+    if (a0 < b0) fn(a0, b0);
+    {
+      std::unique_lock<std::mutex> lk(work_mtx);
+      work_cv_done.wait(lk, [&]() { return work_remaining == 0; });
+      work_fn = nullptr;
+    }
+  }
+
+  void run_packed_linear_pool(uint8_t code_v2, const uint32_t* streams, const float* s_row,
+                              const uint32_t* out_signs, float unit, int rot_out, int a8_block_size,
+                              const int8_t* x_i8, const float* x_scale, const int32_t* x_sum, const float* x_wsum,
+                              int M, int N, int K, float* y_out) {
+    const Fitq2CodeSpec* spp = vx::fitq2::fitq2_code_spec(static_cast<Fitq2Code>(code_v2));
+    if (!spp) vx::fail("cpu_fitq2: unsupported FITQ 2.0 code {}", static_cast<int>(code_v2));
+    const Fitq2CodeSpec sp = *spp;
+    const bool xor128 = vx::fitq2::needs_xor_128(sp);
+    const float eff_centre = xor128 ? (sp.centre - 128.0f) : sp.centre;
+    const int b_a8 = resolve_b_a8(K, a8_block_size);
+    const int NT = N / 16;
+
+    std::function<void(int, int)> slice_fn = [&](int nt0, int nt1) {
+#if VX_FQ2_X86
+      if (isa == CpuIsa::Avx2) {
+        if (xor128) {
+          packed_linear_slice_avx2<true>(sp, streams, s_row, unit, eff_centre, b_a8,
+                                         x_i8, x_scale, x_sum, x_wsum, M, N, K, nt0, nt1, false, y_out);
+        } else {
+          packed_linear_slice_avx2<false>(sp, streams, s_row, unit, eff_centre, b_a8,
+                                          x_i8, x_scale, x_sum, x_wsum, M, N, K, nt0, nt1, false, y_out);
+        }
+        return;
+      }
+#endif
+      packed_linear_slice_scalar(sp, streams, s_row, unit, eff_centre, b_a8,
+                                 x_i8, x_scale, x_sum, x_wsum, M, N, K, nt0, nt1, false, y_out);
+    };
+    parallel_tiles(NT, slice_fn);
+
+    if (rot_out > 1) {
+      inv_rot_out_cpu(y_out, out_signs, M, N, rot_out, /*add_to_y=*/false, y_out);
+    }
   }
 
   void execute_job(const DenseFfnJob2& job) {
@@ -725,16 +847,16 @@ struct Fitq2DenseFfnCpuPool::Impl {
     if (job.has_gate) gate_buf.resize(rf);
     mid_buf.resize(rf);
 
-    // Phase 1: Gate + Up in parallel across threads
-    packed_linear_a8_cpu(job.up_code, job.up_streams, job.up_s_row, job.up_out_signs,
-                         job.up_unit, job.up_rot_out, job.a8_block_size,
-                         job.x_i8, job.x_scale, job.x_sum, job.x_wsum,
-                         R, F, K, /*add_to_y=*/false, up_buf.data(), isa, n_threads);
-    if (job.has_gate) {
-      packed_linear_a8_cpu(job.gate_code, job.gate_streams, job.gate_s_row, job.gate_out_signs,
-                           job.gate_unit, job.gate_rot_out, job.a8_block_size,
+    // Phase 1: Up (+ Gate) across persistent worker pool
+    run_packed_linear_pool(job.up_code, job.up_streams, job.up_s_row, job.up_out_signs,
+                           job.up_unit, job.up_rot_out, job.a8_block_size,
                            job.x_i8, job.x_scale, job.x_sum, job.x_wsum,
-                           R, F, K, /*add_to_y=*/false, gate_buf.data(), isa, n_threads);
+                           R, F, K, up_buf.data());
+    if (job.has_gate) {
+      run_packed_linear_pool(job.gate_code, job.gate_streams, job.gate_s_row, job.gate_out_signs,
+                             job.gate_unit, job.gate_rot_out, job.a8_block_size,
+                             job.x_i8, job.x_scale, job.x_sum, job.x_wsum,
+                             R, F, K, gate_buf.data());
     }
 
     // Phase 2: Bias + SwiGLU / GeGLU + Down input rotation + Block-`b_a8` A8 quant
@@ -765,13 +887,13 @@ struct Fitq2DenseFfnCpuPool::Impl {
     rot_a8_cpu(mid_buf.data(), job.dn_sign_in, R, F, job.dn_rot_in, job.a8_block_size,
                mid_i8.data(), mid_sc.data(), mid_sum.data(), mid_wsum.data(), isa);
 
-    // Phase 3: Down projection (`[n_embd, n_cpu]`)
+    // Phase 3: Down projection (`[n_embd, n_cpu]`) across persistent worker pool
     const int eff_rot_out = job.apply_dn_rot_out ? static_cast<int>(job.dn_rot_out) : 1;
-    packed_linear_a8_cpu(job.dn_code, job.dn_streams, job.dn_s_row,
-                         job.apply_dn_rot_out ? job.dn_out_signs : nullptr,
-                         job.dn_unit, eff_rot_out, job.a8_block_size,
-                         mid_i8.data(), mid_sc.data(), mid_sum.data(), mid_wsum.data(),
-                         R, K, F, /*add_to_y=*/false, job.y_out, isa, n_threads);
+    run_packed_linear_pool(job.dn_code, job.dn_streams, job.dn_s_row,
+                           job.apply_dn_rot_out ? job.dn_out_signs : nullptr,
+                           job.dn_unit, eff_rot_out, job.a8_block_size,
+                           mid_i8.data(), mid_sc.data(), mid_sum.data(), mid_wsum.data(),
+                           R, K, F, job.y_out);
   }
 
   void loop() {

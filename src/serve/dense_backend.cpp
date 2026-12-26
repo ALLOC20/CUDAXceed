@@ -286,7 +286,7 @@ class DenseBackend final : public Backend {
     else info_.lossy.push_back("kv-fp16");
     info_.offloading = (sp.host_pinned_dma_bytes > 0 || sp.host_avx2_ram_bytes > 0);
     info_.expert_residency = sp.ffn_vram_ratio;
-    info_.radix_cache = engine_->uses_paged_kv();
+    info_.radix_cache = false;  // DenseBackend does not expose save_prefix/restore_prefix to Scheduler.
     info_.page_tokens = axd::engine::kKvBlockSize;
     info_.supports_ko_en_penalty = false;
 

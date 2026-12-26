@@ -6519,6 +6519,108 @@ int run_gpu_kcheck(int device) {
   }
 #endif
 
+  // Paged-SWA non-zero physical block regression test (D=128, is_sliding=true):
+  // Poisons physical blocks [0..15] while mapping logical blocks [0..9] to [16..25] so any kernel that
+  // skips `block_table` for sliding-window layers reads poisoned slot-0 KV and immediately fails!
+  {
+    constexpr int n_h = 32, n_hkv = 2, D = 128, swa_w = 64, pfx = 96, M_pf = 48, M_sp = 4;
+    constexpr int n_log_blks = (pfx + M_pf + 15) / 16;  // 9 logical blocks
+    constexpr int phys_off = 16;
+    constexpr int tot_phys_rows = (phys_off + n_log_blks + 2) * 16;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    std::mt19937 rng_swa(0x57A128u);
+    std::uniform_real_distribution<float> uq(-0.8f, 0.8f);
+    std::uniform_int_distribution<int> ui8(-90, 90);
+    std::vector<float> h_q(static_cast<size_t>(M_pf) * n_h * D);
+    for (float& v : h_q) v = uq(rng_swa);
+    std::vector<int8_t> h_k(static_cast<size_t>(tot_phys_rows) * n_hkv * D, static_cast<int8_t>(120));
+    std::vector<int8_t> h_v(static_cast<size_t>(tot_phys_rows) * n_hkv * D, static_cast<int8_t>(-120));
+    std::vector<__half> h_ks(static_cast<size_t>(tot_phys_rows) * n_hkv, __float2half_rn(0.5f));
+    std::vector<__half> h_vs(static_cast<size_t>(tot_phys_rows) * n_hkv, __float2half_rn(0.5f));
+    // Fill actual mapped physical rows [phys_off*16 .. (phys_off+n_log_blks)*16) with distinct random KV.
+    for (int r = phys_off * 16; r < (phys_off + n_log_blks) * 16; ++r) {
+      for (int h = 0; h < n_hkv; ++h) {
+        const size_t hidx = static_cast<size_t>(r) * n_hkv + h;
+        h_ks[hidx] = __float2half_rn(0.015f + 0.002f * static_cast<float>(r & 7));
+        h_vs[hidx] = __float2half_rn(0.012f + 0.002f * static_cast<float>((r + h) & 7));
+        for (int d = 0; d < D; ++d) {
+          h_k[hidx * D + d] = static_cast<int8_t>(ui8(rng_swa));
+          h_v[hidx * D + d] = static_cast<int8_t>(ui8(rng_swa));
+        }
+      }
+    }
+    std::vector<int32_t> h_bt(n_log_blks);
+    for (int b = 0; b < n_log_blks; ++b) h_bt[static_cast<size_t>(b)] = phys_off + b;
+    std::vector<int32_t> h_pos(M_pf);
+    for (int m = 0; m < M_pf; ++m) h_pos[static_cast<size_t>(m)] = pfx + m;
+    std::vector<uint32_t> h_tm(M_sp);
+    for (int m = 0; m < M_sp; ++m) h_tm[static_cast<size_t>(m)] = (1u << (m + 1)) - 1u;
+
+    float *d_q = nullptr, *d_of = nullptr, *d_or = nullptr;
+    int8_t *d_k = nullptr, *d_v = nullptr;
+    __half *d_ks = nullptr, *d_vs = nullptr;
+    int32_t *d_bt = nullptr, *d_pos = nullptr;
+    uint32_t* d_tm = nullptr;
+    cudaMalloc(&d_q, h_q.size() * sizeof(float));
+    cudaMalloc(&d_of, h_q.size() * sizeof(float));
+    cudaMalloc(&d_or, h_q.size() * sizeof(float));
+    cudaMalloc(&d_k, h_k.size());
+    cudaMalloc(&d_v, h_v.size());
+    cudaMalloc(&d_ks, h_ks.size() * sizeof(__half));
+    cudaMalloc(&d_vs, h_vs.size() * sizeof(__half));
+    cudaMalloc(&d_bt, h_bt.size() * sizeof(int32_t));
+    cudaMalloc(&d_pos, h_pos.size() * sizeof(int32_t));
+    cudaMalloc(&d_tm, h_tm.size() * sizeof(uint32_t));
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_k, h_k.data(), h_k.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v, h_v.data(), h_v.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ks, h_ks.data(), h_ks.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vs, h_vs.data(), h_vs.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_tm, h_tm.data(), h_tm.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+
+    // 1) Prefill (M=48) with paged SWA block_table (ring_cap=swa_w+M_pf, physical blocks offset +16)
+    kern::gpu::launch_flash_attention<true>(
+        nullptr, d_q, d_k, d_v, M_pf, pfx, n_h, n_hkv, D,
+        scale, 0.0f, true, swa_w, swa_w + M_pf, d_pos, nullptr, nullptr, d_of, d_ks, d_vs,
+        nullptr, nullptr, d_bt, nullptr);
+    kern::gpu::k_flash_tree_attention<true><<<dim3(n_h, M_pf), 256>>>(
+        d_q, d_k, d_v, M_pf, pfx, n_h, n_hkv, D,
+        scale, 0.0f, true, swa_w, swa_w + M_pf, d_pos, nullptr, nullptr, d_or, d_ks, d_vs,
+        nullptr, d_bt, nullptr);
+    const cudaError_t e_pf = cudaDeviceSynchronize();
+    std::vector<float> of_pf(h_q.size()), or_pf(h_q.size());
+    cudaMemcpy(of_pf.data(), d_of, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(or_pf.data(), d_or, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    const double cos_pf = cosine_similarity(of_pf, or_pf);
+
+    // 2) Spec/Decode (M=4) with paged SWA block_table
+    kern::gpu::launch_flash_attention<true>(
+        nullptr, d_q, d_k, d_v, M_sp, pfx, n_h, n_hkv, D,
+        scale, 0.0f, true, swa_w, swa_w + M_pf, d_pos, nullptr, d_tm, d_of, d_ks, d_vs,
+        nullptr, nullptr, d_bt, nullptr);
+    kern::gpu::k_flash_tree_attention<true><<<dim3(n_h, M_sp), 256>>>(
+        d_q, d_k, d_v, M_sp, pfx, n_h, n_hkv, D,
+        scale, 0.0f, true, swa_w, swa_w + M_pf, d_pos, nullptr, d_tm, d_or, d_ks, d_vs,
+        nullptr, d_bt, nullptr);
+    const cudaError_t e_sp = cudaDeviceSynchronize();
+    std::vector<float> of_sp(static_cast<size_t>(M_sp) * n_h * D), or_sp(static_cast<size_t>(M_sp) * n_h * D);
+    cudaMemcpy(of_sp.data(), d_of, of_sp.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(or_sp.data(), d_or, or_sp.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    const double cos_sp = cosine_similarity(of_sp, or_sp);
+
+    const bool ok_pswa = (e_pf == cudaSuccess) && (e_sp == cudaSuccess) && (cos_pf > 0.9999) && (cos_sp > 0.9999);
+    if (!ok_pswa) ++failures;
+    std::printf(" [%s] Paged-SWA Non-Zero Block Table (d128, off=+%d): Prefill cos=%.7f | Spec cos=%.7f\n",
+                ok_pswa ? "PASS" : "FAIL", phys_off, cos_pf, cos_sp);
+
+    cudaFree(d_q); cudaFree(d_of); cudaFree(d_or);
+    cudaFree(d_k); cudaFree(d_v); cudaFree(d_ks); cudaFree(d_vs);
+    cudaFree(d_bt); cudaFree(d_pos); cudaFree(d_tm);
+  }
+
   failures += axd::spec::run_dflash_svd_and_ddtree_kcheck(device);
   failures += vx::dense_fitq2::run_fitq2_synthetic_kcheck(device);
 

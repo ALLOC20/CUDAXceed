@@ -1750,7 +1750,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m8n8k4_d128_sm7
       uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
       if (t < cta_t_end) {
         int slot = is_sliding ? (t % kv_ring_cap) : t;
-        if (!is_sliding && block_table != nullptr) {
+        if (block_table != nullptr) {
           const int bid = block_table[t >> 4];
           slot = (bid >= 0) ? ((bid << 4) + (t & 15)) : -1;
         }
@@ -1794,7 +1794,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m8n8k4_d128_sm7
       uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
       if (t < cta_t_end) {
         int slot = is_sliding ? (t % kv_ring_cap) : t;
-        if (!is_sliding && block_table != nullptr) {
+        if (block_table != nullptr) {
           const int bid = block_table[t >> 4];
           slot = (bid >= 0) ? ((bid << 4) + (t & 15)) : -1;
         }
@@ -2031,7 +2031,7 @@ static __global__ void __launch_bounds__(128, 3) k_flash_spec_m8n8k4_d128_sm70(
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int eff_prefix_len = prefix_len_ptr ? prefix_len_ptr[0] : prefix_len;
-  const bool use_bt = (!is_sliding && block_table != nullptr);
+  const bool use_bt = (block_table != nullptr);
 
   if (tid < M) {
     const int pm = positions[tid];

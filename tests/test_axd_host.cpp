@@ -1114,6 +1114,21 @@ void test_v051_planner_wddm_and_ampere() {
   AXD_EXPECT(sp3090.ffn_vram_ratio == 1.0 && sp3090.host_pinned_dma_bytes == 0 && sp3090.host_avx2_ram_bytes == 0,
              "RTX 3090 24GB WDDM + Muse-30B FITQ + DFlash-2 + 32K KV stays 100% Full-VRAM");
 
+  // 1b) Explicit --vram-margin-mb MUST be honored on Linux (non-WDDM) instead of silently ignored
+  auto hw_linux = axd::plan::make_preset_card("rtx3090-24g");
+  hw_linux.is_wddm = false;
+  axd::plan::PlanOptions po_linux_def = po;
+  po_linux_def.wddm_margin_bytes = 6ull * 1024 * 1024 * 1024;
+  po_linux_def.vram_margin_explicit = false;
+  const auto sp_linux_def = axd::plan::build_split_plan(muse_fitq, hw_linux, po_linux_def);
+  AXD_EXPECT(sp_linux_def.usable_vram_budget == hw_linux.vram_free_bytes - (256ull * 1024 * 1024),
+             "Linux default usable_vram_budget keeps 256 MiB safety margin when margin is not explicit");
+  axd::plan::PlanOptions po_linux_exp = po_linux_def;
+  po_linux_exp.vram_margin_explicit = true;
+  const auto sp_linux_exp = axd::plan::build_split_plan(muse_fitq, hw_linux, po_linux_exp);
+  AXD_EXPECT(sp_linux_exp.usable_vram_budget == hw_linux.vram_free_bytes - po_linux_exp.wddm_margin_bytes,
+             "Linux usable_vram_budget honors explicit --vram-margin-mb override");
+
   // 2) Vision VRAM reservation directly increases workspace_vram_bytes by exact vision_vram_bytes
   axd::plan::PlanOptions po_vis = po;
   po_vis.drafter_vram_bytes = 0;
@@ -5076,6 +5091,7 @@ void test_fitq2_dense_avx2_and_discovery() {
       rot_a8_cpu(x_in.data(), nullptr, R_m, H, 128, 128, xi8.data(), xsc.data(), xsu.data(), xws.data(), CpuIsa::Avx2);
 
       Fitq2DenseFfnCpuPool pool(2, CpuIsa::Avx2);
+      Fitq2DenseFfnCpuPool pool_auto(0, CpuIsa::Avx2);  // Auto-resolve hardware threads (never clamp 0 -> 1 on multi-core)
       for (bool is_geglu : {false, true}) {
         std::vector<float> y_pool(static_cast<size_t>(R_m) * H, 0.0f);
         DenseFfnJob2 job{};
@@ -5092,6 +5108,12 @@ void test_fitq2_dense_avx2_and_discovery() {
         job.y_out = y_pool.data();
         pool.submit(job);
         const double ms = pool.wait();
+
+        std::vector<float> y_auto(static_cast<size_t>(R_m) * H, 0.0f);
+        DenseFfnJob2 job_auto = job;
+        job_auto.y_out = y_auto.data();
+        pool_auto.submit(job_auto);
+        const double ms_auto = pool_auto.wait();
 
         // Single-threaded reference pipeline
         std::vector<float> g_ref(static_cast<size_t>(R_m) * N_cpu), u_ref(static_cast<size_t>(R_m) * N_cpu);
@@ -5118,11 +5140,13 @@ void test_fitq2_dense_avx2_and_discovery() {
                              ai8.data(), asc.data(), asu.data(), aws.data(), R_m, H, N_cpu, false, y_ref.data(), CpuIsa::Scalar, 1);
 
         float max_ffn_diff = 0.0f;
+        float max_auto_diff = 0.0f;
         for (size_t i = 0; i < y_ref.size(); ++i) {
           max_ffn_diff = std::max(max_ffn_diff, std::fabs(y_pool[i] - y_ref[i]));
+          max_auto_diff = std::max(max_auto_diff, std::fabs(y_auto[i] - y_pool[i]));
         }
-        AXD_EXPECT(ms >= 0.0 && max_ffn_diff < 5e-4f,
-                   "FITQ 2.0 Fitq2DenseFfnCpuPool async SwiGLU/GeGLU matches scalar reference");
+        AXD_EXPECT(ms >= 0.0 && ms_auto >= 0.0 && max_ffn_diff < 5e-4f && max_auto_diff < 1e-6f,
+                   "FITQ 2.0 Fitq2DenseFfnCpuPool async SwiGLU/GeGLU (explicit & auto threads) matches scalar reference");
       }
     }
 

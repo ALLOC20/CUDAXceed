@@ -199,6 +199,15 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
     if (nvml_free > 0 && nvml_free < env.vram_free_bytes) {
       env.vram_free_bytes = nvml_free;
     }
+    if (const char* sim_env = std::getenv("VX_SIM_VRAM_GB"); sim_env && *sim_env) {
+      char* end_p = nullptr;
+      const double sim_gb = std::strtod(sim_env, &end_p);
+      if (end_p != sim_env && std::isfinite(sim_gb) && sim_gb > 0.0) {
+        const uint64_t sim_bytes = static_cast<uint64_t>(sim_gb * 1024.0 * 1024.0 * 1024.0);
+        if (sim_bytes < env.vram_total_bytes) env.vram_total_bytes = sim_bytes;
+        if (sim_bytes < env.vram_free_bytes) env.vram_free_bytes = sim_bytes;
+      }
+    }
     // Note: Do NOT subtract a second WDDM margin here — `build_split_plan` applies the single physical
     // `opts.wddm_margin_bytes` guard above `env.vram_free_bytes` (fixes prior double-counted -1856 MiB loss!).
   }
@@ -437,7 +446,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   p.layers.resize(m.n_layer);
 
   // 1. Strict physical GDDR6 WDDM safety margin (prevents Windows WDDM from silently paging weights to PCIe shared RAM!).
-  const uint64_t margin = hw.is_wddm ? opts.wddm_margin_bytes : (256ull * 1024 * 1024);
+  // Honor explicit `--vram-margin-mb` on Linux/TCC too while keeping Linux's lean 256 MiB default when unspecified.
+  const uint64_t margin = (hw.is_wddm || opts.vram_margin_explicit) ? opts.wddm_margin_bytes : (256ull * 1024 * 1024);
   const uint64_t cap_total = (hw.vram_total_bytes > margin) ? (hw.vram_total_bytes - margin) : 0;
   const uint64_t free_safe = (hw.vram_free_bytes > margin) ? (hw.vram_free_bytes - margin) : (hw.vram_free_bytes / 2);
   p.usable_vram_budget = std::min(cap_total, free_safe);
@@ -640,7 +650,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
           dh.gddr_bw_gbs = std::max(64.0, std::max(10.0, hw.gddr_bw_gbs) * std::pow(v_ratio, 0.65));
         }
       }
-      const uint64_t mg = dh.is_wddm ? opts.wddm_margin_bytes : (256ull * 1024 * 1024);
+      const uint64_t mg = (dh.is_wddm || opts.vram_margin_explicit) ? opts.wddm_margin_bytes : (256ull * 1024 * 1024);
       const uint64_t ct = (dh.vram_total_bytes > mg) ? (dh.vram_total_bytes - mg) : 0;
       const uint64_t fs = (dh.vram_free_bytes > mg) ? (dh.vram_free_bytes - mg) : (dh.vram_free_bytes / 2);
       dev_usable[g] = std::min(ct > 0 ? ct : fs, fs);

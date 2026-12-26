@@ -1078,8 +1078,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     if (any_cpu_a8_slice) {
       const int req_t = (cfg_.cpu_threads > 0) ? cfg_.cpu_threads : 0;
       if (is_fitq2_) {
+        const int req_t_v2 = (req_t > 0) ? req_t : std::clamp(plan_.hw.cpu_workers, 1, 64);
         cpu_pool_v2_ = std::make_unique<vx::dense_fitq2_cpu::Fitq2DenseFfnCpuPool>(
-            req_t, vx::dense_fitq2_cpu::select_cpu_isa());
+            req_t_v2, vx::dense_fitq2_cpu::select_cpu_isa());
       } else {
         cpu_pool_ = std::make_unique<vx::dense_fitq1_cpu::Fitq1DenseFfnCpuPool>(
             req_t, plan_.hw.active_numa_nodes, vx::dense_fitq1_cpu::select_cpu_isa());
