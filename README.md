@@ -182,7 +182,7 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 
 Automatic INT8 KV decoding skips GPU drafter allocation and decodes one token per slot. Pass a window of at least two such as `--spec-m 8` to draft. Set `AXD_VOLTA_Q4K_TC_INT8=1` to enable Tensor Core decoding for 3–32 rows and the eight-row automatic budget. This can change text even at temperature zero.
 
-For multi-slot INT8 KV servers with 128-wide heads, Q4_K prompt projections use the same Tensor Core path across prefix hit lengths. Default decoding keeps the reduction order consistent across active batch sizes, which can cost throughput at four or more requests. Run `python tests/check_dense_batch_parity.py` against a local server to check repeatability.
+For multi-slot INT8 KV servers with 128-wide heads, Q4_K prompt passes of up to 128 rows use the same Tensor Core path across prefix hit lengths. Longer passes use one large matrix product, which is several times faster for long prompts. With INT8 KV, a long prompt can therefore get a different answer when part of it is already cached. Default decoding keeps the reduction order consistent across active batch sizes, which can cost throughput at four or more requests. Run `python tests/check_dense_batch_parity.py` against a local server to check repeatability. It can report mismatches with INT8 KV. Use `--kv-f16` when repeatability matters.
 
 #### C. `Hy4.1-flash` (`hy4`) & `DeepSeek-V4.1-Flash` (`ds41`)
 

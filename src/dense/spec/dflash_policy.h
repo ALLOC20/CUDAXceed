@@ -61,6 +61,15 @@ inline bool volta_q4k_tc(bool int8_kv) noexcept {
   return !int8_kv || opt_in;
 }
 
+// The tensor core path computes prompt rows in groups of 16, so its time
+// grows with the prompt length. Above this many rows, unpacking the weights
+// once for a single large product is faster.
+inline constexpr int kVoltaQ4kPromptRows = 128;
+
+inline bool volta_q4k_prompt_tc(int rows) noexcept {
+  return rows >= 1 && rows <= kVoltaQ4kPromptRows;
+}
+
 // A single row selects target-only decode when a root + draft no longer fits.
 inline int auto_slot_window(int rows, int active) noexcept {
   return std::max(1, rows / std::max(1, active));

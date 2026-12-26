@@ -803,6 +803,7 @@ struct GgufEngineImpl {
   bool match_q4k_decode = false;
   bool stable_q4k_batch = false;
   bool prompt_rows = false;
+  bool long_prompt = false;
 
   GgufEngineImpl(const ref::RawDenseWeights& rw, const plan::SplitPlan& sp, const EngineConfig& c,
                  StageSlice st = {})
@@ -2700,7 +2701,8 @@ struct GgufEngineImpl {
     // The staged Q4_K path rounds dequantized weights before the dot product.
     // Match single-token decode by accumulating code and offset terms separately.
     // Eight warps each cover four outputs, reusing weights across up to four tokens.
-    if ((match_q4k_decode || (stable_q4k_batch && !axd::spec::dflash2::volta_q4k_tc(true))) &&
+    if ((match_q4k_decode ||
+         (stable_q4k_batch && !long_prompt && !axd::spec::dflash2::volta_q4k_tc(true))) &&
         type == static_cast<uint32_t>(vx::GgmlType::Q4_K) &&
         M >= 3 && N > 0 && K > 0 && K % 256 == 0 && ld % 4 == 0 && rb % 16 == 0 &&
         reinterpret_cast<uintptr_t>(d_in) % 16 == 0 && reinterpret_cast<uintptr_t>(d_w) % 16 == 0 &&
@@ -3267,7 +3269,10 @@ struct GgufEngineImpl {
       ScopedFlag(bool& r, bool v) : ref(r), prev(r) { ref = v; }
       ~ScopedFlag() { ref = prev; }
     } imma4_scope(cur_prefill_imma4, is_prefill_chunk);
-    ScopedFlag prompt_scope(prompt_rows, !h_tree_mask && (last_token_logits_only || skip_lm_head));
+    const bool prompt_pass = !h_tree_mask && (last_token_logits_only || skip_lm_head);
+    const bool short_prompt = axd::spec::dflash2::volta_q4k_prompt_tc(M);
+    ScopedFlag prompt_scope(prompt_rows, prompt_pass && short_prompt);
+    ScopedFlag long_scope(long_prompt, prompt_pass && !short_prompt);
     ScopedFlag verify_scope(match_q4k_decode,
                             kv_int8 && !is_prefill_chunk && h_tree_mask &&
                             (batch_args ? batch_args->max_seq_toks : M) > 1 &&
