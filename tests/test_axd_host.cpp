@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -115,6 +116,7 @@ void softmax_sample_probs_single_slot(const float* logits, int V, float temp,
 #include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_act_state.h"
+#include "spec/dflash_policy.h"
 #include "spec/json_grammar.h"
 #include "spec/prose.h"
 #include "spec/token_recycling.h"
@@ -4885,6 +4887,161 @@ void test_v101_codex_r3_lane1_fixes() {
 
 }  // namespace
 
+#if defined(AXD_HAVE_CUDA)
+static void test_ddtree_draft_depths() {
+  using namespace axd::spec;
+
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 1) == 1, "DDTree depth cap: window 1");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 2) == 1, "DDTree depth cap: window 2");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 3) == 2, "DDTree depth cap: window 3");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 8) == 7, "DDTree depth cap: window 8");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 15) == 14, "DDTree depth cap: window 15");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 16) == 0, "DDTree depth cap: window 16");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 17) == 0, "DDTree depth cap: window 17");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 32) == 0, "DDTree depth cap: window 32");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(8, 4) == 3, "DDTree depth cap: block 8, window 4");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(8, 8) == 0, "DDTree depth cap: block 8, window 8");
+
+  auto full = std::make_unique<DFlashDdTreeCandidates>();
+  auto cut = std::make_unique<DFlashDdTreeCandidates>();
+  std::mt19937 rng(20261226);
+  std::uniform_int_distribution<int> random_id(0, 4095);
+  std::normal_distribution<float> unary_noise(0.0f, 2.0f);
+  std::normal_distribution<float> compat_noise(0.0f, 1.0f);
+  std::uniform_real_distribution<float> mass_dist(0.5f, 1.0f);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+
+  int deep_count = 0;
+  int branched_count = 0;
+  const int windows[] = {2, 3, 4, 6, 8, 12, 15, 16, 24, 32};
+
+  for (int round = 0; round < 200; ++round) {
+    full->depth = 15;
+    full->top_k = 16;
+    full->has_compat = 1;
+    const float first_bonus = round % 4 < 2 ? 14.0f : (round % 4 == 2 ? 3.0f : 0.0f);  // deep chains .. wide trees
+    for (int d = 0; d < full->depth; ++d) {
+      full->row_mass[d] = mass_dist(rng);
+      for (int c = 0; c < full->top_k; ++c) {
+        const int index = d * full->top_k + c;
+        full->cand_ids[index] = c * 4096 + random_id(rng);
+        float unary = unary_noise(rng);
+        if (c == 0) unary += first_bonus;
+        full->cand_unary[index] = unary;
+      }
+      for (int p = 0; p <= full->top_k; ++p) {
+        for (int c = 0; c < full->top_k; ++c) {
+          full->compat[((d * (full->top_k + 1) + p) * full->top_k) + c] = compat_noise(rng);
+        }
+      }
+    }
+
+    for (int w : windows) {
+      *cut = *full;
+      const int n = dflash2::ddtree_draft_depths(16, w);
+      if (n != 0) {
+        cut->depth = n;
+        for (int d = n; d < full->depth; ++d) {
+          for (int c = 0; c < full->top_k; ++c) {
+            cut->cand_ids[d * full->top_k + c] = -1;
+            cut->cand_unary[d * full->top_k + c] = nan;
+          }
+          cut->row_mass[d] = nan;
+          for (int p = 0; p <= full->top_k; ++p) {
+            for (int c = 0; c < full->top_k; ++c) {
+              cut->compat[((d * (full->top_k + 1) + p) * full->top_k) + c] = nan;
+            }
+          }
+        }
+      }
+
+      DFlashProposal df_prop;
+      df_prop.n_draft = 15;
+      DFlashTreeBuildInput input;
+      input.win_budget = w;
+      input.greedy = round % 2 == 0;
+      input.temperature = input.greedy ? 0.0f : 0.8f;
+      input.cur_tok = 7;
+      input.sel_top_k = 16;
+      input.ddtree = full.get();
+
+      axd::engine::TreeWindow full_tree;
+      std::vector<JsonGrammarState> full_states;
+      std::vector<int32_t> full_stoch;
+      int full_primary = 0;
+      int full_leaf = -1;
+      int full_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          full_tree, full_states, full_stoch, full_primary, full_leaf, full_step);
+
+      input.ddtree = cut.get();
+      df_prop.n_draft = n == 0 ? 15 : n;
+      axd::engine::TreeWindow cut_tree;
+      std::vector<JsonGrammarState> cut_states;
+      std::vector<int32_t> cut_stoch;
+      int cut_primary = 0;
+      int cut_leaf = -1;
+      int cut_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          cut_tree, cut_states, cut_stoch, cut_primary, cut_leaf, cut_step);
+
+      AXD_EXPECT(full_tree.tokens == cut_tree.tokens && full_tree.parent == cut_tree.parent &&
+                     full_stoch == cut_stoch && full_primary == cut_primary,
+                 "DDTree depth cap leaves the verification tree unchanged");
+      AXD_EXPECT(cut_tree.tokens.size() <= static_cast<size_t>(w),
+                 "DDTree verification tree respects the window budget");
+
+      if (w >= 8 && cut_primary == w - 1) ++deep_count;
+      for (size_t i = 1; i < cut_tree.parent.size(); ++i) {
+        if (cut_tree.parent[i] != static_cast<int32_t>(i - 1)) {
+          ++branched_count;
+          break;
+        }
+      }
+
+      input.win_budget = std::max(2, w - 3);
+      input.ddtree = full.get();
+      df_prop.n_draft = 15;
+      axd::engine::TreeWindow remaining_full_tree;
+      std::vector<JsonGrammarState> remaining_full_states;
+      std::vector<int32_t> remaining_full_stoch;
+      int remaining_full_primary = 0;
+      int remaining_full_leaf = -1;
+      int remaining_full_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          remaining_full_tree, remaining_full_states, remaining_full_stoch,
+          remaining_full_primary, remaining_full_leaf, remaining_full_step);
+
+      input.ddtree = cut.get();
+      df_prop.n_draft = n == 0 ? 15 : n;
+      axd::engine::TreeWindow remaining_cut_tree;
+      std::vector<JsonGrammarState> remaining_cut_states;
+      std::vector<int32_t> remaining_cut_stoch;
+      int remaining_cut_primary = 0;
+      int remaining_cut_leaf = -1;
+      int remaining_cut_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          remaining_cut_tree, remaining_cut_states, remaining_cut_stoch,
+          remaining_cut_primary, remaining_cut_leaf, remaining_cut_step);
+
+      AXD_EXPECT(remaining_full_tree.tokens == remaining_cut_tree.tokens &&
+                     remaining_full_tree.parent == remaining_cut_tree.parent &&
+                     remaining_full_stoch == remaining_cut_stoch &&
+                     remaining_full_primary == remaining_cut_primary,
+                 "DDTree depth cap leaves the remaining-token tree unchanged");
+    }
+  }
+
+  AXD_EXPECT(deep_count > 0, "DDTree test sees chains of the full window depth");
+  AXD_EXPECT(branched_count > 0, "DDTree test sees branched trees");
+  std::printf(" [PASS] DDTree draft depth cap (tree unchanged for windows 2..32)\n");
+}
+#endif
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("Running AmpereXceed-Dense Host Unit Tests...\n");
@@ -4917,6 +5074,7 @@ int main() {
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
     test_v083_ddtree_pairwise_and_temp_unbiasedness();
+    test_ddtree_draft_depths();
 #endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[EXCEPTION] %s\n", e.what());

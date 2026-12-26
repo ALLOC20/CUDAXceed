@@ -39,6 +39,14 @@ inline int kv_max_proposal_margin(int block_size,
   return std::max(1, req);
 }
 
+// Draft depths that a DDTree round computes, for propose_block(max_draft_out); 0 = all block_size - 1 depths.
+// A tree of at most `window` nodes, root included, has no node deeper than window - 1.
+// `window` is the fixed window of the request, not the tokens left: every new value captures another CUDA graph.
+inline int ddtree_draft_depths(int block_size, int window) noexcept {
+  const int usable = std::max(1, window - 1);
+  return usable < block_size - 1 ? usable : 0;
+}
+
 inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {

@@ -1653,11 +1653,13 @@ bool ContinuousBatchScheduler::step_batched_decode() {
         c1_ddtree_buf_.top_k = 0;
         c1_ddtree_buf_.has_compat = 0;
 
+        const int c1_depths = dflash2::ddtree_draft_depths(
+            df_run_sz, std::min({s0.req.cfg.window_size, engine::kMaxSpecWindow, max_b_per_slot}));
         const auto td0 = std::chrono::steady_clock::now();
         dflash_drafter_->propose_block(s0.pending_root, df_run_sz, c1_toks.data(),
                                        nullptr, 0.0f, 0ULL,
                                        s0.has_grammar ? c1_sids.data() : nullptr, nullptr,
-                                       &c1_df_prop, 0, &c1_ddtree_buf_);
+                                       &c1_df_prop, c1_depths, &c1_ddtree_buf_);
         dflash_ingest_pending_ = false;
         const auto td1 = std::chrono::steady_clock::now();
         draft_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
