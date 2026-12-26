@@ -605,6 +605,7 @@ if(NOT CX_ENABLE_MOE_MODELS)
     src/core/json.cpp
     src/core/sha256.cpp
     src/fitq/fitq_file.cpp
+    src/fitq/fitq2_file.cpp
     src/quant/dequant.cpp
     src/gguf/gguf.cpp
     src/probe/probe_host.cpp
@@ -665,6 +666,13 @@ if(NOT CX_ENABLE_MOE_MODELS)
   add_test(NAME vx-ada-policy-fixture COMMAND vx-ada-policy-fixture)
   set_tests_properties(vx-ada-policy-fixture PROPERTIES TIMEOUT 60)
 
+  add_executable(vx-fitq2-conformance-fixture tests/fitq2_conformance_fixture.cpp)
+  target_include_directories(vx-fitq2-conformance-fixture PRIVATE src)
+  target_include_directories(vx-fitq2-conformance-fixture SYSTEM PRIVATE third_party)
+  target_link_libraries(vx-fitq2-conformance-fixture PRIVATE vxhost)
+  add_test(NAME vx-fitq2-conformance-fixture COMMAND vx-fitq2-conformance-fixture)
+  set_tests_properties(vx-fitq2-conformance-fixture PROPERTIES TIMEOUT 60)
+
   include(GNUInstallDirs)
   set(_VX_INSTALL_BINS vx)
   if(MSVC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/utf8.manifest")
@@ -694,6 +702,7 @@ add_library(vxhost STATIC
   src/core/json.cpp
   src/core/sha256.cpp
   src/fitq/fitq_file.cpp
+  src/fitq/fitq2_file.cpp
   src/quant/dequant.cpp
   src/gguf/gguf.cpp
   src/model/qwen4exp.cpp
@@ -873,6 +882,12 @@ if(VX_CUDA)
   target_link_libraries(vx-fitq1-conformance-fixture PRIVATE vxcuda)
 endif()
 add_test(NAME vx-fitq1-conformance-fixture COMMAND vx-fitq1-conformance-fixture)
+
+add_executable(vx-fitq2-conformance-fixture tests/fitq2_conformance_fixture.cpp)
+target_include_directories(vx-fitq2-conformance-fixture PRIVATE src)
+target_include_directories(vx-fitq2-conformance-fixture SYSTEM PRIVATE third_party)
+target_link_libraries(vx-fitq2-conformance-fixture PRIVATE vxhost)
+add_test(NAME vx-fitq2-conformance-fixture COMMAND vx-fitq2-conformance-fixture)
 
 add_executable(vx-vision-fixture tests/vision_fixture.cpp)
 target_include_directories(vx-vision-fixture PRIVATE src)
@@ -1067,6 +1082,7 @@ set_tests_properties(
   vx-p1-lease-bulk-fixture
   vx-quant-30fmt-fixture
   vx-fitq1-conformance-fixture
+  vx-fitq2-conformance-fixture
   vx-vision-fixture
   vx-serve-protocol-fixture
   vx-solo-fixture

@@ -246,6 +246,9 @@ DENSE_SHARED_SRC_FILES = [
     "core/version.h",
     "fitq/fitq_file.cpp",
     "fitq/fitq_file.h",
+    "fitq/fitq2_codec.h",
+    "fitq/fitq2_file.cpp",
+    "fitq/fitq2_file.h",
     "gguf/gguf.cpp",
     "gguf/gguf.h",
     "gpu/arch_policy.cuh",
@@ -1176,6 +1179,7 @@ add_library({host_lib} STATIC
   src/gguf/gguf.cpp
   src/gguf/gguf_writer.cpp
   src/fitq/fitq_file.cpp
+  src/fitq/fitq2_file.cpp
   src/fitq/fitq_dense_model.cpp
   src/probe/probe_host.cpp
   src/quant/dequant.cpp

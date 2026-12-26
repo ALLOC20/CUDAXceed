@@ -284,6 +284,9 @@ The hybrid CPU/PCIe water-filling split formula is adapted from FreeToken under 
   - Native CUDAXceed converters emit canonical VTQ 1.0 GGUF v3 weights (`VTQ_T2..VTQ_T5`, type band 64..69) using either the built-in CUDA encoder library (`libvtq_encoder.so` / `vtq_encoder.dll`) or an optional external CPU reference `vtq_codec.py` (Apache License 2.0).
 - **Hy4.1-flash & TuringQ (TQ4) Clean-Room Engines** (`src/hy4/*`, `src/model/hy4.cpp`, `src/arch/turing/*`, `tools/turing/verify_turingq_imma4.py`):
   - Clean-room C++20/CUDA/Python implementations authored for CUDAXceed under the MIT License (zero third-party copyleft or restricted-license source code).
+- **FITQ 2.0 Format & Codec Specification** (`src/fitq/fitq2_codec.h`, `src/fitq/fitq2_file.h`, `src/fitq/fitq2_file.cpp`, `tests/fitq2_conformance_fixture.cpp`):
+  - Clean-room C++20 implementation conforming to the FITQ 2.0 specification (`FORMAT.md`, 15-code `fq0p5`..`fq6` trellis ladder, Block-128 dynamic `A8`, and Container v2 sharded safetensors format) by Morrowmake.
+  - Upstream: https://github.com/Morrowmake/fitq (Copyright 2026 Morrowmake; code and reference decoder under the Apache License, Version 2.0; format specification under CC BY 4.0).
 
 ### Apache License, Version 2.0
 
