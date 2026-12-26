@@ -184,6 +184,9 @@ inline constexpr int recommended_pull_ctas_for_cc(int sm_count, int cc) {
     if (sm_count >= 64) return 12;   // RTX 5070 Ti (70 SMs) / RTX 5080 (84 SMs)
     return 6;                        // RTX 5060 / 5060 Ti / 5070
   }
+  if (cc == 90) {
+    return sm_count >= 120 ? 16 : 12;  // Hopper H100/H200 (114..132 SMs, PCIe Gen5 / NVLink 4.0)
+  }
   return recommended_pull_ctas(sm_count);
 }
 

@@ -71,6 +71,8 @@ Each adapted piece is marked at its definition with its Strata source file and f
 - **Pinned Memory & Tokenizer** (`commit 8183c6b6`):
   - `src/tier/pinned.cpp`: `should_use_madv_hugepage` adapted from `src/core/pinned.cu`.
   - `src/serve/tokenizer.h` & `src/serve/tokenizer.cpp`: BPE merge order, byte-level mapping, and special-token matching adapted from `tools/strata_tokenizer.py`.
+- **Hopper Programmatic Dependent Launch Pattern** (`src/arch/hopper/hopper_pdl.cuh`):
+  - Clean-room `griddepcontrol` / `cudaLaunchAttributeProgrammaticStreamSerialization` / `CX_PDL_RESTRICT` pattern inspired by Strata's MIT `pdl.hpp` design (no verbatim source copied).
 
 They are used under the MIT License:
 
@@ -191,6 +193,7 @@ Deployment safety and serving admission ideas are adapted from BASALT under the 
 - **Adapted Controls**:
   - Queue & memory guards: `--max-queue`, `--queue-timeout-s`, `--ram-guard-gb`.
   - Decoding & grammar guards: `--max-think-tokens` / `reasoning_budget_tokens`, `--repeat-stop`, and optional `VX_STRICT_GRAMMAR_MASK=0` fallback.
+  - Dynamic CUDA driver entry-point lookup (`cudaGetDriverEntryPointByVersion`) pattern in `src/arch/hopper/hopper_tma.cuh` (clean-room zero-`libcuda.so` TMA tensor map encoding).
 
 ```text
 MIT License
@@ -282,7 +285,7 @@ The hybrid CPU/PCIe water-filling split formula is adapted from FreeToken under 
   - Inspired by Luo et al., *"Turning Trash into Treasure: Accelerating Inference of Large Language Models with Token Recycling"*, 2024, and REST, He et al., NAACL 2024.
 - **VTQ 1.0 Codec Bridge** (`tools/hy4/convert_hf_hy4_flash_vtq.py`, `tools/ds41/convert_hf_ds41_vtq.py`):
   - Native CUDAXceed converters emit canonical VTQ 1.0 GGUF v3 weights (`VTQ_T2..VTQ_T5`, type band 64..69) using either the built-in CUDA encoder library (`libvtq_encoder.so` / `vtq_encoder.dll`) or an optional external CPU reference `vtq_codec.py` (Apache License 2.0).
-- **Hy4.1-flash & TuringQ (TQ4) Clean-Room Engines** (`src/hy4/*`, `src/model/hy4.cpp`, `src/arch/turing/*`, `tools/turing/verify_turingq_imma4.py`):
+- **Hy4.1-flash, TuringQ (TQ4) & Hopper (`sm_90a`) Clean-Room Engines** (`src/hy4/*`, `src/model/hy4.cpp`, `src/arch/turing/*`, `src/arch/hopper/*`, `tools/turing/verify_turingq_imma4.py`):
   - Clean-room C++20/CUDA/Python implementations authored for CUDAXceed under the MIT License (zero third-party copyleft or restricted-license source code).
 - **FITQ 2.0 Format & Codec Specification** (`src/fitq/fitq2_codec.h`, `src/fitq/fitq2_file.h`, `src/fitq/fitq2_file.cpp`, `tests/fitq2_conformance_fixture.cpp`):
   - Clean-room C++20 implementation conforming to the FITQ 2.0 specification (`FORMAT.md`, 15-code `fq0p5`..`fq6` trellis ladder, Block-128 dynamic `A8`, and Container v2 sharded safetensors format) by Morrowmake.

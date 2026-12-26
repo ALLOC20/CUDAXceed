@@ -40,6 +40,7 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
   const bool is_turing_sm = (cc == 75);
   const bool is_ampere_sm = (cc == 80 || cc == 86 || cc == 87);
   const bool is_ada_sm = (cc == 89);
+  const bool is_hopper_sm = (cc == 90);
   const bool is_blackwell_sm = (cc == 100 || cc == 120 || cc == 121);
   const bool is_blackwell_sm12x = (cc == 120 || cc == 121);
 
@@ -48,6 +49,7 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
   const bool has_ampere = is_ampere_sm && is_pack_compiled("ampere");
   const bool has_ada = is_ada_sm && is_pack_compiled("ada");
   const bool has_ada_ampere = is_ada_sm && is_pack_compiled("ada") && is_pack_compiled("ampere");
+  const bool has_hopper = is_hopper_sm && is_pack_compiled("hopper");
   const bool has_blackwell = is_blackwell_sm && is_pack_compiled("blackwell");
   const bool has_blackwell_sm12x = is_blackwell_sm12x && is_pack_compiled("blackwell");
 
@@ -68,6 +70,10 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
       if (has_ada) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Ada sm_89 native Ada-Dual-8 (AdaPair-S8 IMMA + Full-Rate FP8 E4M3 + Adaptive L2)"};
+      }
+      if (has_hopper) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Hopper sm_90a native WGMMA (FP8/INT8 FITQ 2.0/FP16 FA3) + TMA 2D + PDL + 228 KiB SMEM & 50 MiB L2"};
       }
       if (has_blackwell) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
@@ -97,8 +103,12 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Ada sm_89 native Ada-Dual-8 (IMMA FITQ/VTQ + Adaptive L2 Persistence)"};
       }
+      if (has_hopper) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Hopper sm_90a native WGMMA (FP8/FITQ 2.0) + TMA Grouped MoE + PDL + 50 MiB L2 & NVLink 4.0"};
+      }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA execution (native specialization available on Volta sm_70, Turing sm_75, Ampere sm_80/86, Ada sm_89 & Blackwell sm_120a/121a)"};
+              "Portable CUDA execution (native specialization available on Volta sm_70, Turing sm_75, Ampere sm_80/86, Ada sm_89, Hopper sm_90a & Blackwell sm_120a/121a)"};
 
     case ModelFamily::Mistral5:
       if (has_blackwell_sm12x) {
@@ -121,8 +131,12 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Ada sm_89 native IMMA FITQ 1.0 + Adaptive L2 Persistence specialized"};
       }
+      if (has_hopper) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Hopper sm_90a native WGMMA Grouped Latent MoE + TMA + PDL + 50 MiB L2 & NVLink 4.0"};
+      }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA fallback execution (native specialization available on Volta sm_70, Turing sm_75, Ampere sm_80/86, Ada sm_89 & Blackwell sm_120a/121a)"};
+              "Portable CUDA fallback execution (native specialization available on Volta sm_70, Turing sm_75, Ampere sm_80/86, Ada sm_89, Hopper sm_90a & Blackwell sm_120a/121a)"};
 
     case ModelFamily::Gemma4Moe:
       if (has_turing) {
@@ -137,8 +151,12 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Ada sm_89 native Gemma 4 MoE + DFlash B=16 + Adaptive L2 specialized"};
       }
+      if (has_hopper) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Hopper sm_90a native WGMMA Grouped Gemma 4 MoE + FA3 + TMA + PDL + 50 MiB L2"};
+      }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA fallback execution (native specialization available on Turing sm_75, Ampere sm_80/86 & Ada sm_89)"};
+              "Portable CUDA fallback execution (native specialization available on Turing sm_75, Ampere sm_80/86, Ada sm_89 & Hopper sm_90a)"};
 
     case ModelFamily::DeepSeekV41:
 #if !defined(CX_ENABLE_DS41)
@@ -148,6 +166,10 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
       if (has_blackwell_sm12x) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Blackwell sm_120a/121a 5th-gen MXFP4/NVFP4 & Full-Rate MXFP8 CED MoE specialized"};
+      }
+      if (has_hopper) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Hopper sm_90a native FP8 E4M3 WGMMA CED MoE + MLA (228 KiB SMEM) + TMA + PDL + 50 MiB L2 & NVLink 4.0"};
       }
       if (has_ada_ampere) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
@@ -173,6 +195,10 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
       if (has_blackwell_sm12x || has_blackwell) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Blackwell sm_100a/120a/121a native MXFP8/VTQ/FITQ Hybrid Gated-MLA + LatentMoE + DFly2.1"};
+      }
+      if (has_hopper) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Hopper sm_90a native FP8 WGMMA + Gated-MLA (228 KiB SMEM) + TMA Grouped LatentMoE + PDL + 50 MiB L2"};
       }
       if (has_ada || has_ada_ampere) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
