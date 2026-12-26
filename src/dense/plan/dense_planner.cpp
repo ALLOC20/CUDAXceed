@@ -471,7 +471,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t eff_drafter_reserve = (opts.spec_window_m > 1 || opts.drafter_loaded) ? opts.drafter_vram_bytes : 0ull;
 
   int active_tp = explicit_tp ? req_tp_world : 1;
-  if (!explicit_tp && distinct_pair && m.is_fitq1_container &&
+  if (!explicit_tp && distinct_pair && m.is_fitq_container() &&
       model_heads_tp2_compatible(m) && opts.parallel_pref == ParallelPref::Auto) {
     uint64_t min_avail = p.usable_vram_budget;
     bool symmetric_ok = true;
@@ -495,7 +495,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
         (m.bytes_attn_total + m.bytes_ffn_total) / 2ull +
         (opts.tp_keep_full_head_on_rank0 ? m.bytes_head : (m.bytes_head / 2ull)) +
         m.bytes_norms;
-    const uint64_t est_ws = (m.is_fitq1_container ? (416ull << 20) : (272ull << 20)) +
+    const uint64_t est_ws = (m.is_fitq_container() ? (416ull << 20) : (272ull << 20)) +
                             ((slots > 1) ? (128ull << 20) : 0ull) + eff_vision_vram;
     uint64_t est_kv_half = 0;
     for (int l = 0; l < m.n_layer; ++l) {
@@ -583,7 +583,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t tp_ring_ws = (active_tp > 1) ? (48ull * 1024 * 1024) : 0ull;
   const uint64_t batch_ws_extra = (slots > 1) ? (128ull * 1024 * 1024) : 0ull;
   const uint64_t core_stage_ws =
-      (m.is_fitq1_container ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024)) + batch_ws_extra + tp_ring_ws;
+      (m.is_fitq_container() ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024)) + batch_ws_extra + tp_ring_ws;
   const uint64_t base_ws = core_stage_ws + eff_vision_vram;
   p.drafter_vram_bytes = eff_drafter_reserve;
 
@@ -909,13 +909,14 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
       all_fitq1_packed = false;
     }
   }
+  const bool is_fitq_c = m.is_fitq_container();
   const bool ffn_is_fitq = all_layers_gated &&
-                           ((m.is_fitq1_container && all_fitq1_packed) ||
-                            (!m.is_fitq1_container &&
+                           ((is_fitq_c && all_fitq1_packed) ||
+                            (!is_fitq_c &&
                              m.ffn_type >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
                              m.ffn_type <= static_cast<uint32_t>(vx::GgmlType::FITQ_T5)));
   const bool allow_cpu_ffn = opts.enable_cpu_avx2_overlap && (ffn_is_fitq || !opts.enable_pcie_dma_overlap);
-  const double skip_r = (!m.is_fitq1_container && ffn_is_fitq && m.act == model::ActKind::GeGLU)
+  const double skip_r = (!is_fitq_c && ffn_is_fitq && m.act == model::ActKind::GeGLU)
                             ? std::clamp(opts.cpu_geglu_skip_ratio, 0.0, 0.85)
                             : 0.0;
   const bool use_vram_gate_router = allow_cpu_ffn && (skip_r > 0.01);
@@ -927,14 +928,14 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     const auto& ls = m.layers[l];
     p.layers[l].layer_idx = l;
     int eff_align = std::max(1, ls.ffn_slice_align_blocks128);
-    if (!m.is_fitq1_container) {
+    if (!is_fitq_c) {
       const auto dinfo = vx::ggml_type_info(ls.eff_ffn_down_type());
       if (dinfo && dinfo->block_elems == 256) {
         eff_align = std::lcm(eff_align, 2);
       }
     }
     const bool splittable = (ls.n_ff >= 128 * eff_align) && ((ls.n_ff % (128 * eff_align)) == 0) &&
-                            (!m.is_fitq1_container || all_fitq1_packed);
+                            (!is_fitq_c || all_fitq1_packed);
     layer_eff_align[static_cast<size_t>(l)] = eff_align;
     layer_atomic_unsplit[static_cast<size_t>(l)] = !splittable;
     if (splittable) {
@@ -954,7 +955,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   }
   const bool can_unpack_i8 = ffn_is_fitq && (hw.host_ram_avail_bytes > (12ull * 1024 * 1024 * 1024));
   const double unpack_ratio = can_unpack_i8
-                                  ? ((m.is_fitq1_container ? 128.0 : 132.0) / std::max(34.0, avg_fitq_blk_b))
+                                  ? ((is_fitq_c ? 128.0 : 132.0) / std::max(34.0, avg_fitq_blk_b))
                                   : 1.0;
 
   // When a dedicated VRAM block drafter (e.g. DFlash `B = 16`, `drafter_vram_bytes > 512 MiB`) executes sustained `M = 16..32`
@@ -965,11 +966,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
       std::clamp(static_cast<double>(std::max(hw.cpu_total_phys_cores, hw.cpu_workers)) / std::max(1, hw.cpu_workers), 1.0, 2.0);
   // Calibrated on Dual-NUMA L1-blocked MR=2 u8 AVX2 + async DMA/CPU FFN overlap (Threadripper 2970WX + RTX 3060):
   // balances `DMA == Attention + CPU` overlap (~75% DMA on FITQ 1.0 DFlash-2, ~62% DMA on GGUF DFlash, ~50% on AR M=1).
-  const double mr2_u8_boost = m.is_fitq1_container ? 0.82 : 1.15;
+  const double mr2_u8_boost = is_fitq_c ? 0.82 : 1.15;
   const double batch_cpu_factor = sustained_large_m
                                       ? std::min(1.0, (core_compute_boost * mr2_u8_boost) /
                                                           (1.0 + 0.14 * static_cast<double>(std::min(opts.spec_window_m, 24) - 1)))
-                                      : (m.is_fitq1_container ? 0.75 : ((opts.spec_window_m > 4) ? 0.92 : 1.0));
+                                      : (is_fitq_c ? 0.75 : ((opts.spec_window_m > 4) ? 0.92 : 1.0));
   const double m_cpu_eff = batch_cpu_factor * (use_vram_gate_router ? 0.68 : 1.0);
   const double active_frac = use_vram_gate_router ? (1.0 - skip_r) : 1.0;
   const double bw_dma = opts.enable_pcie_dma_overlap ? hw.pcie_h2d_bw_gbs : 0.0;
@@ -1022,7 +1023,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
         lp.cpu_neurons_override = 0;
         p.static_ffn_vram_bytes += fbytes;
         vram_blks_sum += tot;
-      } else if (opts.enable_pcie_dma_overlap && !m.is_fitq1_container) {
+      } else if (opts.enable_pcie_dma_overlap && !is_fitq_c) {
         lp.dma_ffn_blocks128 = tot;
         lp.vram_neurons_override = 0;
         lp.dma_neurons_override = nff;
@@ -1332,8 +1333,9 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   out += std::format(" Attention Topo : {} Local SWA + {} Global ({} K==V unified) | Tied Head: {}\n",
                      m.count_sliding_layers(), m.count_global_layers(), m.count_k_eq_v_layers(),
                      m.tied_lm_head ? "yes" : "no");
-  if (m.is_fitq1_container && !m.fitq1_recipe_summary.empty()) {
-    out += std::format(" Weight Recipe  : FITQ 1.0 ({}) | Eff={:.2f} bpw ({:.2f} GiB)\n",
+  if (m.is_fitq_container() && !m.fitq1_recipe_summary.empty()) {
+    out += std::format(" Weight Recipe  : {} ({}) | Eff={:.2f} bpw ({:.2f} GiB)\n",
+                       m.is_fitq2_container ? "FITQ 2.0" : "FITQ 1.0",
                        m.fitq1_recipe_summary, m.effective_bpw(), gib(m.total_model_bytes()));
   } else {
     out += std::format(" Weight Recipe  : Attn={} | LocalFFN={} | GlobalFFN={} | Eff={:.2f} bpw ({:.2f} GiB)\n",

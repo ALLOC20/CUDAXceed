@@ -18,9 +18,11 @@
 #include "fitq/fitq_dense_model.h"
 #include "gpu/device_ctx.cuh"
 #include "kern/cpu_fitq1_avx2.h"
+#include "kern/cpu_fitq2_avx2.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq1.cuh"
+#include "kern/gpu_fitq2.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_tp2_collective.cuh"
 #include "kern/gpu_tp2_nvlink.cuh"
@@ -6518,6 +6520,7 @@ int run_gpu_kcheck(int device) {
 #endif
 
   failures += axd::spec::run_dflash_svd_and_ddtree_kcheck(device);
+  failures += vx::dense_fitq2::run_fitq2_synthetic_kcheck(device);
 
   std::printf("================================================================================\n");
   std::printf(" kcheck summary: %d failure(s)\n", failures);

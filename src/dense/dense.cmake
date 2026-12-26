@@ -16,6 +16,7 @@ add_library(vxdense_host STATIC
   src/dense/plan/dense_planner.cpp
   src/dense/kern/cpu_fitq_avx2.cpp
   src/dense/kern/cpu_fitq1_avx2.cpp
+  src/dense/kern/cpu_fitq2_avx2.cpp
   src/dense/spec/batch_scheduler_core.cpp
   src/dense/spec/json_grammar.cpp
   src/dense/spec/prose.cpp
@@ -50,6 +51,7 @@ if(VX_CUDA)
     src/dense/quant/fitq_encoder_128.cu
     src/dense/quant/vtq_encoder_sm70.cu
     src/dense/kern/gpu_fitq1.cu
+    src/dense/kern/gpu_fitq2.cu
     src/dense/engine/hybrid_engine.cu
     src/dense/engine/fitq1_engine_backend.cu
     src/dense/engine/fitq1_tp2_backend.cu

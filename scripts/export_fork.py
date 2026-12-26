@@ -1192,6 +1192,7 @@ add_library({host_lib} STATIC
   src/engine/kv_page_pool.cpp
   src/kern/cpu_fitq_avx2.cpp
   src/kern/cpu_fitq1_avx2.cpp
+  src/kern/cpu_fitq2_avx2.cpp
   src/spec/batch_scheduler_core.cpp
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
@@ -1219,6 +1220,7 @@ if({pfx}_CUDA)
     src/quant/fitq_encoder_128.cu
     src/quant/vtq_encoder_sm70.cu
     src/kern/gpu_fitq1.cu
+    src/kern/gpu_fitq2.cu
     src/engine/hybrid_engine.cu
     src/engine/fitq1_engine_backend.cu
     src/engine/fitq1_tp2_backend.cu
