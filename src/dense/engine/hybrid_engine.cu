@@ -2,6 +2,7 @@
 #include "dense/engine/pp_engine.h"
 #include "dense/engine/tp2_engine.h"
 #include "spec/paged_attn_policy.h"
+#include "spec/dflash_policy.h"
 #include "spec/ple_host_worker.h"
 #include "engine/hybrid_engine.h"
 
@@ -799,6 +800,7 @@ struct GgufEngineImpl {
   cudaEvent_t pf_ev0 = nullptr;
   cudaEvent_t pf_ev1 = nullptr;
   bool cur_prefill_imma4 = false;
+  bool match_q4k_decode = false;
 
   GgufEngineImpl(const ref::RawDenseWeights& rw, const plan::SplitPlan& sp, const EngineConfig& c,
                  StageSlice st = {})
@@ -2676,13 +2678,28 @@ struct GgufEngineImpl {
     }();
     const bool use_1t_ffn = (decode_1t_ffn_cfg == 2) || (decode_1t_ffn_cfg == 1 && M > 64);
     const bool prefer_two_term = (!in_ffn_phase) || (!cur_prefill_imma4 && !use_1t_ffn);
+    // The staged Q4_K path rounds dequantized weights before the dot product.
+    // Match decode by accumulating code and offset terms separately during INT8 verification.
+    if (match_q4k_decode && type == static_cast<uint32_t>(vx::GgmlType::Q4_K) &&
+        M >= 3 && N > 0 && K > 0 && K % 256 == 0 && ld % 4 == 0 && rb % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(d_in) % 16 == 0 && reinterpret_cast<uintptr_t>(d_w) % 16 == 0 &&
+        !cfg.exact_fp32_fitq && kern::gpu::current_device_cc() == 70) {
+      for (int row = 0; row < M; row += 4) {
+        kern::gpu::ggml_gpu::k_q4k_fast_gemv_direct<4, 2, 2, kern::gpu::OutSeg4>
+            <<<(N + 15) / 16, 256, 0, compute_stream>>>(
+                d_w, rb, N, K, d_in + static_cast<size_t>(row) * ld, ld, std::min(4, M - row),
+                row, out_segs, accumulate);
+      }
+      return;
+    }
     kern::gpu::launch_dense_linear_segs_cuda(
         compute_stream, type, d_w, rb, N, K,
         d_in, ld, d_xq_override ? d_xq_override : d_xq, d_x_rot, d_x_sum, M, out_segs,
         accumulate, cfg.exact_fp32_fitq, cfg.allow_imma,
         act_f16,
         cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp,
-        prefer_two_term, false, allow_adapair_mode, allow_imma4, pre_quant_ada_fp8);
+        prefer_two_term, false, allow_adapair_mode, allow_imma4, pre_quant_ada_fp8,
+        !kv_fp4 && axd::spec::dflash2::volta_q4k_tc(kv_int8));
   }
 
   void linear_gpu(uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,
@@ -3229,6 +3246,10 @@ struct GgufEngineImpl {
       ScopedFlag(bool& r, bool v) : ref(r), prev(r) { ref = v; }
       ~ScopedFlag() { ref = prev; }
     } imma4_scope(cur_prefill_imma4, is_prefill_chunk);
+    ScopedFlag verify_scope(match_q4k_decode,
+                            kv_int8 && !is_prefill_chunk && h_tree_mask &&
+                            (batch_args ? batch_args->max_seq_toks : M) > 1 &&
+                            !axd::spec::dflash2::volta_q4k_tc(true));
     const bool single_graph_ok =
         (batch_args == nullptr) && (active_prefill_slot == 0) &&
         (!use_paged_kv || single_bt_glob != nullptr) &&

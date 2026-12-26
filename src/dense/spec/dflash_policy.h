@@ -47,6 +47,16 @@ inline int ddtree_draft_depths(int block_size, int window) noexcept {
   return usable < block_size - 1 ? usable : 0;
 }
 
+// INT8 KV can amplify differences from the FP16 activation conversion.
+// Resolve once per process so graph capture and replay always use the same policy.
+inline bool volta_q4k_tc(bool int8_kv) noexcept {
+  static const bool opt_in = [] {
+    const char* value = std::getenv("AXD_VOLTA_Q4K_TC_INT8");
+    return value && std::string_view(value) == "1";
+  }();
+  return !int8_kv || opt_in;
+}
+
 inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {

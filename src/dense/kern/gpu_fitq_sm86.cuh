@@ -38,6 +38,7 @@
 #include "arch/turing/turingq_imma4_sm75.cuh"
 #endif
 #include "kern/gpu_ggml_dequant_sm86.cuh"
+#include "kern/gpu_ggml_q4k_tc_sm70.cuh"
 #include "kern/gpu_mxfp8_gemm_sm120.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
 #include "kern/gpu_nvfp4_w4a4_sm120.cuh"
@@ -8729,6 +8730,24 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
   }
 }
 
+static_assert(ggml_gpu::q4k_tc::kMaxTiles <= VoltaSplitKScratch::kMaxTiles);
+
+// Q4_K on Volta tensor cores: the time hardly grows with M, unlike the FP32 kernels. The rows of x are rounded to
+// scaled fp16. Returns false if the product must be computed another way. 1 and 2 rows are faster in FP32.
+inline constexpr int kQ4kTcMinRows = 3;
+inline constexpr int kQ4kTcMaxRows = 32;
+inline bool try_launch_q4k_tc_sm70(cudaStream_t stream, uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,
+                                   const float* d_x, int ldx, int M, const OutSeg4& out_segs, bool accumulate) {
+  if (type != static_cast<uint32_t>(vx::GgmlType::Q4_K) || M < kQ4kTcMinRows || M > kQ4kTcMaxRows ||
+      current_device_cc() != 70 ||
+      !ggml_gpu::q4k_tc::supported(d_w, rb, N, K, d_x, ldx, M)) {
+    return false;
+  }
+  const auto sc = get_volta_splitk_scratch(stream);
+  if (sc.d_ws == nullptr || sc.d_cnt == nullptr || sc.ws_elems < ggml_gpu::q4k_tc::ws_floats(K)) return false;
+  return ggml_gpu::q4k_tc::launch(stream, d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate, sc.d_ws, sc.d_cnt);
+}
+
 inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           const uint8_t* d_w, size_t rb, int N, int K,
                                           const float* d_x, int ldx,
@@ -8739,7 +8758,8 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
                                           bool fitq_sp = false, bool prefer_two_term = false,
                                           bool pre_quant_nvfp4 = false, bool allow_adapair = true,
-                                          bool allow_imma4 = false, bool pre_quant_ada_fp8 = false) {
+                                          bool allow_imma4 = false, bool pre_quant_ada_fp8 = false,
+                                          bool allow_volta_q4k = false) {
   if (N <= 0 || M <= 0) return;
   if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4) &&
       (fitq_sp || d_x_rot_f16 != nullptr || pre_quant_nvfp4 || pre_quant_ada_fp8)) {
@@ -8817,6 +8837,10 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
   if (ggml_gpu::is_standard_ggml_gpu_type(type)) {
     if (!exact_fp32 && allow_tc && M >= 16 && d_w_unpack_scratch != nullptr && unpack_scratch_bytes > 0) {
       drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+    }
+    if (allow_volta_q4k && !exact_fp32 && allow_tc &&
+        try_launch_q4k_tc_sm70(stream, type, d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate)) {
+      return;
     }
     // Always pass d_x_f16 = nullptr here so FWHT/Quadpair-rotated `d_x_rot_f16` from FITQ/VTQ is never
     // aliased as raw FP16; dispatch_ggml_standard_linear_sm86 casts clean `d_x` into scratch safely.
