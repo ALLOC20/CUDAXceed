@@ -7,6 +7,7 @@
 //   - Non-blocking multi-threaded `Fitq2DenseFfnCpuPool` for 3-tier `VRAM <-> PCIe DMA <-> CPU RAM` FFN overlap
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace vx::dense_fitq2_cpu {
 
@@ -56,6 +57,18 @@ void decode_int8row_row_cpu(const uint8_t* u8, const uint16_t* scales_f16,
                             int64_t row_idx, int d,
                             float* out_f32, float embd_scale = 1.0f);
 
+// One NUMA-local packed FITQ 2.0 stripe (0% cross-NUMA / cross-socket DRAM traffic on multi-NUMA servers).
+struct Fitq2NumaPackedStripe {
+  int numa_node = -1;
+  int p1_nt0 = 0;  // Phase 1 (gate/up) N-tile begin (global row0 = p1_nt0 * 16)
+  int p1_nt1 = 0;  // Phase 1 N-tile end
+  int p2_nt0 = 0;  // Phase 2 (down) N-tile begin (global row0 = p2_nt0 * 16)
+  int p2_nt1 = 0;  // Phase 2 N-tile end
+  const uint32_t* gate_streams = nullptr;  // [K/16, p1_nt1 - p1_nt0, W_gate] in node-local DRAM
+  const uint32_t* up_streams = nullptr;    // [K/16, p1_nt1 - p1_nt0, W_up]   in node-local DRAM
+  const uint32_t* dn_streams = nullptr;    // [n_cpu/16, p2_nt1 - p2_nt0, W_dn] in node-local DRAM
+};
+
 // Horizontal FFN CPU slice descriptor for FITQ 2.0 3-tier offload (`input_major` tiles, FP32 `s_row`, Block-128 `A8`).
 struct DenseFfnJob2 {
   // Gate projection [n_cpu, n_embd] (input_major [n_embd/16, n_cpu/16, W_g])
@@ -102,6 +115,10 @@ struct DenseFfnJob2 {
   bool has_gate = true;
   bool apply_dn_rot_out = true;
 
+  // Optional NUMA-local packed stripes (1 per active NUMA node; bypasses cross-socket memory traffic!)
+  const Fitq2NumaPackedStripe* numa_stripes = nullptr;
+  int num_numa_stripes = 0;
+
   // Destination [R, n_embd] FP32 output (overwritten with CPU FFN partial)
   float* y_out = nullptr;
 };
@@ -109,7 +126,7 @@ struct DenseFfnJob2 {
 // Persistent spin-then-sleep multi-threaded worker pool for FITQ 2.0 CPU-offloaded FFN layers.
 class Fitq2DenseFfnCpuPool {
  public:
-  Fitq2DenseFfnCpuPool(int n_threads, CpuIsa isa);
+  Fitq2DenseFfnCpuPool(int n_threads, CpuIsa isa, const std::vector<int>& active_numa_nodes = {});
   ~Fitq2DenseFfnCpuPool();
   Fitq2DenseFfnCpuPool(const Fitq2DenseFfnCpuPool&) = delete;
   Fitq2DenseFfnCpuPool& operator=(const Fitq2DenseFfnCpuPool&) = delete;

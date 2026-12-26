@@ -45,6 +45,42 @@ void launch_fitq2_glu_rot_a8(
     int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out, float* x_wsum_out,
     float* f32_tmp, cudaStream_t s);
 
+// Pre-allocate / release per-(device, stream) persistent CUDA-Graph-safe Split-K & multi-CTA reduction scratch.
+void prealloc_fitq2_scratch(cudaStream_t s);
+void release_fitq2_scratch(cudaStream_t s);
+
+// Fused RMSNorm + Input rotation `R_in` (128|256|512) + Block-128 `A8` quantization (K <= 8192).
+// Returns false if unsupported shape/config so caller falls back to separate norm + rot_a8.
+bool launch_fitq2_rmsnorm_rot_a8(
+    const float* x, const float* norm_w, float rms_eps, bool add_unit_offset,
+    const uint32_t* sign_in, int R, int K, int rot_in, int a8_block_size,
+    int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out, float* x_wsum_out,
+    float* x_norm_out, cudaStream_t s);
+
+// Fused Sigmoid Gate + Input rotation `R_in` (128|256|512) + Block-128 `A8` quantization (K <= 8192).
+bool launch_fitq2_sigmoid_gate_rot_a8(
+    const float* x, const float* gate, const uint32_t* sign_in,
+    int R, int K, int rot_in, int a8_block_size,
+    int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out, float* x_wsum_out,
+    cudaStream_t s);
+
+// Fused Post-Sublayer RMSNorm + Residual + Optional layer_scalar + Next Pre-RMSNorm + `R_in` + Block-128 `A8` (K <= 8192).
+bool launch_fitq2_postnorm_res_rmsnorm_rot_a8(
+    float* x_res, const float* proj_a, const float* proj_b,
+    const float* post_norm_w, const float* layer_scalar_ptr, float post_eps,
+    const float* next_norm_w, float next_eps, bool add_unit_offset,
+    const uint32_t* sign_in, int R, int K, int rot_in, int a8_block_size,
+    int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out, float* x_wsum_out,
+    cudaStream_t s);
+
+// Fused Split-KV FlashAttention Combine + Optional Sigmoid Gate + `R_in` (128|256|512) + Block-128 `A8` (K <= 8192).
+bool launch_fitq2_flash_combine_rot_a8(
+    const float* part_o, const float* part_m, const float* part_l, int n_splits,
+    int n_head, int head_dim, const float* gate, const uint32_t* sign_in,
+    int R, int K, int rot_in, int a8_block_size,
+    int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out, float* x_wsum_out,
+    cudaStream_t s);
+
 // Exact FP32 input rotation `R_in(x)` for `A16` (`rot_in == 1` or `--exact` mode).
 void launch_fitq2_rot_f32(
     const float* x, const uint32_t* sign_in,
@@ -92,6 +128,16 @@ void launch_fitq2_plain8_lm_head_argmax(
     const uint8_t* u8_w, const float* s_row, int a8_block_size,
     const int8_t* x_i8, const float* x_scale,
     int R, int V, int K,
+    float* d_blk_val, int32_t* d_blk_idx,
+    int32_t* d_argmax_out, float* d_maxval_out,
+    cudaStream_t s);
+
+// Fused Packed FITQ 2.0 LM-Head Argmax (`rot_out == 1`, zero full-vocab logit DRAM writeback for R <= 8).
+void launch_fitq2_packed_lm_head_argmax(
+    uint8_t code_v2, const uint32_t* streams, const float* s_row, float unit, int a8_block_size,
+    const int8_t* x_i8, const float* x_scale, const int32_t* x_sum, const float* x_wsum,
+    int R, int V, int v0_offset, int K,
+    float output_multiplier, float final_logit_softcap,
     float* d_blk_val, int32_t* d_blk_idx,
     int32_t* d_argmax_out, float* d_maxval_out,
     cudaStream_t s);

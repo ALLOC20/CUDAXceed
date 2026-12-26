@@ -158,6 +158,194 @@ void decode_tile_256_impl(const uint32_t* words, uint8_t q_out[256]) {
 }
 
 #if VX_FITQ2_CPU_X86
+struct V4GroupPlanMoe {
+  int base = 0;
+  int idx_hi[8] = {};
+  int idx_lo[8] = {};
+  int sh_l[8] = {};
+  int sh_r[8] = {};
+};
+
+template <Fitq2Code CODE, int G>
+constexpr V4GroupPlanMoe make_v4_group_plan_moe() {
+  constexpr Fitq2CodeSpec sp = fitq2_code_spec_value(CODE);
+  constexpr int kS_c = sp.kS_c;
+  constexpr int L = sp.L;
+  constexpr int w_c = ring_word_counts(64, sp).w_c;
+  constexpr int B = 64 * kS_c;
+  static_assert(sp.V == 4 && B == 32 * w_c && w_c >= 4, "V==4 full tile invariant");
+
+  V4GroupPlanMoe p{};
+  if constexpr (G == 0) {
+    p.base = 0;
+    for (int i = 0; i < 8; ++i) {
+      int s0 = ((i + 1) * kS_c - L) % B;
+      if (s0 < 0) s0 += B;
+      const int j = s0 >> 5;
+      const int off = s0 & 31;
+      const int j_lo = (j + 1 == w_c) ? 0 : (j + 1);
+      auto map0 = [](int idx) constexpr -> int {
+        return (idx == w_c - 1) ? 0 : (idx + 1);
+      };
+      p.sh_l[i] = off;
+      p.sh_r[i] = (L == 24 && off <= 8) ? 32 : (32 - off);
+      p.idx_hi[i] = map0(j);
+      p.idx_lo[i] = (p.sh_r[i] >= 32) ? p.idx_hi[i] : map0(j_lo);
+    }
+  } else {
+    const int s0_first = ((8 * G + 1) * kS_c - L) % B;
+    const int j_min = s0_first >> 5;
+    p.base = (j_min <= w_c - 4) ? j_min : (w_c - 4);
+    for (int i = 0; i < 8; ++i) {
+      const int t = 8 * G + i;
+      int s0 = ((t + 1) * kS_c - L) % B;
+      if (s0 < 0) s0 += B;
+      const int j = s0 >> 5;
+      const int off = s0 & 31;
+      const int j_lo = (j + 1 == w_c) ? 0 : (j + 1);
+      p.sh_l[i] = off;
+      p.sh_r[i] = (L == 24 && off <= 8) ? 32 : (32 - off);
+      p.idx_hi[i] = j - p.base;
+      p.idx_lo[i] = (p.sh_r[i] >= 32) ? p.idx_hi[i] : (j_lo - p.base);
+    }
+  }
+  return p;
+}
+
+template <Fitq2Code CODE, int G>
+VX_FITQ2_AVX2_FN inline __m256i decode_8steps_v4_moe_avx2(
+    const uint32_t* words, const uint32_t* wf,
+    const __m256i vK0, const __m256i vK1, const __m256i v0F) {
+  constexpr Fitq2CodeSpec sp = fitq2_code_spec_value(CODE);
+  constexpr int w_c = ring_word_counts(64, sp).w_c;
+  constexpr V4GroupPlanMoe P = make_v4_group_plan_moe<CODE, G>();
+
+  __m128i v4;
+  if constexpr (G == 0) {
+    v4 = _mm_setr_epi32(static_cast<int>(words[w_c - 1]),
+                        static_cast<int>(words[0]),
+                        static_cast<int>(words[1]),
+                        static_cast<int>(words[2]));
+  } else {
+    v4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(words + P.base));
+  }
+  const __m256i vw = _mm256_broadcastsi128_si256(v4);
+  struct Shuf32 { uint8_t b[32]; };
+  constexpr auto make_shuf_b = [](const int (&idx)[8]) constexpr -> Shuf32 {
+    Shuf32 m{};
+    for (int lane = 0; lane < 8; ++lane) {
+      const uint8_t b0 = static_cast<uint8_t>(idx[lane] * 4);
+      m.b[lane * 4 + 0] = b0;
+      m.b[lane * 4 + 1] = static_cast<uint8_t>(b0 + 1);
+      m.b[lane * 4 + 2] = static_cast<uint8_t>(b0 + 2);
+      m.b[lane * 4 + 3] = static_cast<uint8_t>(b0 + 3);
+    }
+    return m;
+  };
+  constexpr Shuf32 m_hi = make_shuf_b(P.idx_hi);
+  constexpr Shuf32 m_lo = make_shuf_b(P.idx_lo);
+  alignas(32) static constexpr uint8_t kShufHi[32] = {
+      m_hi.b[0],  m_hi.b[1],  m_hi.b[2],  m_hi.b[3],  m_hi.b[4],  m_hi.b[5],  m_hi.b[6],  m_hi.b[7],
+      m_hi.b[8],  m_hi.b[9],  m_hi.b[10], m_hi.b[11], m_hi.b[12], m_hi.b[13], m_hi.b[14], m_hi.b[15],
+      m_hi.b[16], m_hi.b[17], m_hi.b[18], m_hi.b[19], m_hi.b[20], m_hi.b[21], m_hi.b[22], m_hi.b[23],
+      m_hi.b[24], m_hi.b[25], m_hi.b[26], m_hi.b[27], m_hi.b[28], m_hi.b[29], m_hi.b[30], m_hi.b[31]};
+  alignas(32) static constexpr uint8_t kShufLo[32] = {
+      m_lo.b[0],  m_lo.b[1],  m_lo.b[2],  m_lo.b[3],  m_lo.b[4],  m_lo.b[5],  m_lo.b[6],  m_lo.b[7],
+      m_lo.b[8],  m_lo.b[9],  m_lo.b[10], m_lo.b[11], m_lo.b[12], m_lo.b[13], m_lo.b[14], m_lo.b[15],
+      m_lo.b[16], m_lo.b[17], m_lo.b[18], m_lo.b[19], m_lo.b[20], m_lo.b[21], m_lo.b[22], m_lo.b[23],
+      m_lo.b[24], m_lo.b[25], m_lo.b[26], m_lo.b[27], m_lo.b[28], m_lo.b[29], m_lo.b[30], m_lo.b[31]};
+  alignas(32) static constexpr int kShL[8] = {
+      P.sh_l[0], P.sh_l[1], P.sh_l[2], P.sh_l[3], P.sh_l[4], P.sh_l[5], P.sh_l[6], P.sh_l[7]};
+  alignas(32) static constexpr int kShR[8] = {
+      P.sh_r[0], P.sh_r[1], P.sh_r[2], P.sh_r[3], P.sh_r[4], P.sh_r[5], P.sh_r[6], P.sh_r[7]};
+  const __m256i vhi = _mm256_shuffle_epi8(vw, _mm256_load_si256(reinterpret_cast<const __m256i*>(kShufHi)));
+  const __m256i vlo = _mm256_shuffle_epi8(vw, _mm256_load_si256(reinterpret_cast<const __m256i*>(kShufLo)));
+  const __m256i v_shl = _mm256_load_si256(reinterpret_cast<const __m256i*>(kShL));
+  const __m256i v_shr = _mm256_load_si256(reinterpret_cast<const __m256i*>(kShR));
+  __m256i vst = _mm256_or_si256(_mm256_sllv_epi32(vhi, v_shl), _mm256_srlv_epi32(vlo, v_shr));
+  if constexpr (sp.L == 24) vst = _mm256_srli_epi32(vst, 8);
+
+  const __m256i vA = _mm256_mullo_epi32(vst, vK0);
+  const __m256i vQ2 = _mm256_add_epi8(_mm256_and_si256(vA, v0F),
+                                      _mm256_and_si256(_mm256_srli_epi32(vA, 4), v0F));
+  __m256i vcw;
+  if constexpr (sp.family == Fitq2Family::Q2) {
+    (void)vK1;
+    vcw = vQ2;
+  } else if constexpr (sp.family == Fitq2Family::Q3) {
+    vcw = _mm256_add_epi8(vQ2, _mm256_and_si256(_mm256_mullo_epi32(vst, vK1), v0F));
+  } else {
+    const __m256i vB = _mm256_mullo_epi32(vst, vK1);
+    const __m256i vB2 = _mm256_add_epi8(_mm256_and_si256(vB, v0F),
+                                        _mm256_and_si256(_mm256_srli_epi32(vB, 4), v0F));
+    vcw = _mm256_add_epi8(vQ2, vB2);
+  }
+  if constexpr (sp.f_bits == 0) {
+    (void)wf;
+    return vcw;
+  } else if constexpr (sp.f_bits == 1) {
+    const __m256i vfw = _mm256_and_si256(
+        _mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(wf[G])), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)),
+        _mm256_set1_epi32(0x01010101));
+    return _mm256_add_epi32(vcw, _mm256_slli_epi32(vfw, 3));
+  } else if constexpr (sp.f_bits == 2) {
+    const int u0 = static_cast<int>(wf[2 * G + 0]);
+    const int u1 = static_cast<int>(wf[2 * G + 1]);
+    const __m256i vfw = _mm256_and_si256(
+        _mm256_srlv_epi32(_mm256_setr_epi32(u0, u0, u0, u0, u1, u1, u1, u1), _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6)),
+        _mm256_set1_epi32(0x03030303));
+    return _mm256_add_epi32(vcw, _mm256_slli_epi32(vfw, 2));
+  } else if constexpr (sp.f_bits == 3) {
+    const uint32_t u0 = wf[3 * G + 0], u1 = wf[3 * G + 1], u2 = wf[3 * G + 2];
+    const __m256i vfw = _mm256_setr_epi32(
+        static_cast<int>(u0 & 0x07070707u), static_cast<int>((u0 >> 3) & 0x07070707u),
+        static_cast<int>(u1 & 0x07070707u), static_cast<int>((u1 >> 3) & 0x07070707u),
+        static_cast<int>(u2 & 0x07070707u), static_cast<int>((u2 >> 3) & 0x07070707u),
+        static_cast<int>(((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u)),
+        static_cast<int>(((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u)));
+    return _mm256_add_epi32(_mm256_slli_epi32(vcw, 2), _mm256_sub_epi32(_mm256_slli_epi32(vfw, 3), vfw));
+  } else {
+    const int u0 = static_cast<int>(wf[4 * G + 0]), u1 = static_cast<int>(wf[4 * G + 1]);
+    const int u2 = static_cast<int>(wf[4 * G + 2]), u3 = static_cast<int>(wf[4 * G + 3]);
+    const __m256i vfw = _mm256_and_si256(
+        _mm256_srlv_epi32(_mm256_setr_epi32(u0, u0, u1, u1, u2, u2, u3, u3), _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4)),
+        v0F);
+    return _mm256_add_epi32(_mm256_add_epi32(_mm256_slli_epi32(vcw, 1), vcw), _mm256_slli_epi32(vfw, 2));
+  }
+}
+
+template <Fitq2Code CODE>
+VX_FITQ2_AVX2_FN inline void decode_tile_256_v4_avx2(const uint32_t* words, __m256i (&vq)[8],
+                                                     const __m256i vK0, const __m256i vK1, const __m256i v0F) {
+  constexpr Fitq2CodeSpec sp = fitq2_code_spec_value(CODE);
+  if constexpr (sp.V == 4) {
+    constexpr int w_c = ring_word_counts(64, sp).w_c;
+    const uint32_t* wf = words + w_c;
+    vq[0] = decode_8steps_v4_moe_avx2<CODE, 0>(words, wf, vK0, vK1, v0F);
+    vq[1] = decode_8steps_v4_moe_avx2<CODE, 1>(words, wf, vK0, vK1, v0F);
+    vq[2] = decode_8steps_v4_moe_avx2<CODE, 2>(words, wf, vK0, vK1, v0F);
+    vq[3] = decode_8steps_v4_moe_avx2<CODE, 3>(words, wf, vK0, vK1, v0F);
+    vq[4] = decode_8steps_v4_moe_avx2<CODE, 4>(words, wf, vK0, vK1, v0F);
+    vq[5] = decode_8steps_v4_moe_avx2<CODE, 5>(words, wf, vK0, vK1, v0F);
+    vq[6] = decode_8steps_v4_moe_avx2<CODE, 6>(words, wf, vK0, vK1, v0F);
+    vq[7] = decode_8steps_v4_moe_avx2<CODE, 7>(words, wf, vK0, vK1, v0F);
+  } else {
+    (void)vK0; (void)vK1; (void)v0F;
+    alignas(32) uint8_t q_tile[256];
+    decode_tile_256_impl<CODE>(words, q_tile);
+    for (int g = 0; g < 8; ++g) {
+      vq[g] = _mm256_load_si256(reinterpret_cast<const __m256i*>(q_tile + g * 32));
+    }
+  }
+}
+
+VX_FITQ2_AVX2_FN inline __m256i reduce_4pairs_moe_avx2(
+    __m256i p0, __m256i p1, __m256i p2, __m256i p3, __m256i v_interleave) {
+  const __m256i h01 = _mm256_hadd_epi32(p0, p1);
+  const __m256i h23 = _mm256_hadd_epi32(p2, p3);
+  return _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(h01, h23), v_interleave);
+}
+
 VX_FITQ2_AVX2_FN inline int32_t hsum_epi32_avx2(__m256i v) {
   const __m128i lo = _mm256_castsi256_si128(v);
   const __m128i hi = _mm256_extracti128_si256(v, 1);
@@ -176,18 +364,32 @@ VX_FITQ2_AVX2_FN inline float hsum_ps_avx2(__m256 v) {
   return _mm_cvtss_f32(s);
 }
 
-// Zero-saturation unsigned-u8 x signed-i8 dot product over 16 elements in exact int32 (bit-exact with GPU dp4a.u32.s32).
-VX_FITQ2_AVX2_FN inline __m256i dot16_u8_s8_acc_avx2(const uint8_t* q16, __m256i x16_i16, __m256i acc) {
-  const __m128i qv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q16));
-  const __m256i q16_i16 = _mm256_cvtepu8_epi16(qv);
-  const __m256i p = _mm256_madd_epi16(q16_i16, x16_i16);
-  return _mm256_add_epi32(acc, p);
+template <bool SAFE_MADDUBS>
+VX_FITQ2_AVX2_FN inline __m256i dot_2rows_moe_avx2(
+    __m256i vq, __m256i vx_bcast, __m256i x16_i16, __m256i v_ones) {
+  if constexpr (SAFE_MADDUBS) {
+    (void)x16_i16;
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(vq, vx_bcast), v_ones);
+  } else {
+    (void)vx_bcast;
+    (void)v_ones;
+    const __m256i plo = _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm256_castsi256_si128(vq)), x16_i16);
+    const __m256i phi = _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm256_extracti128_si256(vq, 1)), x16_i16);
+    const __m128i slo = _mm_add_epi32(_mm256_castsi256_si128(plo), _mm256_extracti128_si256(plo, 1));
+    const __m128i shi = _mm_add_epi32(_mm256_castsi256_si128(phi), _mm256_extracti128_si256(phi, 1));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(slo), shi, 1);
+  }
 }
 
-VX_FITQ2_AVX2_FN void linear_packed_a8_avx2(const CpuMatView& mat, const CpuActQuant& act,
-                                            float* y_out, bool add_to_y) {
-  const Fitq2CodeSpec* sp = fitq2_code_spec(mat.code);
-  if (!sp) fail("fitq2::cpu: invalid Fitq2Code {}", static_cast<int>(mat.code));
+template <Fitq2Code CODE>
+VX_FITQ2_AVX2_FN void linear_packed_a8_code_avx2(const CpuMatView& mat, const CpuActQuant& act,
+                                                 float* y_out, bool add_to_y) {
+  constexpr Fitq2CodeSpec sp = fitq2_code_spec_value(CODE);
+  constexpr bool kSafeMaddubs = !sp.needs_xor_128();
+  constexpr int kW = sp.W;
+  constexpr int64_t kC2 = static_cast<int64_t>(sp.c256) / 128;
+  constexpr int kNtChunk = 16;
+
   const int N = mat.N;
   const int K = mat.K;
   const int M = act.M;
@@ -195,34 +397,74 @@ VX_FITQ2_AVX2_FN void linear_packed_a8_avx2(const CpuMatView& mat, const CpuActQ
   const int b_a8 = act.block_size;
   const int n_blocks = act.n_blocks;
   const int tiles_per_blk = b_a8 / 16;
-  const int W = sp->W;
-  const int64_t c2 = static_cast<int64_t>(sp->c256) / 128;  // exact 2 * centre for all 15 codes
   const float unit = mat.unit;
   const uint32_t* streams = mat.streams;
   const float* s_row = mat.s_row;
 
-  // Tile up to 4 tokens per pass to amortize trellis tile decode 4x.
+  const __m256i vK0 = _mm256_setr_epi32(
+      static_cast<int>(0xA4B0A0D3u), static_cast<int>(0x56A38BFBu),
+      static_cast<int>(0x67BC822Du), static_cast<int>(0xED744423u),
+      static_cast<int>(0xA4B0A0D3u), static_cast<int>(0x56A38BFBu),
+      static_cast<int>(0x67BC822Du), static_cast<int>(0xED744423u));
+  const __m256i vK1 = _mm256_setr_epi32(
+      static_cast<int>(0xCA260199u), static_cast<int>(0xE0A3BAE7u),
+      static_cast<int>(0x30541CA5u), static_cast<int>(0x6764AA37u),
+      static_cast<int>(0xCA260199u), static_cast<int>(0xE0A3BAE7u),
+      static_cast<int>(0x30541CA5u), static_cast<int>(0x6764AA37u));
+  const __m256i v0F = _mm256_set1_epi32(0x0F0F0F0F);
+  const __m256i v_ones = _mm256_set1_epi16(1);
+  const __m256i v_interleave = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+  alignas(32) float f_acc[4][kNtChunk * 16];
+  alignas(32) int32_t acc_blk[4][kNtChunk * 16];
+
   for (int m0 = 0; m0 < M; m0 += 4) {
     const int mlen = std::min(4, M - m0);
-    for (int nt = 0; nt < tr_n; ++nt) {
-      float f_acc[4][16] = {};
+    for (int ntc = 0; ntc < tr_n; ntc += kNtChunk) {
+      const int n_cnt = std::min(kNtChunk, tr_n - ntc);
+      const int rows_here = n_cnt * 16;
+      for (int tm = 0; tm < mlen; ++tm) {
+        std::memset(f_acc[tm], 0, static_cast<size_t>(rows_here) * sizeof(float));
+      }
       for (int bi = 0; bi < n_blocks; ++bi) {
-        __m256i vacc[4][16];
         for (int tm = 0; tm < mlen; ++tm) {
-          for (int r = 0; r < 16; ++r) vacc[tm][r] = _mm256_setzero_si256();
+          std::memset(acc_blk[tm], 0, static_cast<size_t>(rows_here) * sizeof(int32_t));
         }
         const int kt0 = bi * tiles_per_blk;
         for (int t_off = 0; t_off < tiles_per_blk; ++t_off) {
           const int kt = kt0 + t_off;
-          const uint32_t* tw = streams + (static_cast<size_t>(kt) * tr_n + nt) * static_cast<size_t>(W);
-          alignas(32) uint8_t q_tile[256];
-          decode_tile_256_u8(tw, mat.code, q_tile);
+          __m256i vx_bcast[4];
+          __m256i x16_i16[4];
           for (int tm = 0; tm < mlen; ++tm) {
-            const int8_t* xp = act.a.data() + static_cast<size_t>(m0 + tm) * K + static_cast<size_t>(kt) * 16;
+            const int8_t* xp = act.a.data() + static_cast<size_t>(m0 + tm) * K + static_cast<size_t>(kt) * 16u;
             const __m128i xv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xp));
-            const __m256i x16 = _mm256_cvtepi8_epi16(xv);
-            for (int r = 0; r < 16; ++r) {
-              vacc[tm][r] = dot16_u8_s8_acc_avx2(q_tile + r * 16, x16, vacc[tm][r]);
+            vx_bcast[tm] = _mm256_broadcastsi128_si256(xv);
+            x16_i16[tm] = kSafeMaddubs ? _mm256_setzero_si256() : _mm256_cvtepi8_epi16(xv);
+          }
+          const uint32_t* w_base = streams + (static_cast<size_t>(kt) * tr_n + ntc) * static_cast<size_t>(kW);
+          for (int ti = 0; ti < n_cnt; ++ti) {
+            const uint32_t* tw = w_base + static_cast<size_t>(ti) * static_cast<size_t>(kW);
+            if (ti + 2 < n_cnt) {
+              _mm_prefetch(reinterpret_cast<const char*>(tw + 2 * kW), _MM_HINT_T0);
+            }
+            __m256i vq[8];
+            decode_tile_256_v4_avx2<CODE>(tw, vq, vK0, vK1, v0F);
+            for (int tm = 0; tm < mlen; ++tm) {
+              const __m256i r_lo = reduce_4pairs_moe_avx2(
+                  dot_2rows_moe_avx2<kSafeMaddubs>(vq[0], vx_bcast[tm], x16_i16[tm], v_ones),
+                  dot_2rows_moe_avx2<kSafeMaddubs>(vq[1], vx_bcast[tm], x16_i16[tm], v_ones),
+                  dot_2rows_moe_avx2<kSafeMaddubs>(vq[2], vx_bcast[tm], x16_i16[tm], v_ones),
+                  dot_2rows_moe_avx2<kSafeMaddubs>(vq[3], vx_bcast[tm], x16_i16[tm], v_ones), v_interleave);
+              const __m256i r_hi = reduce_4pairs_moe_avx2(
+                  dot_2rows_moe_avx2<kSafeMaddubs>(vq[4], vx_bcast[tm], x16_i16[tm], v_ones),
+                  dot_2rows_moe_avx2<kSafeMaddubs>(vq[5], vx_bcast[tm], x16_i16[tm], v_ones),
+                  dot_2rows_moe_avx2<kSafeMaddubs>(vq[6], vx_bcast[tm], x16_i16[tm], v_ones),
+                  dot_2rows_moe_avx2<kSafeMaddubs>(vq[7], vx_bcast[tm], x16_i16[tm], v_ones), v_interleave);
+              int32_t* dst_a = acc_blk[tm] + ti * 16;
+              _mm256_store_si256(reinterpret_cast<__m256i*>(dst_a + 0),
+                                 _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(dst_a + 0)), r_lo));
+              _mm256_store_si256(reinterpret_cast<__m256i*>(dst_a + 8),
+                                 _mm256_add_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(dst_a + 8)), r_hi));
             }
           }
         }
@@ -230,22 +472,44 @@ VX_FITQ2_AVX2_FN void linear_packed_a8_avx2(const CpuMatView& mat, const CpuActQ
           const size_t b_idx = static_cast<size_t>(m0 + tm) * n_blocks + bi;
           const float x_sc = act.scale[b_idx];
           const int64_t sa = static_cast<int64_t>(act.sum_a[b_idx]);
-          for (int r = 0; r < 16; ++r) {
-            const int32_t blk_dot = hsum_epi32_avx2(vacc[tm][r]);
-            const int64_t centered2 = 2LL * static_cast<int64_t>(blk_dot) - c2 * sa;
+          for (int r = 0; r < rows_here; ++r) {
+            const int64_t centered2 = 2LL * static_cast<int64_t>(acc_blk[tm][r]) - kC2 * sa;
             f_acc[tm][r] += static_cast<float>(centered2) * 0.5f * x_sc;
           }
         }
       }
+      const int r0 = ntc * 16;
       for (int tm = 0; tm < mlen; ++tm) {
-        float* dst = y_out + static_cast<size_t>(m0 + tm) * N + static_cast<size_t>(nt) * 16;
-        for (int r = 0; r < 16; ++r) {
-          const float val = f_acc[tm][r] * (s_row[nt * 16 + r] * unit);
+        float* dst = y_out + static_cast<size_t>(m0 + tm) * N + r0;
+        for (int r = 0; r < rows_here; ++r) {
+          const float val = f_acc[tm][r] * (s_row[r0 + r] * unit);
           if (add_to_y) dst[r] += val;
           else dst[r] = val;
         }
       }
     }
+  }
+}
+
+VX_FITQ2_AVX2_FN void linear_packed_a8_avx2(const CpuMatView& mat, const CpuActQuant& act,
+                                            float* y_out, bool add_to_y) {
+  switch (mat.code) {
+    case Fitq2Code::FQ0P5:  linear_packed_a8_code_avx2<Fitq2Code::FQ0P5>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ0P75: linear_packed_a8_code_avx2<Fitq2Code::FQ0P75>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ1:    linear_packed_a8_code_avx2<Fitq2Code::FQ1>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ1P25: linear_packed_a8_code_avx2<Fitq2Code::FQ1P25>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ1P5:  linear_packed_a8_code_avx2<Fitq2Code::FQ1P5>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ1P75: linear_packed_a8_code_avx2<Fitq2Code::FQ1P75>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ2:    linear_packed_a8_code_avx2<Fitq2Code::FQ2>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ2P5:  linear_packed_a8_code_avx2<Fitq2Code::FQ2P5>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ3:    linear_packed_a8_code_avx2<Fitq2Code::FQ3>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ3P5:  linear_packed_a8_code_avx2<Fitq2Code::FQ3P5>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ4:    linear_packed_a8_code_avx2<Fitq2Code::FQ4>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ4P5:  linear_packed_a8_code_avx2<Fitq2Code::FQ4P5>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ5:    linear_packed_a8_code_avx2<Fitq2Code::FQ5>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ5P5:  linear_packed_a8_code_avx2<Fitq2Code::FQ5P5>(mat, act, y_out, add_to_y); return;
+    case Fitq2Code::FQ6:    linear_packed_a8_code_avx2<Fitq2Code::FQ6>(mat, act, y_out, add_to_y); return;
+    default: fail("fitq2::cpu: invalid Fitq2Code {}", static_cast<int>(mat.code));
   }
 }
 

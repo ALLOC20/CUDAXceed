@@ -123,15 +123,28 @@ __device__ __forceinline__ uint32_t d_decode_step4(const uint32_t* sm, const uin
   const uint32_t A = st * d_fitq2_k0(ph);
   uint32_t cw = 0u;
   if constexpr (spec.family == Fitq2Family::Q2) {
-    cw = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+    cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
   } else if constexpr (spec.family == Fitq2Family::Q3) {
     const uint32_t Bw = st * d_fitq2_k1(ph);
-    cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+    cw = ((A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
   } else {  // Q4
     const uint32_t Bw = st * d_fitq2_k1(ph);
-    cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
+    cw = ((A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu)) +
+         ((Bw & 0x0F0F0F0Fu) + ((Bw >> 4) & 0x0F0F0F0Fu));
   }
-  if constexpr (f_bits > 0) {
+  if constexpr (f_bits == 1) {
+    // fq3: sc=1, delta=8 -> zero IMUL!
+    const uint32_t fw = (wf[t >> 3] >> (t & 7)) & 0x01010101u;
+    return cw + (fw << 3);
+  } else if constexpr (f_bits == 2) {
+    // fq3p5, fq4, fq4p5: sc=1, delta=4 -> zero IMUL!
+    const uint32_t fw = (wf[t >> 2] >> ((t & 3) << 1)) & 0x03030303u;
+    return cw + (fw << 2);
+  } else if constexpr (f_bits == 4) {
+    // fq5p5, fq6: sc=3, delta=4
+    const uint32_t fw = (wf[t >> 1] >> ((t & 1) << 2)) & 0x0F0F0F0Fu;
+    return cw * 3u + (fw << 2);
+  } else if constexpr (f_bits > 0) {
     const uint32_t fw = extract_fine_word(wf, t, f_bits);
     return static_cast<uint32_t>(spec.sc) * cw + static_cast<uint32_t>(spec.delta) * fw;
   } else {
@@ -166,10 +179,10 @@ __device__ __forceinline__ void d_decode_lane_2quads(
     if constexpr (spec.family == Fitq2Family::U4_V8) {
       q0 = A & 0x0F0F0F0Fu;
       q1 = (A >> 4) & 0x0F0F0F0Fu;
-    } else {  // Q2
+    } else {  // Q2 (zero IMUL!)
       const uint32_t Bw = st * d_fitq2_k1(ph);
-      q0 = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
-      q1 = Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu);
+      q0 = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+      q1 = (Bw & 0x0F0F0F0Fu) + ((Bw >> 4) & 0x0F0F0F0Fu);
     }
   } else {  // V == 4
     const int t0 = (r_in << 2) + (half << 1);
@@ -179,14 +192,28 @@ __device__ __forceinline__ void d_decode_lane_2quads(
   }
 }
 
-// Coalesced 8-byte (uint2) load of one full 16x16 FITQ 2.0 tile into shared memory (W is even for all 15 codes).
+// Coalesced 16-byte (`uint4` when W%4==0) or 8-byte (`uint2`) load of one full 16x16 FITQ 2.0 tile into SMEM.
 template <Fitq2Code CODE>
 __device__ __forceinline__ void d_load_tile_smem(const uint32_t* tile_ptr, uint32_t* sm, int lane) {
   constexpr Fitq2CodeSpec spec = fitq2_code_spec_value(CODE);
+  if constexpr ((spec.W & 3) == 0) {
+    constexpr int W4 = spec.W >> 2;
+    if ((reinterpret_cast<uintptr_t>(tile_ptr) & 15u) == 0u) {
+      if (lane < W4) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(tile_ptr) + lane);
+        sm[4 * lane + 0] = v.x;
+        sm[4 * lane + 1] = v.y;
+        sm[4 * lane + 2] = v.z;
+        sm[4 * lane + 3] = v.w;
+      }
+      __syncwarp();
+      return;
+    }
+  }
   constexpr int W2 = spec.W >> 1;
   static_assert((spec.W & 1) == 0 && W2 <= 32, "W must be even and <= 64");
   if (lane < W2) {
-    const uint2 v = reinterpret_cast<const uint2*>(tile_ptr)[lane];
+    const uint2 v = __ldg(reinterpret_cast<const uint2*>(tile_ptr) + lane);
     sm[2 * lane + 0] = v.x;
     sm[2 * lane + 1] = v.y;
   }
