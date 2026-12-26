@@ -39,6 +39,7 @@
 #include "core/kv_mode.h"
 #include "gemma4/gemma4_engine.h"
 #include "gguf/gguf.h"
+#include "gpu/qwen4_fitq2_engine.h"
 #include "kern/registry.h"
 #include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
@@ -4194,6 +4195,10 @@ class GpuBackend final : public Backend {
 };
 
 std::unique_ptr<Backend> make_gpu(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
+  if (mf.is_fitq2() && mb.hp.arch_kind == model::ArchKind::Qwen4Exp) {
+    spec::dflash2::set_runtime_model_dir("");
+    return qwen4_fitq2::make_gpu_backend(mf, mb, o, notes);
+  }
   if (mb.hp.is_mistral5()) {
     spec::dflash2::set_runtime_model_dir("");
     return mistral5::make_gpu_backend(mf, mb, o, notes);
