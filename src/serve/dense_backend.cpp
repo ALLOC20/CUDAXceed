@@ -211,9 +211,9 @@ class DenseBackend final : public Backend {
       ecfg.paged_kv_pool_tokens = resolved.paged_kv_pool_tokens;
     };
 
-    const bool is_fitq1 = fitq::FitqFile::is_fitq_path(mp);
+    const bool is_any_fitq = axd::fitq::is_any_fitq_path(mp);
 
-    if (is_fitq1) {
+    if (is_any_fitq) {
       fitq_weights_ = std::make_unique<axd::fitq::Fitq1DenseWeights>(axd::fitq::bind_dense_fitq(mp));
       finalize_ctx_and_pool(fitq_weights_->spec);
       if (has_opt(opt, "lora")) {
@@ -261,7 +261,7 @@ class DenseBackend final : public Backend {
 
     info_.name = std::format("gpu dense {} ({}) sm_{}{} [{}]",
                              axd::model::family_name(spec.family),
-                             spec.is_fitq1_container ? "fitq1" : "gguf",
+                             spec.is_fitq2_container ? "fitq2" : (spec.is_fitq1_container ? "fitq1" : "gguf"),
                              hw.cc_major, hw.cc_minor, tier.tier_slug);
     info_.n_vocab = spec.n_vocab;
     info_.eos = eos_tokens;

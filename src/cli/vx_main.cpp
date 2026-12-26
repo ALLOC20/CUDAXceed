@@ -407,7 +407,7 @@ int cmd_inspect(const Args& a) {
     all += sum;
     std::printf("  %s  %llu bytes, %s v%u, %zu tensors, %zu keys, data at %llu, tensor bytes %llu\n",
                 sh.path.filename().string().c_str(), static_cast<unsigned long long>(sh.file_size),
-                mf.is_fitq() ? "FITQ" : "GGUF", sh.version,
+                mf.is_fitq2() ? "FITQ2" : (mf.is_fitq() ? "FITQ" : "GGUF"), sh.version,
                 sh.tensors.size(), sh.kv.size(), static_cast<unsigned long long>(sh.data_start),
                 static_cast<unsigned long long>(sum));
   }
@@ -2304,7 +2304,7 @@ int cmd_sim(const Args& a) {
 int cmd_dequant(const Args& a) {
   if (a.pos.size() < 5) fail("usage: vx dequant <model.gguf> <tensor> <row0> <nrows> <out.f32>");
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
-  if (mf.is_fitq()) fail("dequant: FITQ 1.0 containers are not supported by raw GGUF row dequant");
+  if (mf.is_fitq() || mf.is_fitq2()) fail("dequant: FITQ containers are not supported by raw GGUF row dequant");
   const auto* t = mf.tensor(a.pos[1]);
   if (!t) fail("no tensor {}", a.pos[1]);
   const int64_t row0 = parse_strict_i64(a.pos[2], "row0");
@@ -2814,8 +2814,14 @@ int main(int argc, char** argv) {
       return s.starts_with("hf:") || s.starts_with("hf://") ||
              s.starts_with("https://huggingface.co/") || s.starts_with("http://huggingface.co/");
     };
+    bool is_ds41_target = false;
+#if defined(CX_ENABLE_DS41)
+    if (!candidate_model.empty() && !looks_like_hf_spec(candidate_model)) {
+      is_ds41_target = ds41::is_deepseek_v41_model_path(utf8_path(candidate_model));
+    }
+#endif
     const bool is_dense_target =
-        !candidate_model.empty() &&
+        !candidate_model.empty() && !is_ds41_target &&
         (looks_like_hf_spec(candidate_model) || axd::cli::is_dense_model_path(utf8_path(candidate_model)));
     if (is_dense_target) {
       if (plan_rc < 0) {

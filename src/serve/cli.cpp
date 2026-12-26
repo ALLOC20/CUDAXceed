@@ -888,7 +888,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
       std::error_code ec;
       if (a.has("tok-dir")) {
         v = load_vocab_dir(utf8_path(a.get("tok-dir")));
-      } else if (m.dense_meta.is_fitq1_container) {
+      } else if (m.dense_meta.is_fitq1_container || m.dense_meta.is_fitq2_container) {
         if (!m.dense_meta.tokenizer_json_path.empty()) {
           v = load_vocab_dir(m.dense_meta.tokenizer_json_path.parent_path());
         } else if (fs::is_directory(mp, ec)) {

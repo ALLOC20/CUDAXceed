@@ -748,6 +748,13 @@ if(VX_CUDA)
   else()
     set(_CX_DFLASH2_SRC src/spec/dflash2_stub.cpp)
   endif()
+  add_library(vxfitq2_cuda STATIC
+    src/gpu/gpu_fitq2_moe.cu
+  )
+  target_compile_definitions(vxfitq2_cuda PRIVATE VX_HAVE_CUDA=1)
+  target_include_directories(vxfitq2_cuda PUBLIC src)
+  target_link_libraries(vxfitq2_cuda PUBLIC vxhost CUDA::cudart_static)
+
   add_library(vxcuda STATIC
     src/probe/probe_cuda.cu
     src/gpu/engine.cu
@@ -764,6 +771,7 @@ if(VX_CUDA)
     src/gpu/engine_hc3_expert.cu
     src/gpu/engine_kcheck.cu
     src/gpu/engine_pf_gemm.cu
+    src/gpu/qwen4_fitq2_engine.cu
     src/prefill/tpep_pf_ops.cu
     src/vision/vision_cuda.cu
     ${_CX_DFLASH2_SRC})
@@ -772,7 +780,7 @@ if(VX_CUDA)
     target_compile_definitions(vxcuda PRIVATE "VX_CUDA_BIN_DIR=\"${CUDAToolkit_BIN_DIR}\"")
   endif()
   target_include_directories(vxcuda PUBLIC src)
-  target_link_libraries(vxcuda PUBLIC vxhost CUDA::cudart_static)  # static runtime, no other CUDA library
+  target_link_libraries(vxcuda PUBLIC vxfitq2_cuda vxhost CUDA::cudart_static)  # static runtime, no other CUDA library
   target_compile_definitions(vx PRIVATE VX_HAVE_CUDA=1 VX_SERVE_GPU=1)
   target_link_libraries(vx PRIVATE vxcuda)
   target_sources(vx PRIVATE
@@ -888,6 +896,16 @@ target_include_directories(vx-fitq2-conformance-fixture PRIVATE src)
 target_include_directories(vx-fitq2-conformance-fixture SYSTEM PRIVATE third_party)
 target_link_libraries(vx-fitq2-conformance-fixture PRIVATE vxhost)
 add_test(NAME vx-fitq2-conformance-fixture COMMAND vx-fitq2-conformance-fixture)
+
+add_executable(vx-fitq2-moe-fixture tests/fitq2_moe_fixture.cpp)
+target_include_directories(vx-fitq2-moe-fixture PRIVATE src)
+target_include_directories(vx-fitq2-moe-fixture SYSTEM PRIVATE third_party)
+target_link_libraries(vx-fitq2-moe-fixture PRIVATE vxhost)
+if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
+  target_compile_definitions(vx-fitq2-moe-fixture PRIVATE CX_ENABLE_DS41=1)
+endif()
+add_test(NAME vx-fitq2-moe-fixture COMMAND vx-fitq2-moe-fixture)
+set_tests_properties(vx-fitq2-moe-fixture PROPERTIES TIMEOUT 60)
 
 add_executable(vx-vision-fixture tests/vision_fixture.cpp)
 target_include_directories(vx-vision-fixture PRIVATE src)

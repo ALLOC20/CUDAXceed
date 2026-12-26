@@ -42,6 +42,8 @@
 #endif
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
+#include "gpu/gpu_fitq2_moe.cuh"
+#include "gpu/qwen4_fitq2_engine.h"
 #include "kern/registry.h"
 #include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
@@ -634,10 +636,13 @@ int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
     f_hy4 = hy4::run_cli_kcheck(dev);
     std::printf("hy4-synth kernel check: %d failure(s)\n", f_hy4);
 #endif
-    return (f_q == 0 && f_m5 == 0 && f_m5_col == 0 && f_g4 == 0 && f_hy4 == 0) ? 0 : 2;
+    const int f_fq2 = fitq2::gpu::run_fitq2_moe_synthetic_kcheck(dev);
+    std::printf("fitq2_moe synthetic kernel check: %d failure(s)\n", f_fq2);
+    return (f_q == 0 && f_m5 == 0 && f_m5_col == 0 && f_g4 == 0 && f_hy4 == 0 && f_fq2 == 0) ? 0 : 2;
   }
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
+  if (mf.is_fitq2() && mb.hp.arch_kind == model::ArchKind::Qwen4Exp) return qwen4_fitq2::run_cli_kcheck(mf, mb, o);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
   if (mb.hp.is_gemma4()) return gemma4::run_cli_kcheck(mf, mb, o);
 #if defined(CX_ENABLE_HY4)
@@ -835,6 +840,7 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
 #endif
   if (!has(o, "prompts") && !has(o, "prompts-list"))
     fail("usage: vx run <model.gguf> --prompts FILE[,FILE..] | --prompts-list FILE [options] (see src/cli/vx_gpu_cmd.cpp)");
+  if (mf.is_fitq2() && mb.hp.arch_kind == model::ArchKind::Qwen4Exp) return qwen4_fitq2::run_cli_run(mf, mb, o);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_run(mf, mb, o);
   if (mb.hp.is_gemma4()) return gemma4::run_cli_run(mf, mb, o);
   std::vector<Seq> seqs;

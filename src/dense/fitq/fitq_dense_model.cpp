@@ -1,6 +1,7 @@
 #include "fitq/fitq_dense_model.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -647,11 +648,24 @@ Fitq1DenseWeights bind_dense_fitq2(const std::filesystem::path& path,
 
   // Reject MoE models cleanly so CUDAXceed routes them to the MoE engine.
   if (tc.value("num_local_experts", 0) > 1 || tc.value("num_experts", 0) > 1 ||
-      tc.value("n_routed_experts", 0) > 1 || root_cfg.value("num_local_experts", 0) > 1) {
+      tc.value("n_routed_experts", 0) > 1 || root_cfg.value("num_local_experts", 0) > 1 ||
+      root_cfg.value("num_experts", 0) > 1 || root_cfg.value("n_routed_experts", 0) > 1) {
     vx::fail("bind_dense_fitq2: '{}' has multiple routed experts (MoE model)", vx::platform::path_to_utf8(path));
   }
+  {
+    std::string mt = tc.value("model_type", root_cfg.value("model_type", fm.model_type()));
+    for (char& ch : mt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (mt.find("moe") != std::string::npos || mt.find("qwen4") != std::string::npos ||
+        mt.find("deepseek_v4") != std::string::npos || mt.find("nemochonk") != std::string::npos ||
+        mt.find("mistral5") != std::string::npos || mt.find("hy_v4") != std::string::npos ||
+        mt.find("hy4") != std::string::npos) {
+      vx::fail("bind_dense_fitq2: '{}' has MoE model_type '{}'", vx::platform::path_to_utf8(path), mt);
+    }
+  }
   for (const auto& rec : fm.records()) {
-    if (rec.name.find(".experts.") != std::string::npos) {
+    if (rec.name.find(".experts.") != std::string::npos ||
+        rec.name.find("ffn_gate_exps") != std::string::npos ||
+        rec.name.find(".moe.") != std::string::npos) {
       vx::fail("bind_dense_fitq2: '{}' contains MoE tensor '{}'", vx::platform::path_to_utf8(path), rec.name);
     }
     if (rec.name.rfind("model.vision_tower.", 0) == 0 || rec.name.rfind("vision_tower.", 0) == 0 ||

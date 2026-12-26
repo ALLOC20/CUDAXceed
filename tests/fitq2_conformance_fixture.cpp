@@ -903,18 +903,23 @@ void test_synthetic_container_v2_and_faults() {
   {
     const fs::path d_corrupt = base / "corrupt_1bit";
     write_synthetic_v2_folder(d_corrupt, SyntheticV2Options{.multi_shard = false});
-    const auto m_pre = Fitq2Model::open(d_corrupt);
-    const auto& krec = m_pre.require("model.layers.0.self_attn.k_proj.weight");
-    const uint64_t flip_off = krec.streams.file_offset + 3ULL;
+    uint64_t flip_off = 0;
+    {
+      const auto m_pre = Fitq2Model::open(d_corrupt);
+      const auto& krec = m_pre.require("model.layers.0.self_attn.k_proj.weight");
+      flip_off = krec.streams.file_offset + 3ULL;
+    }
     // Flip 1 bit directly inside model.safetensors (preserving valid header/alignment)
     {
       std::fstream f(d_corrupt / "model.safetensors", std::ios::binary | std::ios::in | std::ios::out);
+      check(static_cast<bool>(f), "open corrupt_1bit model.safetensors for bit flip");
       f.seekg(static_cast<std::streamoff>(flip_off));
       char b = 0;
       f.read(&b, 1);
       b ^= 0x01;
       f.seekp(static_cast<std::streamoff>(flip_off));
       f.write(&b, 1);
+      check(static_cast<bool>(f), "write flipped bit to corrupt_1bit model.safetensors");
     }
     const auto m_bad = Fitq2Model::open(d_corrupt);
     bool threw_lazy = false;
