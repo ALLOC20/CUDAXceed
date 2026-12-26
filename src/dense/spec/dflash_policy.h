@@ -47,6 +47,10 @@ inline int ddtree_draft_depths(int block_size, int window) noexcept {
   return usable < block_size - 1 ? usable : 0;
 }
 
+// Verification rows per decoding step for an automatic --spec-m on Volta with Q4_K weights: the tensor core kernel
+// computes rows in groups of 8, so the 9th row costs as much as eight more.
+inline constexpr int kVoltaQ4kAutoRows = 8;
+
 // INT8 KV can amplify differences from the FP16 activation conversion.
 // Resolve once per process so graph capture and replay always use the same policy.
 inline bool volta_q4k_tc(bool int8_kv) noexcept {
@@ -55,6 +59,11 @@ inline bool volta_q4k_tc(bool int8_kv) noexcept {
     return value && std::string_view(value) == "1";
   }();
   return !int8_kv || opt_in;
+}
+
+// A single row selects target-only decode when a root + draft no longer fits.
+inline int auto_slot_window(int rows, int active) noexcept {
+  return std::max(1, rows / std::max(1, active));
 }
 
 inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
