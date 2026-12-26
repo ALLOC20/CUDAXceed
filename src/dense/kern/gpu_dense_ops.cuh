@@ -1127,7 +1127,7 @@ struct BatchSeqDesc {
 
 // Fast Specialized `head_dim == 128` Online-Softmax Multi-Warp FlashDecoding (`4.7 KiB` SMEM vs `18.5 KiB`,
 // `o_acc[4]` vs `o_acc[16]`, `__expf` Volta SFU, ZERO integer `%` inside KV loop -> 2-3x faster Decode/Tree Attention!):
-template <bool KV_INT8 = false, bool IS_BATCH = false, bool ORDERED_TREE = false>
+template <bool KV_INT8 = false, bool IS_BATCH = false, bool ORDERED_TREE = false, bool LINEAR_PREFIX = false>
 static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -1191,7 +1191,9 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
   const int pos_m = positions ? positions[m] : (sd.prefix_len + m_local);
   const int min_pos = is_sliding ? max(0, pos_m - sliding_window + 1) : 0;
   const int hist_begin = max(0, min_pos);
-  const int hist_end = min(sd.prefix_len, pos_m + 1);
+  // For linear prefill the entire slice is already in KV. Assign prior
+  // positions to the same warps regardless of how much prefix was cached.
+  const int hist_end = LINEAR_PREFIX ? pos_m : min(sd.prefix_len, pos_m + 1);
 
   int32_t qp = 0;
   float q_reg[4];
@@ -1272,7 +1274,18 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     }
   }
 
-  if constexpr (ORDERED_TREE) {
+  if constexpr (LINEAR_PREFIX) {
+    if (warp == 0) {
+      if (kv_slots) {
+        attend_slot(kv_slots[m]);
+      } else if (bt_row) {
+        const int bid = bt_row[pos_m >> 4];
+        if (bid >= 0) attend_slot((bid << 4) + (pos_m & 15));
+      } else {
+        attend_slot(sd.kv_base + (is_sliding ? pos_m % ring_mod : pos_m));
+      }
+    }
+  } else if constexpr (ORDERED_TREE) {
     // Match M=1 online softmax: ancestors continue the history stripes, then warp 0
     // handles self. Logical positions, not scratch slots, determine the SWA stripe.
     // One lane per local node. Parents precede children, so low bits come first.

@@ -801,6 +801,8 @@ struct GgufEngineImpl {
   cudaEvent_t pf_ev1 = nullptr;
   bool cur_prefill_imma4 = false;
   bool match_q4k_decode = false;
+  bool stable_q4k_batch = false;
+  bool prompt_rows = false;
 
   GgufEngineImpl(const ref::RawDenseWeights& rw, const plan::SplitPlan& sp, const EngineConfig& c,
                  StageSlice st = {})
@@ -855,6 +857,13 @@ struct GgufEngineImpl {
       kv_int8 = (!cfg.exact_fp32_fitq) && plan.opts.kv_fp8_or_q8;
     }
     max_slots = std::clamp(cfg.max_slots, 1, kMaxBatchSlots);
+    stable_q4k_batch = max_slots > 1 && kv_int8 && !cfg.exact_fp32_fitq &&
+        !spec.layers.empty() && kern::gpu::current_device_cc() == 70 &&
+        plan.host_pinned_dma_bytes == 0 && plan.host_avx2_ram_bytes == 0 &&
+        std::all_of(spec.layers.begin(), spec.layers.end(), [](const auto& layer) {
+          return layer.eff_wq_type() == static_cast<uint32_t>(vx::GgmlType::Q4_K) &&
+                 layer.head_dim == 128;
+        });
     slot_seq_len.assign(static_cast<size_t>(max_slots), 0);
     slot_max_seq.assign(static_cast<size_t>(max_slots), 0);
     slot_tok_history.assign(static_cast<size_t>(max_slots), {});
@@ -2678,15 +2687,27 @@ struct GgufEngineImpl {
     }();
     const bool use_1t_ffn = (decode_1t_ffn_cfg == 2) || (decode_1t_ffn_cfg == 1 && M > 64);
     const bool prefer_two_term = (!in_ffn_phase) || (!cur_prefill_imma4 && !use_1t_ffn);
+    // Prefix hits may shrink prefill to one row. Use the same conversion
+    // and K reduction for short tails and batched prompts.
+    if (stable_q4k_batch && prompt_rows && d_w != d_output_head && cfg.allow_imma &&
+        type == static_cast<uint32_t>(vx::GgmlType::Q4_K) &&
+        kern::gpu::ggml_gpu::q4k_tc::supported(d_w, rb, N, K, d_in, ld, M)) {
+      const auto sc = kern::gpu::get_volta_splitk_scratch(compute_stream);
+      if (sc.d_ws && sc.d_cnt && sc.ws_elems >= kern::gpu::ggml_gpu::q4k_tc::ws_floats(K) &&
+          kern::gpu::ggml_gpu::q4k_tc::launch(compute_stream, d_w, rb, N, K, d_in, ld, M,
+                                              out_segs, accumulate, sc.d_ws, sc.d_cnt)) return;
+    }
     // The staged Q4_K path rounds dequantized weights before the dot product.
-    // Match decode by accumulating code and offset terms separately during INT8 verification.
-    if (match_q4k_decode && type == static_cast<uint32_t>(vx::GgmlType::Q4_K) &&
+    // Match single-token decode by accumulating code and offset terms separately.
+    // Eight warps each cover four outputs, reusing weights across up to four tokens.
+    if ((match_q4k_decode || (stable_q4k_batch && !axd::spec::dflash2::volta_q4k_tc(true))) &&
+        type == static_cast<uint32_t>(vx::GgmlType::Q4_K) &&
         M >= 3 && N > 0 && K > 0 && K % 256 == 0 && ld % 4 == 0 && rb % 16 == 0 &&
         reinterpret_cast<uintptr_t>(d_in) % 16 == 0 && reinterpret_cast<uintptr_t>(d_w) % 16 == 0 &&
         !cfg.exact_fp32_fitq && kern::gpu::current_device_cc() == 70) {
       for (int row = 0; row < M; row += 4) {
-        kern::gpu::ggml_gpu::k_q4k_fast_gemv_direct<4, 2, 2, kern::gpu::OutSeg4>
-            <<<(N + 15) / 16, 256, 0, compute_stream>>>(
+        kern::gpu::ggml_gpu::k_q4k_fast_gemv_direct<4, 4, 2, kern::gpu::OutSeg4>
+            <<<(N + 31) / 32, 256, 0, compute_stream>>>(
                 d_w, rb, N, K, d_in + static_cast<size_t>(row) * ld, ld, std::min(4, M - row),
                 row, out_segs, accumulate);
       }
@@ -3246,6 +3267,7 @@ struct GgufEngineImpl {
       ScopedFlag(bool& r, bool v) : ref(r), prev(r) { ref = v; }
       ~ScopedFlag() { ref = prev; }
     } imma4_scope(cur_prefill_imma4, is_prefill_chunk);
+    ScopedFlag prompt_scope(prompt_rows, !h_tree_mask && (last_token_logits_only || skip_lm_head));
     ScopedFlag verify_scope(match_q4k_decode,
                             kv_int8 && !is_prefill_chunk && h_tree_mask &&
                             (batch_args ? batch_args->max_seq_toks : M) > 1 &&
@@ -3793,7 +3815,24 @@ struct GgufEngineImpl {
           pt1(3);  // QKVPrep+KVWrite
 
           pt0();
-          if (batch_args != nullptr) {
+          if (stable_q4k_batch && prompt_rows && !eff_d_vision_block_id) {
+            const dim3 grid(ls.n_head, M);
+            if (batch_args) {
+              kern::gpu::k_flash_tree_attention_d128<true, true, false, true><<<grid, 256, 0, compute_stream>>>(
+                  d_q, layer_k_cache, layer_v_cache, M, prefix_before, ls.n_head, ls.n_head_kv,
+                  ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
+                  eff_d_positions, d_layer_slots, nullptr, d_attn_out, layer_k_scale, layer_v_scale,
+                  nullptr, d_layer_bt_batch, nullptr,
+                  ls.is_sliding ? batch_args->d_seqs_swa : batch_args->d_seqs_glob,
+                  batch_args->d_tok_seq_id, bt_stride_batch);
+            } else {
+              kern::gpu::k_flash_tree_attention_d128<true, false, false, true><<<grid, 256, 0, compute_stream>>>(
+                  d_q, layer_k_cache, layer_v_cache, M, prefix_before, ls.n_head, ls.n_head_kv,
+                  ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
+                  eff_d_positions, d_attn_slots, nullptr, d_attn_out, layer_k_scale, layer_v_scale,
+                  eff_d_prefix_ptr, d_layer_bt_single);
+            }
+          } else if (batch_args != nullptr) {
             kern::gpu::launch_flash_attention_batch<true>(
                 compute_stream, d_q, layer_k_cache, layer_v_cache,
                 M, ls.is_sliding ? batch_args->d_seqs_swa : batch_args->d_seqs_glob,
