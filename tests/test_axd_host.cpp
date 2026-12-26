@@ -4901,8 +4901,8 @@ static void test_ddtree_draft_depths() {
   AXD_EXPECT(dflash2::ddtree_draft_depths(16, 32) == 0, "DDTree depth cap: window 32");
   AXD_EXPECT(dflash2::ddtree_draft_depths(8, 4) == 3, "DDTree depth cap: block 8, window 4");
   AXD_EXPECT(dflash2::ddtree_draft_depths(8, 8) == 0, "DDTree depth cap: block 8, window 8");
-  AXD_EXPECT(dflash2::auto_slot_window(2, 1) == 2, "INT8 Q4_K auto rows: one draft");
-  AXD_EXPECT(dflash2::auto_slot_window(2, 2) == 1, "INT8 Q4_K auto rows: target-only batch");
+  AXD_EXPECT(dflash2::auto_slot_window(1, 1) == 1, "INT8 Q4_K auto rows: target only");
+  AXD_EXPECT(dflash2::auto_slot_window(1, 2) == 1, "INT8 Q4_K auto rows: target-only batch");
   AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 0) == 8, "Volta Q4_K auto rows: active 0");
   AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 1) == 8, "Volta Q4_K auto rows: active 1");
   AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 2) == 4, "Volta Q4_K auto rows: active 2");

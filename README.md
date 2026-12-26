@@ -178,9 +178,9 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
   --kv-mode fp4 --no-relax --host 127.0.0.1 --port 8080
 ```
 
-**V100 and Q4_K.** When a single SM70 GPU holds the full model and all layer projections use Q4_K, DFlash shares an automatic budget of 8 verification rows with FP16 KV and 2 with INT8 KV. The server skips drafting for a step if fewer than two rows fit per active slot. A positive `--spec-m` overrides this policy.
+**V100 and Q4_K.** When a single SM70 GPU holds the full model and all layer projections use Q4_K, DFlash with FP16 KV shares 8 verification rows among active slots. The server skips drafting on steps with more than four active slots.
 
-With INT8 KV, verification uses the decode reduction order by default. Large explicit windows can be slower than `--no-drafter`. Set `AXD_VOLTA_Q4K_TC_INT8=1` before launch to enable the 3?32 row Tensor Core path and the 8-row automatic budget. FP16 rounding can change generated text even at temperature zero.
+With INT8 KV, automatic mode skips loading the GPU drafter and decodes one token per slot. To enable drafting, pass `--spec-m 8` or another window of at least 2. The default INT8 verification path follows the decode reduction order and can be slower than `--no-drafter`. Set `AXD_VOLTA_Q4K_TC_INT8=1` before launch to enable the 3?32 row Tensor Core path and the 8-row automatic budget. A positive `--spec-m` overrides automatic window selection. Both speculative verification and FP16 rounding can change generated text even at temperature zero.
 
 #### C. `Hy4.1-flash` (`hy4`) & `DeepSeek-V4.1-Flash` (`ds41`)
 

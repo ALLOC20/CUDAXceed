@@ -319,9 +319,9 @@ int auto_verify_rows(const axd::model::DenseModelSpec& m, const axd::plan::Hardw
       if (type != static_cast<uint32_t>(vx::GgmlType::Q4_K)) return 0;
     }
   }
-  // INT8 verification uses the direct GEMV reduction. Two rows share one weight read.
+  // With INT8 KV the direct verification path costs more than target-only decode.
   return axd::spec::dflash2::volta_q4k_tc(plan.opts.kv_fp8_or_q8)
-             ? axd::spec::dflash2::kVoltaQ4kAutoRows : 2;
+             ? axd::spec::dflash2::kVoltaQ4kAutoRows : 1;
 }
 
 #endif  // AXD_HAVE_CUDA
@@ -2364,6 +2364,16 @@ struct PreparedCliDrafter {
   }
 };
 
+void apply_volta_auto_window(int rows, PreparedCliDrafter& draft, axd::plan::PlanOptions& opts) {
+  if (rows != 1) return;
+  // Replan without reserving the drafter or collecting taps for unused proposals.
+  draft = PreparedCliDrafter{};
+  opts.drafter_loaded = false;
+  opts.drafter_vram_bytes = 0;
+  std::fprintf(stderr, "[DFlash] Volta Q4_K INT8 KV: automatic target-only decode. "
+                       "Set --spec-m >= 2 to draft or AXD_VOLTA_Q4K_TC_INT8=1 for Tensor Cores.\n");
+}
+
 PreparedCliDrafter prepare_cli_drafter(const std::string& drafter_arg,
                                        const std::string& draft_svd_head_arg,
                                        const std::string& model_path,
@@ -2517,7 +2527,7 @@ int cmd_run(int argc, char** argv) {
   std::string engram_adapter_path;
   bool allow_remote_images = false;
   int threads = 0;
-  int spec_m = 0;  // 0 = auto (32 with a drafter or offload, 2 or 8 on Volta with Q4_K, else 16)
+  int spec_m = 0;  // 0 = auto (32 with a drafter or offload, 1 or 8 on Volta with Q4_K, else 16)
   int reps = 1;
   int cooldown_temp = 0;
   int cooldown_sec = 0;
@@ -2867,6 +2877,7 @@ int cmd_run(int argc, char** argv) {
                               (draft.is_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   const int auto_rows = (auto_wide_spec && draft.is_dflash)
       ? auto_verify_rows(model_spec, hw, splan, popts.devices.size()) : 0;
+  apply_volta_auto_window(auto_rows, draft, popts);
   const int eff_spec_m = (drafter_arg == "none") ? 1 : (auto_wide_spec ? (auto_rows > 0 ? auto_rows : 32) : ((spec_m > 0) ? spec_m : 16));
   if (auto_wide_spec) {
     popts.spec_window_m = eff_spec_m;
@@ -3092,7 +3103,7 @@ int cmd_run(int argc, char** argv) {
       axd::spec::SpecConfig scfg;
       scfg.window_size = eff_spec_m;
       scfg.temperature = temp;
-      const bool active_relax = (!no_relax) && (temp <= 0.0f) && (!grammar) && (drafter_arg != "none") && (relax_r > 0.0f || relax_r_prose > 0.0f);
+      const bool active_relax = (!no_relax) && (temp <= 0.0f) && (!grammar) && (eff_spec_m > 1) && (relax_r > 0.0f || relax_r_prose > 0.0f);
       scfg.relax_r = active_relax ? relax_r : 0.0f;
       scfg.relax_r_prose = active_relax ? relax_r_prose : 0.0f;
       scfg.adaptive_relax = true;
@@ -3490,6 +3501,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
                               (draft.is_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   const int auto_rows = (auto_wide_spec && draft.is_dflash)
       ? auto_verify_rows(model_spec, hw, splan, popts.devices.size()) : 0;
+  apply_volta_auto_window(auto_rows, draft, popts);
   if (auto_wide_spec) {
     eff_spec_w = auto_rows > 0 ? auto_rows : 32;
     popts.spec_window_m = eff_spec_w;
@@ -4325,6 +4337,7 @@ int cmd_chat(int argc, char** argv) {
                               (draft.is_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   const int auto_rows = (auto_wide_spec && draft.is_dflash)
       ? auto_verify_rows(model_spec, hw, splan, popts.devices.size()) : 0;
+  apply_volta_auto_window(auto_rows, draft, popts);
   if (auto_wide_spec) {
     popts.spec_window_m = auto_rows > 0 ? auto_rows : 32;
     splan = axd::plan::build_split_plan(model_spec, hw, popts);
@@ -4653,7 +4666,7 @@ int cmd_bench_serve(int argc, char** argv) {
   int max_tokens = 256;
   int max_ctx = 4096;
   int reps = 3;
-  int spec_m = 0;  // 0 = auto (32 for C=1, at most block_size=16 per slot for C>=2; Volta with Q4_K: 2 or 8 rows shared by the slots)
+  int spec_m = 0;  // 0 = auto (32 for C=1, at most block_size=16 per slot for C>=2; Volta with Q4_K: 1 or 8 rows shared by the slots)
   float temperature = 0.0f;
   int device = 0;
   std::vector<int> devices_list;
@@ -4813,6 +4826,7 @@ int cmd_bench_serve(int argc, char** argv) {
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   if (use_dflash && spec_m <= 0) {
     auto_rows = auto_verify_rows(model_spec, hw, splan, devices_list.size());
+    apply_volta_auto_window(auto_rows, draft, popts);
     if (auto_rows > 0) {
       eff_spec_m = auto_rows;
       popts.spec_window_m = auto_rows;
