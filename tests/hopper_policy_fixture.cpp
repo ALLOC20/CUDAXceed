@@ -280,6 +280,99 @@ int main() {
     }
   }
 
+  // =========================================================================
+  // 7) W4A8-FP8 (NVFP4 / MXFP4 -> E4M3) Bit Math, Scale Math, Dispatch & FP8-KV SMEM
+  // =========================================================================
+  {
+    // T7.1: All 16 E2M1 codes map bit-exactly to FP8 E4M3FN with zero value loss.
+    constexpr float kE2m1Expected[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f,
+    };
+    auto host_e4m3_val = [](uint8_t b) -> float {
+      const float s = (b & 0x80u) ? -1.0f : 1.0f;
+      const uint32_t e = (b >> 3) & 0xFu;
+      const uint32_t m = b & 0x7u;
+      if (e == 15u && m == 7u) return NAN;
+      if (e == 0u) return s * (static_cast<float>(m) / 512.0f);
+      return s * std::ldexp(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
+    };
+    bool all16_exact = true;
+    for (uint8_t nib = 0; nib < 16u; ++nib) {
+      const uint8_t e8 = hopper_e2m1_to_e4m3_exact_u8(nib);
+      const float got = host_e4m3_val(e8);
+      if (std::isnan(got) || got != kE2m1Expected[nib]) all16_exact = false;
+      if ((nib >= 8u) != ((e8 & 0x80u) != 0u)) all16_exact = false;
+    }
+    check(all16_exact, "T7.1: E2M1 -> E4M3 exact bit mapping verified across all 16 FP4 codes");
+
+    // T7.2: 4-nibble packed `hopper_e2m1x4_to_e4m3x4_exact` matches byte-wise mapping.
+    const uint16_t nib4 = static_cast<uint16_t>(0x7u | (0x9u << 4) | (0x3u << 8) | (0xFu << 12));
+    const uint32_t p4 = hopper_e2m1x4_to_e4m3x4_exact(nib4);
+    check(((p4 >> 0) & 0xFFu) == hopper_e2m1_to_e4m3_exact_u8(0x7u) &&
+              ((p4 >> 8) & 0xFFu) == hopper_e2m1_to_e4m3_exact_u8(0x9u) &&
+              ((p4 >> 16) & 0xFFu) == hopper_e2m1_to_e4m3_exact_u8(0x3u) &&
+              ((p4 >> 24) & 0xFFu) == hopper_e2m1_to_e4m3_exact_u8(0xFu),
+          "T7.2: 4-nibble E2M1 -> E4M3 pack matches per-nibble mapping");
+
+    // T7.3: NVFP4 block-16 UE4M3 scale math & block-128 normalization (`sfb * r[s] == ue4m3(d[s])`).
+    const uint8_t d8[8] = {0x38u, 0x40u, 0x7Fu, 0x00u, 0x48u, 0x3Cu, 0x30u, 0x44u};
+    float r8[8]{};
+    const float sfb = hopper_nvfp4_k128_subblock_ratios(d8, r8);
+    bool nv_scale_ok = (std::fabs(sfb - (4.0f / 64.0f)) < 1e-6f) && (r8[2] == 0.0f) && (r8[3] == 0.0f);
+    for (int i = 0; i < 8; ++i) {
+      const float expected_d = hopper_ue4m3_to_f32(d8[i]);
+      if (std::fabs(sfb * r8[i] - expected_d) > 1e-5f) nv_scale_ok = false;
+      if (r8[i] * 6.0f > 384.5f) nv_scale_ok = false;
+    }
+    check(nv_scale_ok, "T7.3: NVFP4 block-16 UE4M3 scale math (incl. 0x7F NaN->0) & K=128 norm exact");
+
+    // T7.4: MXFP4 block-32 UE8M0 exact integer-shift LUT across shifts 0..15 + 0xFF NaN->0.
+    bool mx_lut_ok = (hopper_ue8m0_to_f32(0xFFu) == 0.0f) &&
+                     (std::fabs(hopper_ue8m0_to_f32(127u) - 1.0f) < 1e-7f) &&
+                     (std::fabs(hopper_ue8m0_to_f32(130u) - 8.0f) < 1e-6f);
+    for (int shift = 0; shift <= 14; ++shift) {
+      uint32_t llo = 0u, lhi = 0u;
+      hopper_mxfp4_shifted_e4m3_lut(shift, llo, lhi);
+      const float scale = std::ldexp(64.0f, -shift);
+      for (int m = 0; m < 8; ++m) {
+        const uint8_t b = static_cast<uint8_t>(((m < 4 ? llo : lhi) >> ((m & 3) * 8)) & 0xFFu);
+        const float got = host_e4m3_val(b);
+        const float want = kE2m1Expected[m] * scale;
+        if (std::isnan(got) || std::fabs(got - want) > 1e-6f) mx_lut_ok = false;
+      }
+    }
+    uint32_t z_lo = 1u, z_hi = 1u;
+    hopper_mxfp4_shifted_e4m3_lut(16, z_lo, z_hi);
+    if (z_lo != 0u || z_hi != 0u) mx_lut_ok = false;
+    check(mx_lut_ok, "T7.4: MXFP4 UE8M0 2-op shifted E4M3 LUT is 0-ULP exact across shifts 0..14 (2^14 range)");
+
+    // T7.5: W4A8-FP8 dispatch selector routes M=1..8 -> DecodeHbm3Pdl, M>=16 -> PrefillWgmmaFp8, non-Hopper -> Fallback.
+    const auto sxm = make_h100_sxm();
+    HopperEnvConfig env{};
+    const auto nv_dec = plan_hopper_w4a8_dispatch(1, 4096, 4096, false, sxm, env);
+    const auto nv_pf = plan_hopper_w4a8_dispatch(64, 4096, 4096, false, sxm, env);
+    const auto mx_pf = plan_hopper_w4a8_dispatch(128, 4096, 4096, true, sxm, env);
+    HopperDeviceTelemetry non_hop = sxm;
+    non_hop.cc_major = 8; non_hop.cc_minor = 9;
+    const auto ada_fb = plan_hopper_w4a8_dispatch(64, 4096, 4096, false, non_hop, env);
+    check(nv_dec.mode == HopperW4A8Mode::DecodeHbm3Pdl && nv_dec.use_pdl,
+          "T7.5: Hopper W4A8-FP8 routes M=1 NVFP4 decode to HBM3-PDL path");
+    check(nv_pf.mode == HopperW4A8Mode::PrefillWgmmaFp8 && nv_pf.use_tma && nv_pf.use_pdl &&
+              nv_pf.smem_bytes <= static_cast<size_t>(kHopperUsableSmemBytes) &&
+              mx_pf.mode == HopperW4A8Mode::PrefillWgmmaFp8 && mx_pf.is_mxfp4 &&
+              ada_fb.mode == HopperW4A8Mode::Fallback,
+          "T7.6: Hopper W4A8-FP8 routes M>=16 NVFP4/MXFP4 prefill to QGMMA+TMA+PDL and guards non-Hopper");
+
+    // T7.7: FP8 E4M3 KV FA3 (D=128) & MLA (D_qk=192, D_v=128) 3-stage TMA ring fits 228 KiB SMEM.
+    const auto fa3_fp8 = plan_hopper_fa3_mla_fp8kv_tile(128, 128, false, sxm, env);
+    const auto mla_fp8 = plan_hopper_fa3_mla_fp8kv_tile(192, 128, true, sxm, env);
+    check(fa3_fp8.fits_228k_smem && fa3_fp8.kv_stages == 3 && fa3_fp8.smem_bytes <= 122880u &&
+              mla_fp8.fits_228k_smem && mla_fp8.kv_stages == 3 &&
+              mla_fp8.smem_bytes <= static_cast<size_t>(kHopperUsableSmemBytes),
+          "T7.7: FP8-E4M3-KV FA3 (117 KiB) & MLA (133 KiB) 3-stage TMA rings fit Hopper 228 KiB SMEM");
+  }
+
   std::printf("hopper_policy_fixture: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

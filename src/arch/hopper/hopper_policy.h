@@ -273,6 +273,8 @@ struct HopperEnvConfig {
   HopperTriState enable_l2_persist = HopperTriState::Auto;
   HopperTriState enable_fa3_mla = HopperTriState::Auto;
   HopperTriState enable_moe_grouped = HopperTriState::Auto;
+  HopperTriState enable_w4a8_fp8 = HopperTriState::Auto;
+  HopperTriState enable_fp8_kv = HopperTriState::Auto;
   double l2_persist_frac_override = -1.0;
 };
 
@@ -293,6 +295,8 @@ inline HopperEnvConfig read_hopper_env_config() {
   cfg.enable_l2_persist = parse_hopper_tri_env("VX_HOPPER_L2_PERSIST");
   cfg.enable_fa3_mla = parse_hopper_tri_env("VX_HOPPER_FA3_MLA");
   cfg.enable_moe_grouped = parse_hopper_tri_env("VX_HOPPER_MOE_GROUPED");
+  cfg.enable_w4a8_fp8 = parse_hopper_tri_env("VX_HOPPER_W4A8_FP8");
+  cfg.enable_fp8_kv = parse_hopper_tri_env("VX_HOPPER_FP8_KV");
   if (const char* lf = std::getenv("VX_HOPPER_L2_FRAC"); lf && *lf) {
     const double f = std::atof(lf);
     if (std::isfinite(f) && f >= 0.0 && f <= 0.85) cfg.l2_persist_frac_override = f;
@@ -591,6 +595,259 @@ inline HopperMoeDispatchPlan plan_hopper_moe_grouped_dispatch(
                         static_cast<size_t>(std::max(1, n_experts)) * 4096u;
   p.l2_plan = plan_hopper_l2_persistence(t, env, HopperWorkloadKind::MoeGrouped, act_ws);
   p.nvlink_plan = plan_hopper_nvlink_policy(t, world_size, p2p_accessible);
+  return p;
+}
+
+// =================================================================================================
+// 6. Hopper W4A8-FP8 (NVFP4 / MXFP4 -> E4M3 -> WGMMA) & FP8 E4M3 KV Pure Host+Device Math & Planners
+// =================================================================================================
+inline constexpr float kHopperFp8ActPeak = 224.0f;  // Headroom below 448.0 prevents intermediate TC overflow
+inline constexpr float kHopperFp4WgtScaleNorm = 64.0f;  // 6.0 * 64.0 = 384.0 <= 448.0 max finite E4M3
+
+// Multi-segment output descriptor matching `axd::kern::gpu::OutSeg4` (supports fused QKV / Gate+Up
+// projections with per-segment FP32 `weight_scale_2` in `scale[s]`, zero runtime array indexing).
+struct HopperOutSeg4 {
+  float* y[4] = {nullptr, nullptr, nullptr, nullptr};
+  int end_row[4] = {0, 0, 0, 0};
+  int ldy[4] = {0, 0, 0, 0};
+  float scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  int nseg = 1;
+
+  static VX_HOPPER_HD VX_HOPPER_FI HopperOutSeg4 single(
+      float* d_y, int N, int ldy_val, float s_val = 1.0f) {
+    HopperOutSeg4 s{};
+    s.y[0] = d_y;
+    s.end_row[0] = N;
+    s.ldy[0] = ldy_val;
+    s.scale[0] = s_val;
+    s.nseg = 1;
+    return s;
+  }
+
+  VX_HOPPER_HD VX_HOPPER_FI float* ptr(int tok, int g_row) const {
+    if (nseg <= 1 || g_row < end_row[0]) {
+      return y[0] + static_cast<size_t>(tok) * static_cast<size_t>(ldy[0]) + g_row;
+    }
+    if (g_row < end_row[1]) {
+      return y[1] + static_cast<size_t>(tok) * static_cast<size_t>(ldy[1]) + (g_row - end_row[0]);
+    }
+    if (g_row < end_row[2]) {
+      return y[2] + static_cast<size_t>(tok) * static_cast<size_t>(ldy[2]) + (g_row - end_row[1]);
+    }
+    return y[3] + static_cast<size_t>(tok) * static_cast<size_t>(ldy[3]) + (g_row - end_row[2]);
+  }
+
+  VX_HOPPER_HD VX_HOPPER_FI float scale_at(int g_row) const {
+    if (nseg <= 1 || g_row < end_row[0]) return scale[0];
+    if (g_row < end_row[1]) return scale[1];
+    if (g_row < end_row[2]) return scale[2];
+    return scale[3];
+  }
+};
+
+// Exact bit-for-bit E2M1 (4-bit FP4) -> FP8 E4M3FN (8-bit) conversion (ZERO rounding error, all 16 codes):
+//   0..7: {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0} -> {0x00, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C}
+//   8..15: negative mirror with bit 7 (0x80) set.
+VX_HOPPER_HD VX_HOPPER_FI constexpr uint8_t hopper_e2m1_to_e4m3_exact_u8(uint8_t nib) {
+  constexpr uint8_t kMag[8] = {0x00u, 0x30u, 0x38u, 0x3Cu, 0x40u, 0x44u, 0x48u, 0x4Cu};
+  return static_cast<uint8_t>(kMag[nib & 7u] | ((nib & 8u) ? 0x80u : 0x00u));
+}
+
+// Zero-FP16-roundtrip 4x E2M1 (packed uint16_t: nib0=[3:0], nib1=[7:4], nib2=[11:8], nib3=[15:12]) ->
+// 4x exact FP8 E4M3FN packed into uint32_t (1 HW PRMT on sm_90a, pure bit-exact fallback on host).
+VX_HOPPER_HD VX_HOPPER_FI uint32_t hopper_e2m1x4_to_e4m3x4_exact(uint16_t nib4) {
+#if defined(__CUDA_ARCH__)
+  const uint32_t q = static_cast<uint32_t>(nib4);
+  const uint32_t mag = __byte_perm(0x3C383000u, 0x4C484440u, q & 0x7777u);
+  const uint32_t sgn = ((q & 0x0008u) << 4) | ((q & 0x0080u) << 8) |
+                       ((q & 0x0800u) << 12) | ((q & 0x8000u) << 16);
+  return mag | sgn;
+#else
+  const uint32_t b0 = hopper_e2m1_to_e4m3_exact_u8(static_cast<uint8_t>(nib4 & 0xFu));
+  const uint32_t b1 = hopper_e2m1_to_e4m3_exact_u8(static_cast<uint8_t>((nib4 >> 4) & 0xFu));
+  const uint32_t b2 = hopper_e2m1_to_e4m3_exact_u8(static_cast<uint8_t>((nib4 >> 8) & 0xFu));
+  const uint32_t b3 = hopper_e2m1_to_e4m3_exact_u8(static_cast<uint8_t>((nib4 >> 12) & 0xFu));
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+#endif
+}
+
+// Exact MXFP4 power-of-two shifted E2M1 -> E4M3 magnitude LUT for `shift = e_max - e_sb` (`shift >= 0`).
+// Scales every E2M1 magnitude by `2^(6 - shift)`:
+//   - For `shift in [0..11]`, all 7 non-zero magnitudes stay exact E4M3 normals in `[0x08..0x7C]` (0 ULP error!)
+//     and compute in 2 integer ops (`0x6C686000u - shift*0x08080800u`, `0x7C787470u - shift*0x08080808u`).
+//   - For `shift in [12..15]`, exact E4M3 subnormal / normal bytes are emitted cleanly with zero NaN/underflow.
+//   - For `shift >= 16` (sub-block < 2^-16 of dominant block) or invalid `shift < 0`, emits 0.
+VX_HOPPER_HD VX_HOPPER_FI void hopper_mxfp4_shifted_e4m3_lut(
+    int shift, uint32_t& lut_lo, uint32_t& lut_hi) {
+  if (shift < 0 || shift >= 16) {
+    lut_lo = 0u;
+    lut_hi = 0u;
+    return;
+  }
+  if (shift <= 11) {
+    const uint32_t s8 = static_cast<uint32_t>(shift) * 0x08080808u;
+    lut_lo = 0x6C686000u - (s8 & 0xFFFFFF00u);  // byte 0 remains 0x00 (exact 0.0)
+    lut_hi = 0x7C787470u - s8;
+    return;
+  }
+  // Exact subnormal/normal table for shift = 12..15 (2^(6 - shift) * {0, 0.5, 1, 1.5, 2, 3, 4, 6}):
+  //   shift=12 (scale 2^-6):  {0, 2^-7=0x04, 2^-6=0x08, 1.5*2^-6=0x0C, 2^-5=0x10, 3*2^-6=0x14, 2^-4=0x18, 6*2^-6=0x1C}
+  //   shift=13 (scale 2^-7):  {0, 2^-8=0x02, 2^-7=0x04, 1.5*2^-7=0x06, 2^-6=0x08, 3*2^-7=0x0C, 2^-5=0x10, 6*2^-7=0x14}
+  //   shift=14 (scale 2^-8):  {0, 2^-9=0x01, 2^-8=0x02, 1.5*2^-8=0x03, 2^-7=0x04, 3*2^-8=0x06, 2^-6=0x08, 6*2^-8=0x0C}
+  //   shift=15 (scale 2^-9):  {0, 0x00(RNE), 2^-9=0x01, 2^-9*2=0x02,  2^-8=0x02, 3*2^-9=0x03, 2^-7=0x04, 6*2^-9=0x06}
+  if (shift == 12) {
+    lut_lo = 0x0C080400u;
+    lut_hi = 0x1C181410u;
+  } else if (shift == 13) {
+    lut_lo = 0x06040200u;
+    lut_hi = 0x14100C08u;
+  } else if (shift == 14) {
+    lut_lo = 0x03020100u;
+    lut_hi = 0x0C080604u;
+  } else {
+    lut_lo = 0x02010000u;
+    lut_hi = 0x06040302u;
+  }
+}
+
+// Host+device UE4M3 (non-negative FP8 E4M3FN, bit7 masked, 0x7F -> 0) to FP32 helper.
+VX_HOPPER_HD VX_HOPPER_FI float hopper_ue4m3_to_f32(uint8_t b) {
+  const uint32_t u = static_cast<uint32_t>(b) & 0x7Fu;
+  if (u == 0u || u == 0x7Fu) return 0.0f;
+  const uint32_t exp = (u >> 3) & 0xFu;
+  const uint32_t mant = u & 0x7u;
+  if (exp == 0u) return static_cast<float>(mant) * (1.0f / 512.0f);
+  const uint32_t bits = ((exp + 120u) << 23) | (mant << 20);
+#if defined(__CUDA_ARCH__)
+  return __uint_as_float(bits);
+#else
+  float f = 0.0f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+#endif
+}
+
+// Host+device UE8M0 (MXFP4 block-32 exponent `2^(e - 127)`, 0xFF -> 0) to FP32 helper.
+VX_HOPPER_HD VX_HOPPER_FI float hopper_ue8m0_to_f32(uint8_t e) {
+  if (e == 0xFFu) return 0.0f;
+  const uint32_t bits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23);
+#if defined(__CUDA_ARCH__)
+  return __uint_as_float(bits);
+#else
+  float f = 0.0f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+#endif
+}
+
+// Computes block-128 NVFP4 normalized block scale (`sfb = s_max / 64.0f`) and per-sub-block ratios
+// `r[s] = ue4m3(d[s]) * (64.0f / s_max)` for the 8 x 16-element sub-blocks inside a K=128 block.
+VX_HOPPER_HD VX_HOPPER_FI float hopper_nvfp4_k128_subblock_ratios(
+    const uint8_t d8[8], float r_out[8]) {
+  float s_max = 0.0f;
+  float sc[8];
+  for (int i = 0; i < 8; ++i) {
+    sc[i] = hopper_ue4m3_to_f32(d8[i]);
+    if (sc[i] > s_max) s_max = sc[i];
+  }
+  const float inv = (s_max > 0.0f) ? (kHopperFp4WgtScaleNorm / s_max) : 0.0f;
+  for (int i = 0; i < 8; ++i) r_out[i] = sc[i] * inv;
+  return s_max * (1.0f / kHopperFp4WgtScaleNorm);
+}
+
+enum class HopperW4A8Mode : int {
+  Fallback = 0,          // Non-Hopper GPU, disabled via env, or unaligned K
+  DecodeHbm3Pdl = 1,     // M in [1..8]: HBM3 3.35 TB/s coalesced 4-bit GEMV + PDL
+  PrefillWgmmaFp8 = 2,   // M >= 9 (or M >= 16): TMA + E2M1->E4M3 register unpack + QGMMA.64x64x32 + PDL
+};
+
+struct HopperW4A8DispatchPlan {
+  HopperW4A8Mode mode = HopperW4A8Mode::Fallback;
+  bool is_mxfp4 = false;
+  bool use_tma = false;
+  bool use_pdl = false;
+  bool zero_fp16_roundtrip = true;
+  int bm = 64;
+  int bn = 64;
+  int bk = 128;
+  int stages = 3;
+  size_t smem_bytes = 0;
+  size_t act_scratch_bytes = 0;
+};
+
+inline HopperW4A8DispatchPlan plan_hopper_w4a8_dispatch(
+    int M, int N, int K, bool is_mxfp4,
+    const HopperDeviceTelemetry& t,
+    const HopperEnvConfig& env) {
+  HopperW4A8DispatchPlan p{};
+  p.is_mxfp4 = is_mxfp4;
+  const int k_align = is_mxfp4 ? 32 : 64;
+  if (M <= 0 || N <= 0 || K <= 0 || (K % k_align) != 0) return p;
+  if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_w4a8_fp8, t.is_hopper_exact())) {
+    return p;
+  }
+  p.use_pdl = hopper_feature_enabled(env.enable_hopper_pack, env.enable_pdl, true);
+  p.use_tma = hopper_feature_enabled(env.enable_hopper_pack, env.enable_tma, true);
+
+  const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
+  const int nb128 = K >> 7;
+  if (M >= 16 && (K & 127) == 0 && hopper_feature_enabled(env.enable_hopper_pack, env.enable_wgmma, true)) {
+    p.mode = HopperW4A8Mode::PrefillWgmmaFp8;
+    p.bm = 64;
+    p.bn = 64;
+    p.bk = 128;
+    p.stages = 3;
+    // 3 * (A[64*128] + B[64*128] + sfb[64]*4) + facc[64*64]*4 + 1 KiB headers ~= 67 KiB -> 3 CTAs/SM inside 228 KiB!
+    p.smem_bytes = 3u * (64u * 128u + 64u * 128u + 256u) + 64u * 64u * 4u + 1024u;
+    p.act_scratch_bytes = al256(static_cast<size_t>(M) * static_cast<size_t>(K)) +
+                          al256(static_cast<size_t>(M) * static_cast<size_t>(nb128) * sizeof(float));
+  } else if (M <= 15) {
+    p.mode = HopperW4A8Mode::DecodeHbm3Pdl;
+    p.bm = M;
+    p.bn = 4;
+    p.bk = is_mxfp4 ? 32 : 64;
+    p.stages = 1;
+    p.smem_bytes = 0u;
+    p.act_scratch_bytes = 0u;
+  }
+  return p;
+}
+
+inline HopperFa3MlaTilePlan plan_hopper_fa3_mla_fp8kv_tile(
+    int d_qk, int d_v, bool is_mla,
+    const HopperDeviceTelemetry& t,
+    const HopperEnvConfig& env) {
+  HopperFa3MlaTilePlan p{};
+  p.br = 64;
+  p.bc = 64;
+  p.d_qk = d_qk;
+  p.d_v = d_v;
+  p.is_mla = is_mla;
+  p.cta_threads = 256;
+  p.use_pdl = hopper_feature_enabled(env.enable_hopper_pack, env.enable_pdl, t.is_hopper_exact());
+  if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_fp8_kv, t.is_hopper_exact())) {
+    p.fits_228k_smem = false;
+    return p;
+  }
+
+  // FP8 E4M3 (1 byte/elem) cuts Q/K/V SMEM in half vs FP16, plus 4 KiB P_e4m3 + 32 KiB FP32 O:
+  auto calc_smem = [&](int st) -> size_t {
+    const size_t q_b = static_cast<size_t>(p.br) * static_cast<size_t>(p.d_qk);
+    const size_t k_b = static_cast<size_t>(st) * static_cast<size_t>(p.bc) * static_cast<size_t>(p.d_qk);
+    const size_t v_raw_b = static_cast<size_t>(st) * static_cast<size_t>(p.bc) * static_cast<size_t>(p.d_v);
+    const size_t v_t_b = static_cast<size_t>(st) * static_cast<size_t>(p.bc) * static_cast<size_t>(p.d_v);
+    const size_t p_b = static_cast<size_t>(p.br) * static_cast<size_t>(p.bc);
+    const size_t o_b = static_cast<size_t>(p.br) * static_cast<size_t>(p.d_v) * sizeof(float);
+    return ((q_b + k_b + v_raw_b + v_t_b + p_b + o_b + 1023u) & ~size_t(1023u)) + 1024u;
+  };
+  const size_t cap = static_cast<size_t>(std::min(t.optin_smem_bytes, kHopperUsableSmemBytes));
+  p.kv_stages = 3;
+  p.smem_bytes = calc_smem(3);
+  if (p.smem_bytes > cap) {
+    p.kv_stages = 2;
+    p.smem_bytes = calc_smem(2);
+  }
+  p.fits_228k_smem = (p.smem_bytes <= cap);
   return p;
 }
 

@@ -20,6 +20,7 @@
 #include "arch/hopper/hopper_policy.h"
 #include "arch/hopper/hopper_tma.cuh"
 #include "arch/hopper/hopper_wgmma.cuh"
+#include "gpu/arch_policy.cuh"
 #include "gpu/device_ctx.cuh"
 
 #if defined(__CUDACC__)
@@ -621,6 +622,333 @@ __global__ void __launch_bounds__(256, 1) k_hopper_fa3_mla_wgmma_sm90(
 #else
   (void)tmap_q; (void)tmap_k; (void)tmap_v; (void)o_out;
   (void)seq_q; (void)seq_kv; (void)n_heads_q; (void)n_heads_kv;
+  (void)q_pos_offset; (void)softmax_scale; (void)causal;
+#endif
+}
+
+// =================================================================================================
+// 3b. Warp-Specialized Hopper FP8 E4M3 KV FlashAttention-3 (`D_QK=128, D_V=128`) &
+//     MLA (`D_QK=192, D_V=128`) — Contiguous OR Paged KV via TMA 2D + `QGMMA.64x64x32.E4M3` + PDL
+//     - Cuts KV bandwidth and SMEM footprint in half (FA3: 117 KiB, MLA: 133 KiB inside 228 KiB SMEM!)
+//     - Supports per-head (`scale_block_tokens == 0`) or per-64-token block (`scale_block_tokens == 64`)
+//       K/V dequantization scales and paged KV pools (`page_size % 64 == 0`).
+//     - Strict 0 B stack / 0 B spills / <= 96 regs!
+// =================================================================================================
+template <int D_QK, int D_V, int KV_STAGES>
+__global__ void __launch_bounds__(256, 1) k_hopper_fa3_mla_fp8kv_wgmma_sm90(
+    const __grid_constant__ HopperTensorMap tmap_q,
+    const __grid_constant__ HopperTensorMap tmap_k,
+    const __grid_constant__ HopperTensorMap tmap_v,
+    const int32_t* __restrict__ page_table,
+    int page_size,
+    const float* __restrict__ q_scales,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    int kv_scale_stride,
+    int scale_block_tokens,
+    float* CX_PDL_RESTRICT o_out,
+    int seq_q,
+    int seq_kv,
+    int n_heads_q,
+    int n_heads_kv,
+    int q_pos_offset,
+    float softmax_scale,
+    bool causal) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  static_assert((D_QK % 64) == 0 && (D_V == 128), "FP8-KV FA3/MLA specializes D_QK % 64 == 0, D_V == 128");
+  constexpr int kBr = 64;
+  constexpr int kBc = 64;
+  constexpr int kQkSlices = D_QK / 64;   // 2 for FA3 (128), 3 for MLA (192)
+  constexpr int kVSlices = D_V / 64;     // 2 for D_V=128
+  constexpr uint32_t kSlice64Bytes = kBr * 64u;     // 4096 B (64B-swizzled E4M3)
+  constexpr uint32_t kVRawBytes = kBc * 128u;       // 8192 B (128B-swizzled E4M3)
+
+  struct alignas(1024) Fa3Fp8Smem {
+    alignas(1024) uint8_t Q[kQkSlices][kBr * 64];
+    alignas(1024) uint8_t K[KV_STAGES][kQkSlices][kBc * 64];
+    alignas(1024) uint8_t V_raw[KV_STAGES][kBc * 128];
+    alignas(1024) uint8_t V_t[KV_STAGES][kVSlices][kBc * 64];
+    alignas(1024) uint8_t P[kBr * kBc];
+    alignas(16)   float O[kBr][D_V];
+    alignas(8)    uint64_t q_bar;
+    alignas(8)    uint64_t k_bar[KV_STAGES];
+    alignas(8)    uint64_t v_raw_bar[KV_STAGES];
+    alignas(8)    uint64_t v_bar[KV_STAGES];
+    alignas(8)    uint64_t kv_empty_bar[KV_STAGES];
+  };
+  extern __shared__ uint8_t raw_smem[];
+  Fa3Fp8Smem& sm = *reinterpret_cast<Fa3Fp8Smem*>(raw_smem);
+
+  const int q_tile = static_cast<int>(blockIdx.x);
+  const int head_q = static_cast<int>(blockIdx.y);
+  const int q0 = q_tile * kBr;
+  if (q0 >= seq_q || head_q >= n_heads_q) return;
+
+  const int gqa_ratio = max(1, n_heads_q / max(1, n_heads_kv));
+  const int head_kv = head_q / gqa_ratio;
+  const int q_row_base = head_q * seq_q + q0;
+
+  const int max_kv_pos = causal ? min(seq_kv, q_pos_offset + q0 + kBr) : seq_kv;
+  const int n_kv_tiles = (max_kv_pos + kBc - 1) / kBc;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wg = tid >> 7;
+  const int wtid = tid & 127;
+  const int warp = wtid >> 5;
+  const int lane = wtid & 31;
+
+  {
+    float4* op4 = reinterpret_cast<float4*>(sm.O);
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i = tid; i < (kBr * D_V) / 4; i += 256) op4[i] = z4;
+  }
+
+  if (tid == 0) {
+    mbarrier_init(&sm.q_bar, 1u);
+#pragma unroll
+    for (int s = 0; s < KV_STAGES; ++s) {
+      mbarrier_init(&sm.k_bar[s], 1u);
+      mbarrier_init(&sm.v_raw_bar[s], 1u);
+      mbarrier_init(&sm.v_bar[s], 128u);
+      mbarrier_init(&sm.kv_empty_bar[s], 128u);
+    }
+  }
+  fence_proxy_async_shared_cta();
+  __syncthreads();
+
+  pdl_wait();
+
+  if (wg == 1) {
+    // ---- Producer WG1: TMA 2D Q/K/V_raw + in-SMEM V_raw[64, 128] -> V_t[2][64, 64] transpose ----
+    if (warp == 0 && elect_one_sync()) {
+      mbarrier_arrive_expect_tx(&sm.q_bar, kSlice64Bytes * kQkSlices);
+#pragma unroll
+      for (int sl = 0; sl < kQkSlices; ++sl) {
+        tma_load_2d(sm.Q[sl], &tmap_q, sl * 64, q_row_base, &sm.q_bar);
+      }
+    }
+
+    uint32_t empty_phase_mask = 0u;
+    uint32_t vraw_phase_mask = 0u;
+    const int d = wtid;
+    const int vsl = d >> 6;
+    const int d_loc = d & 63;
+
+    for (int jt = 0; jt < n_kv_tiles; ++jt) {
+      const int st = jt % KV_STAGES;
+      if (jt >= KV_STAGES) {
+        mbarrier_wait_parity(&sm.kv_empty_bar[st], (empty_phase_mask >> st) & 1u);
+        empty_phase_mask ^= (1u << st);
+      }
+      const int kv0 = jt * kBc;
+      int kv_row = head_kv * seq_kv + kv0;
+      if (page_table != nullptr && page_size >= kBc) {
+        const int logical_page = kv0 / page_size;
+        const int in_page = kv0 - logical_page * page_size;
+        const int phys_page = __ldg(page_table + logical_page);
+        kv_row = (phys_page * n_heads_kv + head_kv) * page_size + in_page;
+      }
+
+      if (warp == 0 && elect_one_sync()) {
+        mbarrier_arrive_expect_tx(&sm.k_bar[st], kSlice64Bytes * kQkSlices);
+#pragma unroll
+        for (int sl = 0; sl < kQkSlices; ++sl) {
+          tma_load_2d(sm.K[st][sl], &tmap_k, sl * 64, kv_row, &sm.k_bar[st]);
+        }
+        mbarrier_arrive_expect_tx(&sm.v_raw_bar[st], kVRawBytes);
+        tma_load_2d(sm.V_raw[st], &tmap_v, 0, kv_row, &sm.v_raw_bar[st]);
+      }
+
+      // Wait for TMA V_raw[st] and transpose into 64B-swizzled K-major V_t[st][vsl][d_loc, k].
+      mbarrier_wait_parity(&sm.v_raw_bar[st], (vraw_phase_mask >> st) & 1u);
+      vraw_phase_mask ^= (1u << st);
+
+#pragma unroll
+      for (int k = 0; k < kBc; k += 4) {
+        const uint8_t b0 = (kv0 + k + 0 < seq_kv) ? sm.V_raw[st][gmma_sw128_2d_byte_offset(static_cast<uint32_t>(k + 0), static_cast<uint32_t>(d))] : 0u;
+        const uint8_t b1 = (kv0 + k + 1 < seq_kv) ? sm.V_raw[st][gmma_sw128_2d_byte_offset(static_cast<uint32_t>(k + 1), static_cast<uint32_t>(d))] : 0u;
+        const uint8_t b2 = (kv0 + k + 2 < seq_kv) ? sm.V_raw[st][gmma_sw128_2d_byte_offset(static_cast<uint32_t>(k + 2), static_cast<uint32_t>(d))] : 0u;
+        const uint8_t b3 = (kv0 + k + 3 < seq_kv) ? sm.V_raw[st][gmma_sw128_2d_byte_offset(static_cast<uint32_t>(k + 3), static_cast<uint32_t>(d))] : 0u;
+        const uint32_t packed4 = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8) |
+                                 (static_cast<uint32_t>(b2) << 16) | (static_cast<uint32_t>(b3) << 24);
+        const uint32_t dst_off = gmma_swizzle_offset(static_cast<uint32_t>((d_loc << 6) | k),
+                                                     GmmaSwizzleMode::Swizzle64B);
+        *reinterpret_cast<uint32_t*>(sm.V_t[st][vsl] + dst_off) = packed4;
+      }
+      fence_proxy_async_shared_cta();
+      mbarrier_arrive(&sm.v_bar[st]);
+    }
+    return;
+  }
+
+  // ---- Consumer WG0: QGMMA.64x64x32.E4M3 for Q*K^T & P*V_t + Online Softmax ----
+  const int g = lane >> 2;
+  const int t4 = lane & 3;
+  const int r0 = (warp << 4) + g;
+  const int r1 = r0 + 8;
+  const int abs_q0 = q_pos_offset + q0 + r0;
+  const int abs_q1 = q_pos_offset + q0 + r1;
+
+  const float q_sc = q_scales ? __ldg(q_scales + head_q) : 1.0f;
+  float m_row0 = -INFINITY;
+  float m_row1 = -INFINITY;
+  float l_row0 = 0.0f;
+  float l_row1 = 0.0f;
+
+  mbarrier_wait_parity(&sm.q_bar, 0u);
+  const uint64_t desc_p = make_gmma_desc_sw64(sm.P, 512u, 16u);
+
+  uint32_t kv_phase_mask = 0u;
+
+  for (int jt = 0; jt < n_kv_tiles; ++jt) {
+    const int st = jt % KV_STAGES;
+    const int kv0 = jt * kBc;
+    const uint32_t cur_phase = (kv_phase_mask >> st) & 1u;
+    mbarrier_wait_parity(&sm.k_bar[st], cur_phase);
+
+    // 1. S[64, 64] = Q_e4m3[64, D_QK] * K_e4m3[64, D_QK]^T via QGMMA.64x64x32.E4M3 (64B swizzle)
+    float s_acc[32];
+    wgmma_fence();
+#pragma unroll
+    for (int sl = 0; sl < kQkSlices; ++sl) {
+      uint64_t dq = make_gmma_desc_sw64(sm.Q[sl], 512u, 16u);
+      uint64_t dk = make_gmma_desc_sw64(sm.K[st][sl], 512u, 16u);
+      wgmma_m64n64k32_f32_e4m3_ss_dyn(s_acc, dq, dk, sl != 0 ? 1 : 0);
+      dq = gmma_desc_advance_bytes(dq, 32);
+      dk = gmma_desc_advance_bytes(dk, 32);
+      wgmma_m64n64k32_f32_e4m3_ss<1>(s_acc, dq, dk);
+    }
+    wgmma_commit_group();
+    wgmma_wait_group<0>();
+
+    // Per-head or per-block K/V scales
+    const int sc_idx = (scale_block_tokens > 0) ? (kv0 / scale_block_tokens) : 0;
+    const float k_sc = k_scales ? __ldg(k_scales + head_kv * kv_scale_stride + sc_idx) : 1.0f;
+    const float v_sc = v_scales ? __ldg(v_scales + head_kv * kv_scale_stride + sc_idx) : 1.0f;
+    const float qk_scale = softmax_scale * q_sc * k_sc;
+
+    // 2. Online softmax max
+    float local_max0 = -INFINITY;
+    float local_max1 = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int c0 = kv0 + (i << 3) + (t4 << 1);
+      const int c1 = c0 + 1;
+      const bool ok00 = (c0 < seq_kv) && (!causal || c0 <= abs_q0);
+      const bool ok01 = (c1 < seq_kv) && (!causal || c1 <= abs_q0);
+      const bool ok10 = (c0 < seq_kv) && (!causal || c0 <= abs_q1);
+      const bool ok11 = (c1 < seq_kv) && (!causal || c1 <= abs_q1);
+      s_acc[4 * i + 0] = ok00 ? (s_acc[4 * i + 0] * qk_scale) : -INFINITY;
+      s_acc[4 * i + 1] = ok01 ? (s_acc[4 * i + 1] * qk_scale) : -INFINITY;
+      s_acc[4 * i + 2] = ok10 ? (s_acc[4 * i + 2] * qk_scale) : -INFINITY;
+      s_acc[4 * i + 3] = ok11 ? (s_acc[4 * i + 3] * qk_scale) : -INFINITY;
+      local_max0 = fmaxf(local_max0, fmaxf(s_acc[4 * i + 0], s_acc[4 * i + 1]));
+      local_max1 = fmaxf(local_max1, fmaxf(s_acc[4 * i + 2], s_acc[4 * i + 3]));
+    }
+    local_max0 = fmaxf(local_max0, __shfl_xor_sync(0xFFFFFFFFu, local_max0, 1));
+    local_max0 = fmaxf(local_max0, __shfl_xor_sync(0xFFFFFFFFu, local_max0, 2));
+    local_max1 = fmaxf(local_max1, __shfl_xor_sync(0xFFFFFFFFu, local_max1, 1));
+    local_max1 = fmaxf(local_max1, __shfl_xor_sync(0xFFFFFFFFu, local_max1, 2));
+
+    const float new_m0 = fmaxf(m_row0, local_max0);
+    const float new_m1 = fmaxf(m_row1, local_max1);
+    const float alpha0 = (m_row0 > -1e30f && new_m0 > -1e30f) ? __expf(m_row0 - new_m0) : 1.0f;
+    const float alpha1 = (m_row1 > -1e30f && new_m1 > -1e30f) ? __expf(m_row1 - new_m1) : 1.0f;
+
+    // 3. Exponentiate and quantize P -> 64B-swizzled SMEM `sm.P` (scaled by 256.0 for full E4M3 range).
+    constexpr float kPScale = 256.0f;
+    float local_sum0 = 0.0f;
+    float local_sum1 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float p00 = (s_acc[4 * i + 0] > -1e30f) ? __expf(s_acc[4 * i + 0] - new_m0) : 0.0f;
+      const float p01 = (s_acc[4 * i + 1] > -1e30f) ? __expf(s_acc[4 * i + 1] - new_m0) : 0.0f;
+      const float p10 = (s_acc[4 * i + 2] > -1e30f) ? __expf(s_acc[4 * i + 2] - new_m1) : 0.0f;
+      const float p11 = (s_acc[4 * i + 3] > -1e30f) ? __expf(s_acc[4 * i + 3] - new_m1) : 0.0f;
+      local_sum0 += (p00 + p01);
+      local_sum1 += (p10 + p11);
+      const int c_loc = (i << 3) + (t4 << 1);
+      const uint16_t e0 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(p00 * kPScale, p01 * kPScale);
+      const uint16_t e1 = vx::gpu::cvt_f32x2_to_e4m3x2_u16(p10 * kPScale, p11 * kPScale);
+      *reinterpret_cast<uint16_t*>(
+          sm.P + gmma_swizzle_offset(static_cast<uint32_t>((r0 << 6) | c_loc), GmmaSwizzleMode::Swizzle64B)) = e0;
+      *reinterpret_cast<uint16_t*>(
+          sm.P + gmma_swizzle_offset(static_cast<uint32_t>((r1 << 6) | c_loc), GmmaSwizzleMode::Swizzle64B)) = e1;
+    }
+    local_sum0 += __shfl_xor_sync(0xFFFFFFFFu, local_sum0, 1);
+    local_sum0 += __shfl_xor_sync(0xFFFFFFFFu, local_sum0, 2);
+    local_sum1 += __shfl_xor_sync(0xFFFFFFFFu, local_sum1, 1);
+    local_sum1 += __shfl_xor_sync(0xFFFFFFFFu, local_sum1, 2);
+
+    l_row0 = fmaf(l_row0, alpha0, local_sum0);
+    l_row1 = fmaf(l_row1, alpha1, local_sum1);
+    m_row0 = new_m0;
+    m_row1 = new_m1;
+
+    // Make WG0's `sm.P` stores visible to the async WGMMA proxy using named barrier 1 (128 threads only!).
+    fence_proxy_async_shared_cta();
+    asm volatile("bar.sync 1, 128;\n" ::: "memory");
+
+    // 4. Wait for V_t[st], then compute O += (P_e4m3 * V_t_e4m3) * (v_sc / 256.0f) via QGMMA.64x64x32.E4M3!
+    mbarrier_wait_parity(&sm.v_bar[st], cur_phase);
+    kv_phase_mask ^= (1u << st);
+    const float pv_scale = v_sc * (1.0f / kPScale);
+
+#pragma unroll
+    for (int vsl = 0; vsl < kVSlices; ++vsl) {
+      wgmma_fence();
+      uint64_t dp = desc_p;
+      uint64_t dv = make_gmma_desc_sw64(sm.V_t[st][vsl], 512u, 16u);
+      wgmma_m64n64k32_f32_e4m3_ss<0>(s_acc, dp, dv);
+      dp = gmma_desc_advance_bytes(dp, 32);
+      dv = gmma_desc_advance_bytes(dv, 32);
+      wgmma_m64n64k32_f32_e4m3_ss<1>(s_acc, dp, dv);
+      wgmma_commit_group();
+      wgmma_wait_group<0>();
+
+      const int d_base = vsl << 6;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int d0 = d_base + (i << 3) + (t4 << 1);
+        sm.O[r0][d0 + 0] = fmaf(sm.O[r0][d0 + 0], alpha0, s_acc[4 * i + 0] * pv_scale);
+        sm.O[r0][d0 + 1] = fmaf(sm.O[r0][d0 + 1], alpha0, s_acc[4 * i + 1] * pv_scale);
+        sm.O[r1][d0 + 0] = fmaf(sm.O[r1][d0 + 0], alpha1, s_acc[4 * i + 2] * pv_scale);
+        sm.O[r1][d0 + 1] = fmaf(sm.O[r1][d0 + 1], alpha1, s_acc[4 * i + 3] * pv_scale);
+      }
+    }
+
+    // Prevent WAR on `sm.P` across WG0 warps before next iteration overwrites `sm.P`.
+    asm volatile("bar.sync 1, 128;\n" ::: "memory");
+    mbarrier_arrive(&sm.kv_empty_bar[st]);
+  }
+
+  pdl_launch_dependents();
+
+  const float inv_l0 = (l_row0 > 0.0f) ? (1.0f / l_row0) : 0.0f;
+  const float inv_l1 = (l_row1 > 0.0f) ? (1.0f / l_row1) : 0.0f;
+  const int gq0 = q0 + r0;
+  const int gq1 = q0 + r1;
+  for (int vsl = 0; vsl < kVSlices; ++vsl) {
+    const int d_base = vsl << 6;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int d0 = d_base + (i << 3) + (t4 << 1);
+      if (gq0 < seq_q) {
+        const int64_t off0 = static_cast<int64_t>(head_q * seq_q + gq0) * D_V + d0;
+        o_out[off0 + 0] = sm.O[r0][d0 + 0] * inv_l0;
+        o_out[off0 + 1] = sm.O[r0][d0 + 1] * inv_l0;
+      }
+      if (gq1 < seq_q) {
+        const int64_t off1 = static_cast<int64_t>(head_q * seq_q + gq1) * D_V + d0;
+        o_out[off1 + 0] = sm.O[r1][d0 + 0] * inv_l1;
+        o_out[off1 + 1] = sm.O[r1][d0 + 1] * inv_l1;
+      }
+    }
+  }
+#else
+  (void)tmap_q; (void)tmap_k; (void)tmap_v; (void)page_table; (void)page_size;
+  (void)q_scales; (void)k_scales; (void)v_scales; (void)kv_scale_stride; (void)scale_block_tokens;
+  (void)o_out; (void)seq_q; (void)seq_kv; (void)n_heads_q; (void)n_heads_kv;
   (void)q_pos_offset; (void)softmax_scale; (void)causal;
 #endif
 }
