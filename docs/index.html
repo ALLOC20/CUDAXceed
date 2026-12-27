@@ -674,6 +674,11 @@
       return 1.0;
     }
 
+    function applyPresetDefaults() {
+      const ver = VERIFIED[`${selGpu.value}|${selModel.value}`];
+      if (ver && ver.kv) selKv.value = ver.kv;
+    }
+
     function updateSim() {
       const gpu = GPUS.find(g => g.id === selGpu.value);
       const model = MODELS.find(m => m.id === selModel.value);
@@ -683,16 +688,13 @@
 
       const key = `${gpu.id}|${model.id}`;
       const ver = VERIFIED[key];
-      const effKv = (ver && ver.kv) ? ver.kv : kvMode;
-      const cliKv = effKv === "fp4" ? "q4" : effKv;
-      const hasDrafter = gpu.mixed
-        ? false
-        : model.isDense
-          ? !(ver && ver.noDrafter)
-          : Boolean(ver && ver.draftPull);
+      const cliKv = kvMode === "fp4" ? "q4" : kvMode;
+      const explicitDraftPull = (!gpu.mixed && ver && ver.draftPull) ? ver.draftPull : "";
+      const disableDrafter = Boolean(!gpu.mixed && ver && ver.noDrafter);
+      const hasDrafter = Boolean(explicitDraftPull);
 
       const usableVram = os === "windows" ? +(gpu.vram * 0.90).toFixed(2) : +(gpu.vram * 0.95).toFixed(2);
-      const kvGb = +(model.kvPerK * (ctx / 1024) * kvMult(effKv)).toFixed(2);
+      const kvGb = +(model.kvPerK * (ctx / 1024) * kvMult(kvMode)).toFixed(2);
       const draftGb = hasDrafter ? model.draft : 0;
       const weightGb = +(model.size + draftGb).toFixed(2);
       const totalGb = +(weightGb + kvGb + 0.6).toFixed(2);
@@ -759,31 +761,33 @@
 
       let cmd = "";
       const pullTarget = (ver && ver.pull) ? ver.pull : model.hf;
+      const draftCmd = explicitDraftPull
+        ? `${bin} pull ${explicitDraftPull} --dir ./models/${explicitDraftPull}\n`
+        : "";
+      const draftFlag = explicitDraftPull
+        ? ` --drafter ./models/${explicitDraftPull}`
+        : (disableDrafter ? " --no-drafter" : "");
       if (gpu.mixed) {
         cmd = dlHeader +
               `# 2. Inspect cross-arch per-GPU routes & link policy\n` +
               `${bin} arch-matrix --live\n` +
               `# 3. Serve across mixed GPUs (zero downgrade to slower SM)\n` +
-              `${bin} dense serve --model ./model.fitq --devices 0,1 --gpu-share 70:30 --kv-mode ${cliKv} --host 127.0.0.1 --port 8080`;
+              `${bin} dense serve --model ./model.fitq --devices 0,1 --gpu-share 70:30 --ctx ${ctx} --kv-mode ${cliKv} --host 127.0.0.1 --port 8080`;
       } else if (model.isDense) {
-        const draftArg = hasDrafter ? " --drafter ./drafter.gguf" : "";
         cmd = dlHeader +
-              `# 2. Pull verified model from Hugging Face\n` +
+              `# 2. Pull verified model${draftCmd ? " + drafter" : ""} from Hugging Face\n` +
               `${bin} pull ${pullTarget} --dir ./models/${model.id}\n` +
+              draftCmd +
               `# 3. Launch OpenAI / Anthropic / Ollama compatible server\n` +
-              `${bin} dense serve --model ./models/${model.id}${draftArg} --paged-kv-tokens ${ctx} --kv-mode ${cliKv} --no-relax --host 127.0.0.1 --port 8080`;
+              `${bin} dense serve --model ./models/${model.id}${draftFlag} --ctx ${ctx} --paged-kv-tokens ${ctx} --kv-mode ${cliKv} --no-relax --host 127.0.0.1 --port 8080`;
       } else {
-        const draftCmd = hasDrafter
-          ? `${bin} pull ${ver.draftPull} --dir ./models/${ver.draftPull}\n`
-          : "";
-        const draftFlag = hasDrafter ? ` --drafter ./models/${ver.draftPull}` : "";
         const moeKvOptIn = cliKv === "i8" ? " --opt-in kv_int8" : (cliKv === "q4" ? " --opt-in kv_q4" : "");
         cmd = dlHeader +
               `# 2. Pull verified model${draftCmd ? " + drafter" : ""}\n` +
               `${bin} pull ${pullTarget} --dir ./models/${model.id}\n` +
               draftCmd +
               `# 3. Serve with auto topology & lossless default\n` +
-              `${bin} serve ./models/${model.id}${draftFlag} --stages auto --kv ${cliKv}${moeKvOptIn} --lang-guard auto --host 127.0.0.1 --port 8080`;
+              `${bin} serve ./models/${model.id}${draftFlag} --stages auto --ctx ${ctx} --kv ${cliKv}${moeKvOptIn} --lang-guard auto --host 127.0.0.1 --port 8080`;
       }
       document.getElementById("out-cmd").textContent = cmd;
       document.getElementById("out-note").textContent =
@@ -812,7 +816,8 @@
     }
 
     document.querySelectorAll(".lang-btn").forEach(b => b.addEventListener("click", () => applyLang(b.dataset.lang)));
-    [selGpu, selOs, selCtx, selModel, selKv].forEach(el => el.addEventListener("change", updateSim));
+    [selGpu, selModel].forEach(el => el.addEventListener("change", () => { applyPresetDefaults(); updateSim(); }));
+    [selOs, selCtx, selKv].forEach(el => el.addEventListener("change", updateSim));
     document.querySelectorAll("#bench-filters .chip").forEach(c => {
       c.addEventListener("click", () => {
         document.querySelectorAll("#bench-filters .chip").forEach(x => x.classList.remove("active"));
@@ -854,6 +859,7 @@
         else if (rLow.includes("v100")) { selGpu.value = "v100_1x"; selModel.value = "muse_fitq2"; }
         else if (rLow.includes("a100")) { selGpu.value = "a100_2x"; selModel.value = "qwen4_35b"; }
         status.textContent = `Detected WebGL Renderer: ${renderer}`;
+        applyPresetDefaults();
         updateSim();
       } catch (e) {
         status.textContent = "Browser blocked GPU detection — please select your GPU manually.";
@@ -861,6 +867,7 @@
     });
 
     renderBench("all");
+    applyPresetDefaults();
     updateSim();
   </script>
 </body>

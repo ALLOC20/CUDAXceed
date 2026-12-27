@@ -270,6 +270,8 @@ flowchart TD
 | **`hopperxceed-dense`**（`HopperXceed-Dense`） | Hopper `sm_90a` *（精简 Dense/VLM 专用）* | `hopper;ampere;portable` | `dense` *（不含 MoE）* | `hxd` + `vx` 别名 |
 | **`blackwellxceed-dense`**（`BlackwellXceed-Dense`） | Blackwell `sm_100a;sm_103a;sm_120a;sm_121a` *（精简 Dense/VLM 专用）* | `blackwell;ampere;portable` | `dense` *（不含 MoE）* | `bxd` + `vx` 别名 |
 
+> **Blackwell 数据中心显式构建（`B200` / `B300 Ultra`）**：默认发布构建面向 `sm_70..sm_120a`（`BlackwellXceed*` 在 x86_64 上默认 `120a-real` / ARM64 默认 `121a-real`），而 `sm_100a` / `sm_103a`（`B200` / `B300 Ultra`）通过 `-DVX_CUDA_ARCH="100a-real;103a-real"` 显式指定构建。
+
 ---
 
 ## 统一引擎能力

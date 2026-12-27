@@ -270,6 +270,8 @@ flowchart TD
 | **`hopperxceed-dense`**（`HopperXceed-Dense`） | Hopper `sm_90a` *（軽量 Dense/VLM 専用）* | `hopper;ampere;portable` | `dense` *（MoE TU なし）* | `hxd` + `vx` エイリアス |
 | **`blackwellxceed-dense`**（`BlackwellXceed-Dense`） | Blackwell `sm_100a;sm_103a;sm_120a;sm_121a` *（軽量 Dense/VLM 専用）* | `blackwell;ampere;portable` | `dense` *（MoE TU なし）* | `bxd` + `vx` エイリアス |
 
+> **Blackwell データセンター明示ビルド（`B200` / `B300 Ultra`）**：既定リリースビルドは `sm_70..sm_120a`（`BlackwellXceed*` は x86_64 既定 `120a-real` / ARM64 既定 `121a-real`）を対象とし、`sm_100a` / `sm_103a`（`B200` / `B300 Ultra`）は `-DVX_CUDA_ARCH="100a-real;103a-real"` による明示的オプトインでビルドします。
+
 ---
 
 ## 統合エンジン機能

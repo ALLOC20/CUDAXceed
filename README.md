@@ -270,6 +270,8 @@ flowchart TD
 | **`hopperxceed-dense`** (`HopperXceed-Dense`) | Hopper `sm_90a` *(Lean Dense/VLM only)* | `hopper;ampere;portable` | `dense` *(no MoE TUs)* | `hxd` + `vx` alias |
 | **`blackwellxceed-dense`** (`BlackwellXceed-Dense`) | Blackwell `sm_100a;sm_103a;sm_120a;sm_121a` *(Lean Dense/VLM only)* | `blackwell;ampere;portable` | `dense` *(no MoE TUs)* | `bxd` + `vx` alias |
 
+> **Blackwell Datacenter Opt-In (`B200` / `B300 Ultra`)**: Default release builds target `sm_70..sm_120a` (`120a-real` / ARM64 `121a-real` on `BlackwellXceed*`), while `sm_100a` / `sm_103a` (`B200` / `B300 Ultra`) are explicit opt-in build targets via `-DVX_CUDA_ARCH="100a-real;103a-real"`.
+
 ---
 
 ## Unified Engine Capabilities

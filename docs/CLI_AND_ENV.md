@@ -6,7 +6,7 @@
 
 ### Prerequisites
 
-- **CMake**: `>= 3.24` (`Ninja` recommended: `-G Ninja`).
+- **CMake**: `>= 3.26` for default multi-arch and Hopper/Blackwell (`*a`) CUDA builds (`>= 3.24` for host-only `-DVX_CUDA=OFF` or non-`a` builds such as `70-real`/`80-real`/`86-real`/`89-real`; `Ninja` recommended: `-G Ninja`).
 - **CUDA Toolkit**: **CUDA 12.8 / 12.9** or **CUDA 13.x** (static `cudart`, zero compile-time cuBLAS/cuDNN/CUTLASS link dependencies; optional runtime `dlopen` of `libcublas` via `VX_CUBLAS_LIB`).
 - **C++20 Host Compiler**: `GCC >= 13` (`GCC 13–14` for CUDA 12.8/12.9; `GCC 13–15+` for CUDA 13.2+) or `Clang >= 17`.
 
@@ -460,20 +460,20 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_HOPPER_TMA`** | `auto` | Tensor Memory Accelerator 2D bulk async transfers via dynamic driver entry point (`auto`\|`0`\|`1`). |
 | **`VX_HOPPER_WGMMA`** | `auto` | Warpgroup MMA (`wgmma.mma_async` FP8/INT8/FP16) kernels on `sm_90a` (`auto`\|`0`\|`1`). |
 | **`VX_HOPPER_L2_PERSIST`** / **`VX_HOPPER_L2_FRAC`** | `auto` / *(unset)* | Hopper 50 MiB L2 persistence planner (`auto`\|`0`\|`1`) and optional window fraction override in `[0.0, 0.85]` (leave unset/empty for workload-adaptive auto). |
-| **`VX_HOPPER_FA3_MLA`** | `auto` | Hopper 228 KiB SMEM FlashAttention-3 and MLA WGMMA attention kernels (`auto`\|`0`\|`1`). |
-| **`VX_HOPPER_MOE_GROUPED`** | `auto` | Hopper grouped MoE WGMMA kernels across FITQ 2.0, FP8, and MXFP4/NVFP4 (`auto`\|`0`\|`1`). |
-| **`VX_HOPPER_W4A8_FP8`** | `auto` | Native Hopper `W4A8-FP8` (`NVFP4`/`MXFP4` -> E4M3 WGMMA) prefill and HBM3 decode paths (`auto`\|`0`\|`1`). |
-| **`VX_HOPPER_FP8_KV`** | `auto` | Native Hopper FP8 E4M3 KV cache FlashAttention-3 / MLA QGMMA path (`auto`\|`0`\|`1`). |
+| **`VX_HOPPER_FA3_MLA`** | `auto` | Policy & synthetic verification switch for Hopper 228 KiB SMEM FlashAttention-3 / MLA WGMMA kernels (`auto`\|`0`\|`1`; `vx gpu-kcheck --synthetic` / policy path, not wired to general serving dispatch). |
+| **`VX_HOPPER_MOE_GROUPED`** | `auto` | Hopper grouped MoE WGMMA kernels (live Mistral 5 MXFP4 MoE dispatch plus synthetic FP8/W4A8 verification; `auto`\|`0`\|`1`). |
+| **`VX_HOPPER_W4A8_FP8`** | `auto` | Native Hopper `W4A8-FP8` (`NVFP4`/`MXFP4` -> E4M3 WGMMA) prefill, HBM3 decode, and Mistral 5 MoE paths (`auto`\|`0`\|`1`). |
+| **`VX_HOPPER_FP8_KV`** | `auto` | Policy & synthetic verification switch for Hopper native FP8 E4M3 KV cache FlashAttention-3 / MLA QGMMA path (`auto`\|`0`\|`1`; `vx gpu-kcheck --synthetic` / policy path, not wired to general serving dispatch). |
 
 #### Blackwell (`sm_100a` / `sm_103a` / `sm_120a`) Wave 4 & Dense Runtime Controls
 
 | Variable | Default | Description |
 |---|---|---|
-| **`VX_BW_TMA_REDUCE_ADD`** | *(unset)* | Hardware 1D TMA Reduce-Add Split-K epilogue (`cp.reduce.async.bulk.add`) on `sm_90a/100a/103a/120a` (unset/empty=auto; `0`=off, `1`=on; fail-closed deterministic fallback in strict modes). |
-| **`VX_BW_TCGEN05`** | *(unset)* | Datacenter Blackwell `sm_100a`/`sm_103a` `tcgen05`/TMEM GEMM & attention kernels (unset/empty=auto; `0`=off, `1`=on). |
-| **`VX_BW_PDL`** | *(unset)* | Blackwell Programmatic Dependent Launch overlap (unset/empty=auto; `0`=off, `1`=on). |
-| **`VX_BW_CLC`** | *(unset)* | Blackwell Cluster Launch Control persistent tile scheduling on `sm_103a` (unset/empty=auto; `0`=off, `1`=on). |
-| **`VX_BW_ULTRA_K96`** | *(unset)* | Blackwell Ultra `sm_103a` `K=96` FP4 `tcgen05` MMA path on CUDA 12.9+ / PTX ISA 8.8+ (unset/empty=auto; `0`=off, `1`=on). |
+| **`VX_BW_TMA_REDUCE_ADD`** | *(unset)* | Hardware 1D TMA Reduce-Add Split-K epilogue (`cp.reduce.async.bulk.add`) on `sm_90a/100a/103a/120a` (unset/empty=auto; `0`=off, `1`=on; live FITQ 2.0/NVFP4/MoE dispatch with fail-closed deterministic fallback in strict modes). |
+| **`VX_BW_TCGEN05`** | *(unset)* | Policy & synthetic verification switch for datacenter Blackwell `sm_100a`/`sm_103a` `tcgen05`/TMEM GEMM & attention kernels (unset/empty=auto; `0`=off, `1`=on; `kcheck`/policy path, not wired to general serving dispatch). |
+| **`VX_BW_PDL`** | *(unset)* | Policy & synthetic verification switch for datacenter Blackwell Programmatic Dependent Launch overlap (unset/empty=auto; `0`=off, `1`=on; `kcheck`/policy path, not wired to general serving dispatch). |
+| **`VX_BW_CLC`** | *(unset)* | Policy & synthetic verification switch for Blackwell Cluster Launch Control persistent tile scheduling on `sm_103a` (unset/empty=auto; `0`=off, `1`=on; `kcheck`/policy path, not wired to general serving dispatch). |
+| **`VX_BW_ULTRA_K96`** | *(unset)* | Policy & synthetic verification switch for Blackwell Ultra `sm_103a` `K=96` FP4 `tcgen05` MMA path on CUDA 12.9+ / PTX ISA 8.8+ (unset/empty=auto; `0`=off, `1`=on; `kcheck`/policy path, not wired to general serving dispatch). |
 | **`BXD_MXFP8_NATIVE`** | `1` | Consumer GeForce `sm_120a` unit-scale UE8M0 (`0x7F7F7F7F`) `MXFP8` `2.00x` GEMM path (`1`=on, `0`=fallback). |
 | **`BXD_MXFP8_VTQ_PREFILL`** / **`BXD_MXFP8_VTQ_MIN_M`** | `1` / `257` | Enable `VTQ -> MXFP8` unit-scale prefill bridge on `sm_120a` (`0`=off) and minimum row threshold `M >= 32` (`257` default). |
 

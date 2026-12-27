@@ -270,6 +270,8 @@ flowchart TD
 | **`hopperxceed-dense`** (`HopperXceed-Dense`) | Hopper `sm_90a` *(경량 Dense/VLM 전용)* | `hopper;ampere;portable` | `dense` *(MoE 제외)* | `hxd` + `vx` 별칭 |
 | **`blackwellxceed-dense`** (`BlackwellXceed-Dense`) | Blackwell `sm_100a;sm_103a;sm_120a;sm_121a` *(경량 Dense/VLM 전용)* | `blackwell;ampere;portable` | `dense` *(MoE 제외)* | `bxd` + `vx` 별칭 |
 
+> **Blackwell 데이터센터 옵트인 (`B200` / `B300 Ultra`)**: 기본 릴리즈 빌드는 `sm_70..sm_120a`(`BlackwellXceed*`는 x86_64 `120a-real` / ARM64 `121a-real`)를 대상으로 하며, `sm_100a` / `sm_103a`(`B200` / `B300 Ultra`)는 `-DVX_CUDA_ARCH="100a-real;103a-real"`로 명시적 옵트인 빌드합니다.
+
 ---
 
 ## 통합 엔진 핵심 기능
