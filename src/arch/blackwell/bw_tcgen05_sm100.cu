@@ -286,14 +286,17 @@ __global__ void __launch_bounds__(256, 1) k_bw_tcgen05_fp4_gemm_sm100(
   static constexpr int kRowBytes = kStepK / 2;       // 32 B (K=64) or 48 B (K=96)
   static constexpr int kRowU4 = kRowBytes / 16;      // 2 (K=64) or 3 (K=96) 16-byte chunks per row
   static constexpr int kTileBytes = 128 * 128;       // 16 KiB SWIZZLE_128B (128 B/row, SBO=1024 B)
+  static constexpr int kSfStep = IS_MXFP4 ? (kStepK >> 5) : (kStepK >> 4);  // 2, 3, 4, or 6
+  static constexpr int kUtccpBlocks = tcgen05_fp4_sf_utccp_blocks(kSfStep); // 1 or 2 x 512 B blocks
+  static constexpr int kSfBufBytes = 1024;           // Fits up to 2 x 512 B UTCCP blocks cleanly
 
   extern __shared__ __align__(1024) uint8_t sm_raw[];
-  uint8_t* sm_a = sm_raw;                            // [0..16 KiB) A SWIZZLE_128B
-  uint8_t* sm_b = sm_raw + kTileBytes;               // [16..32 KiB) B SWIZZLE_128B
-  uint8_t* sm_sfa = sm_raw + 2u * kTileBytes;        // [32..34 KiB) 4 x 512 B UTCCP blocks
-  uint8_t* sm_sfb = sm_raw + 2u * kTileBytes + 2048u;// [34..36 KiB) 4 x 512 B UTCCP blocks
-  uint64_t* sm_mbar = reinterpret_cast<uint64_t*>(sm_raw + 2u * kTileBytes + 4096u);
-  uint32_t* sm_tmem_addr = reinterpret_cast<uint32_t*>(sm_raw + 2u * kTileBytes + 4112u);
+  uint8_t* sm_a = sm_raw;                                    // [0..16 KiB) A SWIZZLE_128B
+  uint8_t* sm_b = sm_raw + kTileBytes;                       // [16..32 KiB) B SWIZZLE_128B
+  uint8_t* sm_sfa = sm_raw + 2u * kTileBytes;                // [32..33 KiB) 1..2 x 512 B UTCCP blocks
+  uint8_t* sm_sfb = sm_raw + 2u * kTileBytes + kSfBufBytes;  // [33..34 KiB) 1..2 x 512 B UTCCP blocks
+  uint64_t* sm_mbar = reinterpret_cast<uint64_t*>(sm_raw + 2u * kTileBytes + 2u * kSfBufBytes);
+  uint32_t* sm_tmem_addr = reinterpret_cast<uint32_t*>(sm_raw + 2u * kTileBytes + 2u * kSfBufBytes + 16u);
 
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
@@ -340,7 +343,6 @@ __global__ void __launch_bounds__(256, 1) k_bw_tcgen05_fp4_gemm_sm100(
 
   const int k_half = K >> 1;
   const int sf_cols = IS_MXFP4 ? (K >> 5) : (K >> 4);
-  const int sf_step = IS_MXFP4 ? (kStepK >> 5) : (kStepK >> 4);
 
   uint32_t phase = 0u;
   for (int k0 = 0; k0 + kStepK <= K; k0 += kStepK) {
@@ -361,15 +363,22 @@ __global__ void __launch_bounds__(256, 1) k_bw_tcgen05_fp4_gemm_sm100(
       *reinterpret_cast<uint4*>(sm_a + r * 128 + (swz_c16 << 4)) = va;
       *reinterpret_cast<uint4*>(sm_b + r * 128 + (swz_c16 << 4)) = vb;
     }
-    // Pack 128 rows of block scales into 4 x 512 B (32 rows x 16 B) UTCCP-aligned blocks.
+    // Zero active UTCCP scale blocks (1 x 512 B for K=64 & MXFP4 K=96; 2 x 512 B for NVFP4 K=96).
+    for (int w = tid; w < kUtccpBlocks * 128; w += 256) {
+      reinterpret_cast<uint32_t*>(sm_sfa)[w] = 0u;
+      reinterpret_cast<uint32_t*>(sm_sfb)[w] = 0u;
+    }
+    __syncthreads();
+    // Exact PTX ISA 8.8 Fig. 239/241/243/251 (SFA_ID=00/SFB_ID=00) scale packing:
+    // row r -> lane (r & 31), TMEM col X + (r >> 5) (+ 4 for s >= 4), byte (s & 3).
     if (tid < 128) {
       const int gr_a = m0 + tid;
       const int gr_b = n0 + tid;
-      uint8_t* dst_a = sm_sfa + tid * 16;
-      uint8_t* dst_b = sm_sfb + tid * 16;
-      for (int s = 0; s < 16; ++s) {
-        dst_a[s] = (s < sf_step && gr_a < M) ? sfa[static_cast<int64_t>(gr_a) * sf_cols + sf_off + s] : 0u;
-        dst_b[s] = (s < sf_step && gr_b < N) ? sfb[static_cast<int64_t>(gr_b) * sf_cols + sf_off + s] : 0u;
+#pragma unroll
+      for (int s = 0; s < kSfStep; ++s) {
+        const int off = tcgen05_fp4_sf_smem_byte_offset(tid, s);
+        sm_sfa[off] = (gr_a < M) ? sfa[static_cast<int64_t>(gr_a) * sf_cols + sf_off + s] : 0u;
+        sm_sfb[off] = (gr_b < N) ? sfb[static_cast<int64_t>(gr_b) * sf_cols + sf_off + s] : 0u;
       }
     }
     bw_fence_proxy_async_shared_cta();
@@ -378,7 +387,7 @@ __global__ void __launch_bounds__(256, 1) k_bw_tcgen05_fp4_gemm_sm100(
 
     if (wid == 0 && bw_elect_one_sync()) {
 #pragma unroll
-      for (int q = 0; q < 4; ++q) {
+      for (int q = 0; q < kUtccpBlocks; ++q) {
         const uint64_t sfa_desc = encode_tcgen05_smem_desc(
             sm_sfa_addr + static_cast<uint32_t>(q * 512), 16u, 128u, Tcgen05Swizzle::None);
         const uint64_t sfb_desc = encode_tcgen05_smem_desc(
@@ -387,10 +396,18 @@ __global__ void __launch_bounds__(256, 1) k_bw_tcgen05_fp4_gemm_sm100(
         tcgen05_cp_1cta_32x128b_warpx4(tmem_sfb + static_cast<uint32_t>(q * 4), sfb_desc);
       }
       const int en_acc = (k0 > 0) ? 1 : 0;
-      if constexpr (IS_MXFP4) {
-        tcgen05_mma_1cta_mxfp4_b32(tbase, ad, bd, idesc, tmem_sfa, tmem_sfb, en_acc);
+      if constexpr (kCanUltra) {
+        if constexpr (IS_MXFP4) {
+          tcgen05_mma_1cta_mxfp4_b32_ultra_k96(tbase, ad, bd, idesc, tmem_sfa, tmem_sfb, en_acc);
+        } else {
+          tcgen05_mma_1cta_nvfp4_b16_ultra_k96(tbase, ad, bd, idesc, tmem_sfa, tmem_sfb, en_acc);
+        }
       } else {
-        tcgen05_mma_1cta_nvfp4_b16(tbase, ad, bd, idesc, tmem_sfa, tmem_sfb, en_acc);
+        if constexpr (IS_MXFP4) {
+          tcgen05_mma_1cta_mxfp4_b32(tbase, ad, bd, idesc, tmem_sfa, tmem_sfb, en_acc);
+        } else {
+          tcgen05_mma_1cta_nvfp4_b16(tbase, ad, bd, idesc, tmem_sfa, tmem_sfb, en_acc);
+        }
       }
       tcgen05_commit_1cta_mbar(sm_mbar);
     }
@@ -1055,7 +1072,7 @@ bool bw_tcgen05_launch_fp4_gemm(
   const auto plan = plan_tcgen05_gemm(caps, M, N, K, /*is_fp4=*/true, det_mode, env);
   if (!plan.supported || !compiled_binary_has_tcgen05_sm100(dev)) return false;
 
-  constexpr size_t kSmem = 2u * 16384u + 4096u + 1024u;  // 37 KiB <= 48 KiB
+  constexpr size_t kSmem = 2u * 16384u + 2048u + 1024u;  // 35 KiB <= 48 KiB
   const dim3 grid(static_cast<unsigned>((N + 127) >> 7), static_cast<unsigned>((M + 127) >> 7));
   const dim3 block(256u);
 
@@ -1314,6 +1331,63 @@ int run_blackwell_wave4_kcheck(int device) {
     if (d_a) (void)cudaFree(d_a);
     if (d_b) (void)cudaFree(d_b);
     if (d_c) (void)cudaFree(d_c);
+
+    // 2b) Block-Scaled NVFP4 GEMM (128x128x64) crossing all 4 32-row/32-col TMEM scale quadrants!
+    // E2M1 code 0x2 = +1.0 (0x22 = two +1.0 nibbles); UE4M3 scale codes: 0x38=1.0, 0x40=2.0, 0x30=0.5, 0x48=4.0.
+    static constexpr uint8_t kQuadUe4m3[4] = {0x38u, 0x40u, 0x30u, 0x48u};
+    static constexpr double kQuadVal[4] = {1.0, 2.0, 0.5, 4.0};
+    std::vector<uint8_t> h_fa(kTM * (kTK / 2), 0x22u);
+    std::vector<uint8_t> h_fb(kTN * (kTK / 2), 0x22u);
+    std::vector<uint8_t> h_sfa(kTM * (kTK / 16));
+    std::vector<uint8_t> h_sfb(kTN * (kTK / 16));
+    for (int r = 0; r < kTM; ++r) {
+      const uint8_t sc = kQuadUe4m3[(r >> 5) & 3];
+      for (int s = 0; s < (kTK / 16); ++s) h_sfa[r * (kTK / 16) + s] = sc;
+    }
+    for (int c = 0; c < kTN; ++c) {
+      const uint8_t sc = kQuadUe4m3[(c >> 5) & 3];
+      for (int s = 0; s < (kTK / 16); ++s) h_sfb[c * (kTK / 16) + s] = sc;
+    }
+    uint8_t *d_fa = nullptr, *d_fb = nullptr, *d_sfa = nullptr, *d_sfb = nullptr;
+    float* d_fc = nullptr;
+    const bool fp4_alloc =
+        (cudaMalloc(&d_fa, h_fa.size()) == cudaSuccess) &&
+        (cudaMalloc(&d_fb, h_fb.size()) == cudaSuccess) &&
+        (cudaMalloc(&d_sfa, h_sfa.size()) == cudaSuccess) &&
+        (cudaMalloc(&d_sfb, h_sfb.size()) == cudaSuccess) &&
+        (cudaMalloc(&d_fc, kTM * kTN * sizeof(float)) == cudaSuccess);
+    double max_fp4_e = 1e9;
+    bool ok_fp4 = false;
+    if (fp4_alloc) {
+      (void)cudaMemcpy(d_fa, h_fa.data(), h_fa.size(), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_fb, h_fb.data(), h_fb.size(), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_sfa, h_sfa.data(), h_sfa.size(), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_sfb, h_sfb.data(), h_sfb.size(), cudaMemcpyHostToDevice);
+      (void)cudaMemset(d_fc, 0, kTM * kTN * sizeof(float));
+      const bool launched_fp4 = bw_tcgen05_launch_fp4_gemm(
+          d_fa, d_sfa, d_fb, d_sfb, d_fc, kTM, kTN, kTK, kTN, /*is_mxfp4=*/false, false, nullptr);
+      const cudaError_t e_fp4 = cudaDeviceSynchronize();
+      std::vector<float> got_fc(kTM * kTN, 0.0f);
+      (void)cudaMemcpy(got_fc.data(), d_fc, got_fc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      max_fp4_e = 0.0;
+      for (int r = 0; r < kTM; ++r) {
+        for (int c = 0; c < kTN; ++c) {
+          const double expect = 64.0 * kQuadVal[(r >> 5) & 3] * kQuadVal[(c >> 5) & 3];
+          max_fp4_e = std::max(max_fp4_e, std::fabs(static_cast<double>(got_fc[r * kTN + c]) - expect));
+        }
+      }
+      ok_fp4 = launched_fp4 && (e_fp4 == cudaSuccess) && (max_fp4_e < 1e-3);
+    } else {
+      (void)cudaGetLastError();
+    }
+    if (!ok_fp4) ++fails;
+    std::printf("  [%s] Datacenter tcgen05 NVFP4 GEMM (128x128x64, 4x32-row/col quadrants): max_err=%.2e\n",
+                ok_fp4 ? "PASS" : "FAIL", max_fp4_e);
+    if (d_fa) (void)cudaFree(d_fa);
+    if (d_fb) (void)cudaFree(d_fb);
+    if (d_sfa) (void)cudaFree(d_sfa);
+    if (d_sfb) (void)cudaFree(d_sfb);
+    if (d_fc) (void)cudaFree(d_fc);
   } else {
     const auto tc_plan = plan_tcgen05_gemm(caps, 128, 128, 64, false, false, cached_blackwell_wave4_env_config());
     const bool ok_guard = (!caps.has_tcgen05 && !tc_plan.supported) || caps.has_tcgen05;

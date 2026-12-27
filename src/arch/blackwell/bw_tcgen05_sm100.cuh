@@ -242,7 +242,7 @@ __device__ __forceinline__ void tcgen05_mma_1cta_f8f6f4(
 #endif
 }
 
-// Block-Scaled NVFP4 (`block16`, UE4M3, `K=64` on sm_100a/103a or Ultra `K=96` via `idesc |= 1u<<31` on sm_103a).
+// Block-Scaled NVFP4 (`scale_vec::4X`, UE4M3, `K=64`, PTX ISA 8.7+ / CUDA 12.8+ compatible on sm_100a & sm_103a).
 __device__ __forceinline__ void tcgen05_mma_1cta_nvfp4_b16(
     uint32_t tmem_d,
     uint64_t desc_a,
@@ -256,7 +256,7 @@ __device__ __forceinline__ void tcgen05_mma_1cta_nvfp4_b16(
       "{\n\t"
       ".reg .pred p;\n\t"
       "setp.ne.b32 p, %6, 0;\n\t"
-      "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 [%0], %1, %2, %3, [%4], [%5], p;\n\t"
+      "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::4X [%0], %1, %2, %3, [%4], [%5], p;\n\t"
       "}\n"
       :: "r"(tmem_d), "l"(desc_a), "l"(desc_b), "r"(idesc), "r"(tmem_sfa), "r"(tmem_sfb), "r"(accum_enable)
       : "memory");
@@ -265,7 +265,7 @@ __device__ __forceinline__ void tcgen05_mma_1cta_nvfp4_b16(
 #endif
 }
 
-// Block-Scaled MXFP4 (`block32`, UE8M0, `K=64` on sm_100a/103a or Ultra `K=96` via `idesc |= 1u<<31` on sm_103a).
+// Block-Scaled MXFP4 (`scale_vec::2X`, UE8M0, `K=64`, PTX ISA 8.7+ / CUDA 12.8+ compatible on sm_100a & sm_103a).
 // Preferred over NVFP4 on B200 sm_100a (+97 MHz TDP clock headroom).
 __device__ __forceinline__ void tcgen05_mma_1cta_mxfp4_b32(
     uint32_t tmem_d,
@@ -276,6 +276,52 @@ __device__ __forceinline__ void tcgen05_mma_1cta_mxfp4_b32(
     uint32_t tmem_sfb,
     int accum_enable) {
 #if VX_ARCH_HAS_TCGEN05_SM100
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "setp.ne.b32 p, %6, 0;\n\t"
+      "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::2X [%0], %1, %2, %3, [%4], [%5], p;\n\t"
+      "}\n"
+      :: "r"(tmem_d), "l"(desc_a), "l"(desc_b), "r"(idesc), "r"(tmem_sfa), "r"(tmem_sfb), "r"(accum_enable)
+      : "memory");
+#else
+  (void)tmem_d; (void)desc_a; (void)desc_b; (void)idesc; (void)tmem_sfa; (void)tmem_sfb; (void)accum_enable;
+#endif
+}
+
+// B300 Ultra (`sm_103a`, PTX ISA 8.8+ / CUDA 12.9+ ONLY) Ultra K=96 NVFP4 (`block16`, `idesc |= 1u<<31`).
+__device__ __forceinline__ void tcgen05_mma_1cta_nvfp4_b16_ultra_k96(
+    uint32_t tmem_d,
+    uint64_t desc_a,
+    uint64_t desc_b,
+    uint32_t idesc,
+    uint32_t tmem_sfa,
+    uint32_t tmem_sfb,
+    int accum_enable) {
+#if VX_ARCH_HAS_TCGEN05_ULTRA_K96
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "setp.ne.b32 p, %6, 0;\n\t"
+      "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 [%0], %1, %2, %3, [%4], [%5], p;\n\t"
+      "}\n"
+      :: "r"(tmem_d), "l"(desc_a), "l"(desc_b), "r"(idesc), "r"(tmem_sfa), "r"(tmem_sfb), "r"(accum_enable)
+      : "memory");
+#else
+  (void)tmem_d; (void)desc_a; (void)desc_b; (void)idesc; (void)tmem_sfa; (void)tmem_sfb; (void)accum_enable;
+#endif
+}
+
+// B300 Ultra (`sm_103a`, PTX ISA 8.8+ / CUDA 12.9+ ONLY) Ultra K=96 MXFP4 (`block32`, `idesc |= 1u<<31`).
+__device__ __forceinline__ void tcgen05_mma_1cta_mxfp4_b32_ultra_k96(
+    uint32_t tmem_d,
+    uint64_t desc_a,
+    uint64_t desc_b,
+    uint32_t idesc,
+    uint32_t tmem_sfa,
+    uint32_t tmem_sfb,
+    int accum_enable) {
+#if VX_ARCH_HAS_TCGEN05_ULTRA_K96
   asm volatile(
       "{\n\t"
       ".reg .pred p;\n\t"

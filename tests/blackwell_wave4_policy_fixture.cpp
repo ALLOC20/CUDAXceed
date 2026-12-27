@@ -208,6 +208,23 @@ int main() {
               (id_mxfp4_96 & (1u << 23)) != 0u && (id_mxfp4_96 & (1u << 31)) != 0u &&
               (id_mxfp8 & (1u << 23)) != 0u && (id_mxfp8 & (1u << 31)) == 0u,
           "T3.3: tcgen05 block-scaled idesc bit[23] (UE4M3=0 vs UE8M0=1) & sm_103a Ultra K=96 bit[31] (FP4 only)");
+
+    // Exact PTX ISA 8.8 Fig. 239/241/243/251 UTCCP scale-factor byte offsets across all 4 32-row quadrants:
+    //   row r -> block (s>>2), lane (r&31), TMEM col X + (r>>5), byte (s&3).
+    check(tcgen05_fp4_sf_utccp_blocks(2) == 1 && tcgen05_fp4_sf_utccp_blocks(3) == 1 &&
+              tcgen05_fp4_sf_utccp_blocks(4) == 1 && tcgen05_fp4_sf_utccp_blocks(6) == 2 &&
+              tcgen05_fp4_sf_smem_byte_offset(0, 0) == 0 &&
+              tcgen05_fp4_sf_smem_byte_offset(0, 3) == 3 &&
+              tcgen05_fp4_sf_smem_byte_offset(31, 0) == 496 &&
+              tcgen05_fp4_sf_smem_byte_offset(32, 0) == 4 &&
+              tcgen05_fp4_sf_smem_byte_offset(32, 3) == 7 &&
+              tcgen05_fp4_sf_smem_byte_offset(64, 0) == 8 &&
+              tcgen05_fp4_sf_smem_byte_offset(96, 0) == 12 &&
+              tcgen05_fp4_sf_smem_byte_offset(127, 3) == 511 &&
+              tcgen05_fp4_sf_smem_byte_offset(0, 4) == 512 &&
+              tcgen05_fp4_sf_smem_byte_offset(32, 5) == 517 &&
+              tcgen05_fp4_sf_smem_byte_offset(127, 5) == 1021,
+          "T3.4: tcgen05 FP4 UTCCP scale-factor SMEM/TMEM packing matches PTX ISA 8.8 Fig 239/241/243/251 across all 128 rows");
   }
 
   // ===============================================================================================

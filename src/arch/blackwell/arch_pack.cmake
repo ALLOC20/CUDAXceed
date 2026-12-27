@@ -7,11 +7,11 @@
 target_sources(vxhost PRIVATE "${CMAKE_CURRENT_LIST_DIR}/arch_registry_hook.cpp")
 
 if(TARGET vxcuda AND CX_BLACKWELL_CUDA_ARCHS)
+  # Inherit full CMAKE_CUDA_ARCHITECTURES (not just CX_BLACKWELL_CUDA_ARCHS) so multi-arch builds
+  # (e.g. "70-real;86-real;120a-real") always have compiled cubins for the deterministic Split-K
+  # fallback kcheck kernel on pre-Blackwell GPUs; sm_100a/103a tcgen05 & sm_90+ TMA ops stay guarded.
   add_library(vxcuda_blackwell_dc STATIC
     "${CMAKE_CURRENT_LIST_DIR}/bw_tcgen05_sm100.cu"
-  )
-  set_target_properties(vxcuda_blackwell_dc PROPERTIES
-    CUDA_ARCHITECTURES "${CX_BLACKWELL_CUDA_ARCHS}"
   )
   target_compile_definitions(vxcuda_blackwell_dc PRIVATE VX_HAVE_CUDA=1)
   target_include_directories(vxcuda_blackwell_dc BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/src/arch")

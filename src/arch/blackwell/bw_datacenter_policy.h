@@ -346,6 +346,20 @@ VX_BW_DC_HD inline constexpr uint32_t encode_tcgen05_idesc_block_scaled(
   return ab_fmt | (((n_dim >> 3) & 0x3Fu) << 17) | scale_fmt | (((m_dim >> 4) & 0x1Fu) << 24) | k_bit;
 }
 
+// Exact PTX ISA 8.8 (Figures 239/241/243/251, SFA_ID=00 / SFB_ID=00) scale-factor SMEM layout
+// for `tcgen05.cp.cta_group::1.32x128b.warpx4`:
+//   - Each 512 B UTCCP block stores 32 lanes x 16 B (4 consecutive 32-bit TMEM cols [X..X+3]),
+//     mapping row r in [0..127] to lane (r & 31), TMEM col X + (r >> 5), byte (sf_idx & 3).
+//   - `sf_step` = 2 (MXFP4 K=64), 3 (MXFP4 K=96), 4 (NVFP4 K=64) -> 1 UTCCP block (cols X..X+3);
+//     `sf_step` = 6 (NVFP4 K=96) -> 2 UTCCP blocks (cols X..X+3 for SF0..3, cols X+4..X+7 for SF4..5).
+VX_BW_DC_HD inline constexpr int tcgen05_fp4_sf_utccp_blocks(int sf_step) {
+  return (sf_step + 3) >> 2;
+}
+
+VX_BW_DC_HD inline constexpr int tcgen05_fp4_sf_smem_byte_offset(int row, int sf_idx) {
+  return ((sf_idx >> 2) * 512) + ((row & 31) * 16) + ((row >> 5) * 4) + (sf_idx & 3);
+}
+
 // =================================================================================================
 // 5. Pillar 1: Fail-Closed TMA Reduce-Add Split-K Planner (sm_90a / sm_100a / sm_103a / sm_120a)
 // =================================================================================================
