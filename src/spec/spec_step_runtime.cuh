@@ -77,7 +77,7 @@
     if (std::find(covered.begin(), covered.end(), false) != covered.end()) fail("spec: uncovered Tree rows");
     // fill uses E.epoch without increment. E.fill_inputs was the sole main-epoch owner.
     // Pass main=true so E->d_hdr is always updated (fill() guards PLE reads with E->ple_layer >= 0).
-    const bool late_ple = s7_late_ple_on() && (E->ple_reader != nullptr || E->ple_tab != nullptr);
+    const bool late_ple = s7_late_ple_on();
     const bool defer_ple = late_ple;
     fill(rows, requests, bucket_for(buckets, static_cast<int>(rows.size())), 4 * static_cast<int>(rows.size()), true, {}, {}, {}, 0.f, defer_ple);
     const bool has_head_here = E && (E->last_stage || (E->tp_dense_active && E->le == E->n_model_layers));

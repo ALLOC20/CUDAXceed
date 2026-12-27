@@ -205,7 +205,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_VTQ_LL16_EAGER", "1", "parallel", "Eager peer-read NVLink2 LL16 SS4 allreduce on verified 4-GPU TP+EP cliques (0 falls back to baseline LL16)."},
     {"VX_VTQ_LOCAL_SPLIT", "3", "volta", "Intra-CTA 4-warp K-split Volta Tensor Core decode GEMV bitmask (1=Q8S, 2=Q8_0, 3=both, 0=off)."},
     {"VX_VTQ_PREP_ONCE", "1", "volta", "Single-pass float4 HiLo activation packing for Volta Q8_0/Q8S L1X decode GEMV (0 disables)."},
-    {"VX_FITQ_FUSED_GU_SWIGLU", "1", "ampere", "Small-M (M=1..16) fused FITQ-128 MoE Gate+Up+SwiGLU -> act128 epilogue with SM-scaled Split-K and down grid (0 keeps unfused gate/up + swiglu_entries; OFF in exact/reproducible/verify)."},
+    {"VX_FITQ_FUSED_GU_SWIGLU", "0", "ampere", "Opt-in small-M (M=1..16) fused FITQ-128 MoE Gate+Up+SwiGLU -> act128 epilogue with per-(ec, b128) global atomicAdd (0 default on cc<90 keeps lock-free fitq_hc3_gu_swiglu_ampere_kernel; 1 enables; OFF in exact/reproducible/verify)."},
     {"VX_M5_LL16_FUSED", "1", "mistral5", "Fused Mistral 5 BF16 LL16 AllReduce + residual/RMSNorm (wide attention residual, MoE routed norm, and MTP add2+RMSNorm) across NVLink/PCIe P2P topologies (0 keeps unfused LL8 + separate norm; OFF in exact/reproducible)."},
     {"VX_VISION_LAZY", "1", "vision", "Load embedded FITQ 1.0 vision encoder weights lazily on first image request (1=0 B RAM/VRAM on text-only serving; 0=eager)."},
     {"VX_VISION_QUANT", "int8", "vision", "Host linear weight storage precision for Mistral 5 / Pixtral Vision encoder (int8 default saves 52% RAM, q4 saves 72% RAM, fp16 exact)."},

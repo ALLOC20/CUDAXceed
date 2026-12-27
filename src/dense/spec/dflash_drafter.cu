@@ -700,7 +700,7 @@ uint64_t estimate_dflash_vram_from_spec(const DFlashSpec& s, uint64_t weight_b, 
   const uint64_t tap_b = static_cast<uint64_t>(engine::kPrefillChunkSize) * s.concat_tap_dim() * sizeof(uint16_t);
   const int max_k = std::max({s.concat_tap_dim(), s.n_embd, s.q_dim(), s.n_ff});
   const uint64_t unpack_b = 128ull * static_cast<uint64_t>(max_k) * sizeof(__half);
-  const uint64_t safety_b = (slots > 1) ? (192ull * 1024 * 1024) : (160ull * 1024 * 1024);
+  const uint64_t safety_b = (slots > 1) ? (64ull * 1024 * 1024) : (48ull * 1024 * 1024);
   return weight_b + kv_b + tap_b + act_b + logits_min_b + unpack_b + safety_b;
 }
 

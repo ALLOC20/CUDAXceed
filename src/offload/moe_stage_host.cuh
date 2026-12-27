@@ -25,6 +25,7 @@
 // MoeStage::Impl (host side): load-time placement, the pinned RAM pool, R4 copies, the CPU lane, the capture-time hooks
 // and the window cog around each step. Included by offload/moe_stage_gpu.cuh (same translation unit as the kernels).
 #include "tier/expert_tier.h"  // S5 expert tier (host side)
+#include "tier/thp_policy.h"   // A1: Linux /proc/buddyinfo THP advice helper (never MADV_NOHUGEPAGE)
 #include "plan/loss_identity.h"  // S1 pure-host canonical identity producer
 #include "plan/vram_budget.h"
 #include "offload/expert_accept.h"  // load-time format check of the run-time paths
