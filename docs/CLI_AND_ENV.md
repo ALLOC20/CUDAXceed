@@ -12,7 +12,7 @@
 
 ### Default CUDAXceed Multi-Arch Release Build
 
-The unified hub compiles native SASS across supported architectures (or select a single architecture fork profile via `-DCX_FORK_PROFILE=<profile>`, e.g., `volta`, `turing`, `ampere`, `ada`, `hopper`, `blackwell`, or `*-dense`):
+The unified hub compiles native SASS across supported architectures (or select a single architecture fork profile via `-DCX_FORK_PROFILE=<profile>`, e.g., `voltaxceed`, `turingxceed`, `amperexceed`, `adaxceed`, `hopperxceed`, `blackwellxceed`, or `*-dense`):
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
@@ -26,17 +26,17 @@ cmake --install build --prefix /opt/cudaxceed
 ```bash
 # Hopper H100 / H200 (sm_90a) native WGMMA + TMA + FA3 build
 cmake -S . -B build-hopper -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=hopper -DCX_CUDA_ARCH=90a-real -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=hopperxceed -DCX_CUDA_ARCH=90a-real -DVX_WERROR=ON
 cmake --build build-hopper -j
 
 # Ampere GA100-only cloud build (sm_80)
 cmake -S . -B build-sm80 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=ampere -DCX_CUDA_ARCH=80-real -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=amperexceed -DCX_CUDA_ARCH=80-real -DVX_WERROR=ON
 cmake --build build-sm80 -j
 
 # Lean Hopper Dense/VLM fork build (`hxd` binary)
 cmake -S . -B build-hxd -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=hopper-dense -DCX_CUDA_ARCH=90a-real -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=hopperxceed-dense -DCX_CUDA_ARCH=90a-real -DVX_WERROR=ON
 cmake --build build-hxd -j
 ```
 
@@ -134,7 +134,9 @@ docker run --gpus all -p 8080:8080 -v /path/to/models:/models cudaxceed:v1.1.0 \
 - **`vx gpu-kcheck`** & **`vx dense kcheck`**:
   - Tests dequantization, all 7 KV modes (`f16`, `k32`, `f32`, `k16v8`, `i8`, `k8v4`, `q4` + QJL), GDN, router sync, and GEMV/MoE accuracy across all 38 `qwen4exp` formats.
   - Verifies native Hopper `sm_90a` WGMMA / FA3 / W4A8-FP8 synthetic kernels (`vx gpu-kcheck --synthetic`), native FITQ 2.0 Dense kernels (`vx dense kcheck`), native Mistral 5 (`FITQ-128`, WY `m16n8k16` GDP, `Q8_0` LM-head, `BF16` cuBLAS, DSA top-k), and native **Gemma 4 26B-A4B MoE + DFlash (`B=8/16`)**.
-- **`vx probe` & `vx arch-matrix`**: `--live` probes local GPUs (40-GPU Silicon Atlas telemetry: `l2_bytes`, `optin_smem_bytes`, bus width, `<30 us` cached `acc_f32_halved` micro-probe), each card's independent `RankRoute`, and pairwise `PeerLinkKind`; `--json -` emits JSON.
+- **`vx probe` & `vx arch-matrix`**:
+  - `vx probe [--remeasure] [--json probe.json]` probes local GPUs (40-GPU Silicon Atlas telemetry: `l2_bytes`, `optin_smem_bytes`, bus width, `<30 us` cached `acc_f32_halved` micro-probe), CPU/NUMA topology, host RAM, and PCIe/NVLink links, writing JSON to the specified file path when `--json <path>` is passed.
+  - `vx arch-matrix --live` prints each local GPU's independent `RankRoute` and pairwise `PeerLinkKind`; `vx arch-matrix --json -` prints the static compiled Architecture × Model matrix as JSON to stdout.
 - **`vx pull`**:
   - `--list` auto-annotates VRAM-matched presets (`qwen4-4.2bpw`, `qwen4-dflash2-b16`, `qwen4-dmtp-b16`, `flash-4.2bpw`, `flash-dflash2`, `flash-dmtp-b16`, `gemma4-26b-dflash`).
   - Also supports arbitrary `owner/repo` repositories with resumable SHA-256 verification.
@@ -457,7 +459,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_HOPPER_PDL`** | `auto` | Programmatic Dependent Launch (`griddepcontrol`) kernel launch overlap on `sm_90a` (`auto`\|`0`\|`1`). |
 | **`VX_HOPPER_TMA`** | `auto` | Tensor Memory Accelerator 2D bulk async transfers via dynamic driver entry point (`auto`\|`0`\|`1`). |
 | **`VX_HOPPER_WGMMA`** | `auto` | Warpgroup MMA (`wgmma.mma_async` FP8/INT8/FP16) kernels on `sm_90a` (`auto`\|`0`\|`1`). |
-| **`VX_HOPPER_L2_PERSIST`** / **`VX_HOPPER_L2_FRAC`** | `auto` / `auto` | Hopper 50 MiB L2 persistence planner and optional window fraction override in `[0.0, 0.85]`. |
+| **`VX_HOPPER_L2_PERSIST`** / **`VX_HOPPER_L2_FRAC`** | `auto` / *(unset)* | Hopper 50 MiB L2 persistence planner (`auto`\|`0`\|`1`) and optional window fraction override in `[0.0, 0.85]` (leave unset/empty for workload-adaptive auto). |
 | **`VX_HOPPER_FA3_MLA`** | `auto` | Hopper 228 KiB SMEM FlashAttention-3 and MLA WGMMA attention kernels (`auto`\|`0`\|`1`). |
 | **`VX_HOPPER_MOE_GROUPED`** | `auto` | Hopper grouped MoE WGMMA kernels across FITQ 2.0, FP8, and MXFP4/NVFP4 (`auto`\|`0`\|`1`). |
 | **`VX_HOPPER_W4A8_FP8`** | `auto` | Native Hopper `W4A8-FP8` (`NVFP4`/`MXFP4` -> E4M3 WGMMA) prefill and HBM3 decode paths (`auto`\|`0`\|`1`). |
@@ -467,11 +469,11 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 
 | Variable | Default | Description |
 |---|---|---|
-| **`VX_BW_TMA_REDUCE_ADD`** | `auto` | Hardware 1D TMA Reduce-Add Split-K epilogue (`cp.reduce.async.bulk.add`) on `sm_90a/100a/103a/120a` (`auto`\|`0`\|`1`; fail-closed deterministic fallback in strict modes). |
-| **`VX_BW_TCGEN05`** | `auto` | Datacenter Blackwell `sm_100a`/`sm_103a` `tcgen05`/TMEM GEMM & attention kernels (`auto`\|`0`\|`1`). |
-| **`VX_BW_PDL`** | `auto` | Blackwell Programmatic Dependent Launch overlap (`auto`\|`0`\|`1`). |
-| **`VX_BW_CLC`** | `auto` | Blackwell Cluster Launch Control persistent tile scheduling on `sm_103a` (`auto`\|`0`\|`1`). |
-| **`VX_BW_ULTRA_K96`** | `auto` | Blackwell Ultra `sm_103a` `K=96` FP4 `tcgen05` MMA path on CUDA 12.9+ / PTX ISA 8.8+ (`auto`\|`0`\|`1`). |
+| **`VX_BW_TMA_REDUCE_ADD`** | *(unset)* | Hardware 1D TMA Reduce-Add Split-K epilogue (`cp.reduce.async.bulk.add`) on `sm_90a/100a/103a/120a` (unset/empty=auto; `0`=off, `1`=on; fail-closed deterministic fallback in strict modes). |
+| **`VX_BW_TCGEN05`** | *(unset)* | Datacenter Blackwell `sm_100a`/`sm_103a` `tcgen05`/TMEM GEMM & attention kernels (unset/empty=auto; `0`=off, `1`=on). |
+| **`VX_BW_PDL`** | *(unset)* | Blackwell Programmatic Dependent Launch overlap (unset/empty=auto; `0`=off, `1`=on). |
+| **`VX_BW_CLC`** | *(unset)* | Blackwell Cluster Launch Control persistent tile scheduling on `sm_103a` (unset/empty=auto; `0`=off, `1`=on). |
+| **`VX_BW_ULTRA_K96`** | *(unset)* | Blackwell Ultra `sm_103a` `K=96` FP4 `tcgen05` MMA path on CUDA 12.9+ / PTX ISA 8.8+ (unset/empty=auto; `0`=off, `1`=on). |
 | **`BXD_MXFP8_NATIVE`** | `1` | Consumer GeForce `sm_120a` unit-scale UE8M0 (`0x7F7F7F7F`) `MXFP8` `2.00x` GEMM path (`1`=on, `0`=fallback). |
 | **`BXD_MXFP8_VTQ_PREFILL`** / **`BXD_MXFP8_VTQ_MIN_M`** | `1` / `257` | Enable `VTQ -> MXFP8` unit-scale prefill bridge on `sm_120a` (`0`=off) and minimum row threshold `M >= 32` (`257` default). |
 

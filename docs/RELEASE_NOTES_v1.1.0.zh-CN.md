@@ -70,7 +70,7 @@
 
 ## 4. 12 分支生态版本升级映射（`v1.0.1 → v1.1.0`）
 
-全部 12 个特化派生仓库通过 `scripts/export_fork.py --target all --sync-existing` 从 `CUDAXceed v1.1.0` 确定性同步（`tests/test_export_fork.py` 验证 `ALL 12 TARGETS PASS`）：
+全部 12 个特化派生仓库通过 `scripts/export_fork.py --target all --dest-root ../fanout --sync-existing` 从 `CUDAXceed v1.1.0` 确定性同步（`tests/test_export_fork.py` 验证 `ALL 12 TARGETS PASS`）：
 
 | 仓库名 | 范围 | 目标 SM（`CX_ARCH_PACKS`） | 二进制 / 别名 | 版本 |
 | :--- | :--- | :--- | :--- | :--- |

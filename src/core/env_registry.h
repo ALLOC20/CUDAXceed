@@ -232,16 +232,16 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_HOPPER_TMA", "auto", "hopper", "Enable Hopper sm_90a Tensor Memory Accelerator 2D bulk async transfers via dynamic driver entry point (auto|0|1)."},
     {"VX_HOPPER_WGMMA", "auto", "hopper", "Enable Hopper sm_90a Warpgroup MMA (wgmma.mma_async FP8/INT8/FP16) kernels (auto|0|1)."},
     {"VX_HOPPER_L2_PERSIST", "auto", "hopper", "Enable Hopper sm_90a 50 MiB L2 cache persistence planner (auto|0|1)."},
-    {"VX_HOPPER_L2_FRAC", "auto", "hopper", "Optional Hopper L2 persistence window fraction override in [0.0, 0.85] (empty/auto uses workload-adaptive policy)."},
+    {"VX_HOPPER_L2_FRAC", "", "hopper", "Optional Hopper L2 persistence window fraction override in [0.0, 0.85] (unset/empty uses workload-adaptive auto policy)."},
     {"VX_HOPPER_FA3_MLA", "auto", "hopper", "Enable Hopper sm_90a 228 KiB SMEM FlashAttention-3 and MLA WGMMA attention kernels (auto|0|1)."},
     {"VX_HOPPER_MOE_GROUPED", "auto", "hopper", "Enable Hopper sm_90a grouped MoE WGMMA kernels across FITQ 2.0, FP8, and MXFP4/NVFP4 (auto|0|1)."},
     {"VX_HOPPER_W4A8_FP8", "auto", "hopper", "Enable Hopper sm_90a native W4A8-FP8 (NVFP4/MXFP4 -> E4M3 WGMMA) prefill and HBM3 decode paths (auto|0|1)."},
     {"VX_HOPPER_FP8_KV", "auto", "hopper", "Enable Hopper sm_90a native FP8 E4M3 KV cache FlashAttention-3 / MLA QGMMA path (auto|0|1)."},
-    {"VX_BW_TMA_REDUCE_ADD", "auto", "blackwell", "Enable hardware 1D TMA Reduce-Add Split-K epilogue (cp.reduce.async.bulk.add) on sm_90a/100a/103a/120a (auto|0|1; fail-closed deterministic fallback in exact/reproducible)."},
-    {"VX_BW_TCGEN05", "auto", "blackwell", "Enable Blackwell datacenter sm_100a/103a tcgen05/TMEM GEMM & attention kernels (auto|0|1)."},
-    {"VX_BW_PDL", "auto", "blackwell", "Enable Blackwell Programmatic Dependent Launch overlap (auto|0|1)."},
-    {"VX_BW_CLC", "auto", "blackwell", "Enable Blackwell Cluster Launch Control persistent tile scheduling on sm_103a (auto|0|1)."},
-    {"VX_BW_ULTRA_K96", "auto", "blackwell", "Enable Blackwell Ultra sm_103a K=96 FP4 tcgen05 MMA path on CUDA 12.9+ / PTX ISA 8.8+ (auto|0|1)."},
+    {"VX_BW_TMA_REDUCE_ADD", "", "blackwell", "Enable hardware 1D TMA Reduce-Add Split-K epilogue (cp.reduce.async.bulk.add) on sm_90a/100a/103a/120a (unset/empty=auto, 0=off, 1=on; fail-closed deterministic fallback in exact/reproducible)."},
+    {"VX_BW_TCGEN05", "", "blackwell", "Enable Blackwell datacenter sm_100a/103a tcgen05/TMEM GEMM & attention kernels (unset/empty=auto, 0=off, 1=on)."},
+    {"VX_BW_PDL", "", "blackwell", "Enable Blackwell Programmatic Dependent Launch overlap (unset/empty=auto, 0=off, 1=on)."},
+    {"VX_BW_CLC", "", "blackwell", "Enable Blackwell Cluster Launch Control persistent tile scheduling on sm_103a (unset/empty=auto, 0=off, 1=on)."},
+    {"VX_BW_ULTRA_K96", "", "blackwell", "Enable Blackwell Ultra sm_103a K=96 FP4 tcgen05 MMA path on CUDA 12.9+ / PTX ISA 8.8+ (unset/empty=auto, 0=off, 1=on)."},
 });
 
 }  // namespace vx

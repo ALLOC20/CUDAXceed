@@ -70,7 +70,7 @@ All results below are primary measurements recorded on physical hardware (zero e
 
 ## 4. 12-Fork Ecosystem Version Map (`v1.0.1 → v1.1.0`)
 
-All 12 specialized derivative repositories are deterministically synchronized from `CUDAXceed v1.1.0` via `scripts/export_fork.py --target all --sync-existing` (verified by `tests/test_export_fork.py` — `ALL 12 TARGETS PASS`):
+All 12 specialized derivative repositories are deterministically synchronized from `CUDAXceed v1.1.0` via `scripts/export_fork.py --target all --dest-root ../fanout --sync-existing` (verified by `tests/test_export_fork.py` — `ALL 12 TARGETS PASS`):
 
 | Repository | Scope | Target SM (`CX_ARCH_PACKS`) | Binary / Alias | Version |
 | :--- | :--- | :--- | :--- | :--- |

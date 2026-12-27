@@ -70,7 +70,7 @@
 
 ## 4. 12 フォークエコシステム バージョンマップ（`v1.0.1 → v1.1.0`）
 
-全 12 特化派生リポジトリは `scripts/export_fork.py --target all --sync-existing` により `CUDAXceed v1.1.0` から決定論的に同期されます（`tests/test_export_fork.py` — `ALL 12 TARGETS PASS` 検証済み）：
+全 12 特化派生リポジトリは `scripts/export_fork.py --target all --dest-root ../fanout --sync-existing` により `CUDAXceed v1.1.0` から決定論的に同期されます（`tests/test_export_fork.py` — `ALL 12 TARGETS PASS` 検証済み）：
 
 | リポジトリ | スコープ | 対象 SM（`CX_ARCH_PACKS`） | バイナリ / エイリアス | バージョン |
 | :--- | :--- | :--- | :--- | :--- |

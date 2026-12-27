@@ -70,7 +70,7 @@
 
 ## 4. 12-포크 생태계 버전 맵 (`v1.0.1 → v1.1.0`)
 
-12개 특화 파생 저장소 전체가 `scripts/export_fork.py --target all --sync-existing`으로 `CUDAXceed v1.1.0`에서 결정론적 동기화됩니다(`tests/test_export_fork.py` — `ALL 12 TARGETS PASS` 검증):
+12개 특화 파생 저장소 전체가 `scripts/export_fork.py --target all --dest-root ../fanout --sync-existing`으로 `CUDAXceed v1.1.0`에서 결정론적 동기화됩니다(`tests/test_export_fork.py` — `ALL 12 TARGETS PASS` 검증):
 
 | 저장소 | 스코프 | 대상 SM (`CX_ARCH_PACKS`) | 바이너리 / 별칭 | 버전 |
 | :--- | :--- | :--- | :--- | :--- |

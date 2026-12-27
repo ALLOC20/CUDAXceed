@@ -23,8 +23,8 @@ Usage examples:
   python scripts/sync_hf_catalog.py --catalog D:/xceed-v1/campaign/results/hf_catalog.json \
       --sync-github --cudaxceed-root D:/xceed-v1/cudaxceed --fanout-root D:/xceed-v1/fanout
 
-  # Refresh live from Hugging Face API + sync GitHub repos (auto-promotes published repos):
-  python scripts/sync_hf_catalog.py --fetch-live --sync-github \
+  # Refresh live from Hugging Face API (with per-repo sizes) + sync GitHub repos:
+  python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github \
       --cudaxceed-root . --fanout-root ../fanout
 
   # Verify all 13 GitHub repos (52 READMEs + 28 docs/MODELS*.md):
@@ -283,11 +283,17 @@ NATIVE_ARCHS_BY_EXEC_FAMILY: Dict[str, set] = {
     "HyV4Flash": {"Volta", "Turing", "Ampere", "Ada", "Hopper", "Blackwell"},
 }
 
+# In src/arch/execution_tier.h, these 4 MoE families specialize Blackwell on sm_120a/121a
+# (while datacenter Blackwell sm_100a/103a runs via PortableCompat).
+BLACKWELL_SM12X_ONLY_EXEC_FAMILIES: set = {"Qwen4Exp", "Mistral5", "Gemma4Moe", "DeepSeekV41"}
+
 TIER_BADGES: Dict[str, str] = {
     "primary_hub": "⭐ **Primary Hub** *(통합 허브 · 主仓库 · 統合ハブ)*",
     "primary_native": "⭐ **Primary (Native)** *(주력 네이티브 · 主力原生 · 主要ネイティブ)*",
+    "primary_native_sm12x": "⭐ **Primary (`sm_120a/121a` Native · `sm_100a/103a` Portable)** *(주력 `sm_120a/121a` 네이티브 · `sm_100a/103a` 포터블)*",
     "primary_portable": "⭐ **Primary (Portable)** *(주력 호환 · 主力兼容 · 主要互換)*",
     "compatible_native": "✅ **Compatible (Native)** *(호환 네이티브 · 兼容原生 · 互換ネイティブ)*",
+    "compatible_native_sm12x": "✅ **Compatible (`sm_120a/121a` Native · `sm_100a/103a` Portable)** *(호환 `sm_120a/121a` 네이티브 · `sm_100a/103a` 포터블)*",
     "compatible_portable": "✅ **Compatible (Portable)** *(호환 포터블 · 兼容通用 · 互換ポータブル)*",
 }
 
@@ -496,7 +502,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "> [!NOTE]\n"
             "> **In-Progress Uploads (`{inflight}` checkpoints)**: Checkpoints marked `⏳ Uploading` are currently "
             "being quantized/uploaded and are displayed in backticks (non-clickable) to avoid 404 links. "
-            "Re-running `python scripts/sync_hf_catalog.py --fetch-live --sync-github` automatically switches them "
+            "Re-running `python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` automatically switches them "
             "to clickable live links as soon as publication completes."
         ),
         "v11_note": (
@@ -537,6 +543,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "variant_drafter": "Drafter",
         "variant_finetune": "Fine-tune",
         "tier_native": "⭐ Native Specialized",
+        "tier_native_sm12x": "⭐ Native (`sm_120a/121a`) · ✅ Portable (`sm_100a/103a`)",
         "tier_portable": "✅ Portable Compat",
         "lbl_primary": "Primary",
         "lbl_standard": "Standard",
@@ -559,7 +566,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "hub_footer": (
             "- **Full {total}-Checkpoint Catalog**: {doc_links} · Pull VRAM-matched presets via `vx pull --list`.\n"
             "- **Bidirectional Sync**: Keep GitHub catalogs and Hugging Face model cards synchronized with "
-            "`python scripts/sync_hf_catalog.py --fetch-live --sync-github`."
+            "`python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github`."
         ),
         "fork_h2": "Pre-Quantized Hugging Face Models (`karwin7664`)",
         "fork_intro_moe": (
@@ -612,7 +619,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "> [!NOTE]\n"
             "> **업로드 진행 중 (`{inflight}`종)**: `⏳ 업로드 중`으로 표시된 체크포인트는 현재 양자화·업로드 "
             "진행 중이며 404 링크를 방지하기 위해 백틱(비클릭)으로 표기합니다. 게시 완료 후 "
-            "`python scripts/sync_hf_catalog.py --fetch-live --sync-github`를 재실행하면 자동으로 라이브 링크로 전환됩니다."
+            "`python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github`를 재실행하면 자동으로 라이브 링크로 전환됩니다."
         ),
         "v11_note": (
             "> [!NOTE]\n"
@@ -652,6 +659,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "variant_drafter": "드래프터",
         "variant_finetune": "파인튜닝",
         "tier_native": "⭐ 네이티브 특화",
+        "tier_native_sm12x": "⭐ 네이티브 (`sm_120a/121a`) · ✅ 포터블 (`sm_100a/103a`)",
         "tier_portable": "✅ 포터블 호환",
         "lbl_primary": "주력",
         "lbl_standard": "표준",
@@ -673,7 +681,7 @@ I18N: Dict[str, Dict[str, str]] = {
         ),
         "hub_footer": (
             "- **전체 {total}종 상세 카탈로그**: {doc_links} · `vx pull --list`로 VRAM 맞춤 프리셋 즉시 다운로드.\n"
-            "- **양방향 자동 동기화**: `python scripts/sync_hf_catalog.py --fetch-live --sync-github`로 "
+            "- **양방향 자동 동기화**: `python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github`로 "
             "GitHub 카탈로그와 Hugging Face 모델 카드를 상시 동기화할 수 있습니다."
         ),
         "fork_h2": "사전 양자화 Hugging Face 모델 (`karwin7664`)",
@@ -725,7 +733,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "inflight_note": (
             "> [!NOTE]\n"
             "> **上传中检查点（`{inflight}` 个）**：标注 `⏳ 上传中` 的检查点正在量化或上传中，为避免 404 链接，"
-            "暂以反引号（不可点击）显示。发布完成后重新运行 `python scripts/sync_hf_catalog.py --fetch-live --sync-github` "
+            "暂以反引号（不可点击）显示。发布完成后重新运行 `python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` "
             "即可自动转换为可点击的上线链接。"
         ),
         "v11_note": (
@@ -766,6 +774,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "variant_drafter": "草稿模型",
         "variant_finetune": "微调版",
         "tier_native": "⭐ 原生特化",
+        "tier_native_sm12x": "⭐ 原生特化（`sm_120a/121a`）· ✅ 通用兼容（`sm_100a/103a`）",
         "tier_portable": "✅ 通用兼容",
         "lbl_primary": "主力",
         "lbl_standard": "标准版",
@@ -787,7 +796,7 @@ I18N: Dict[str, Dict[str, str]] = {
         ),
         "hub_footer": (
             "- **完整 {total} 模型四语目录**：{doc_links} · 亦可通过 `vx pull --list` 拉取按显存匹配的预设。\n"
-            "- **双向自动同步**：运行 `python scripts/sync_hf_catalog.py --fetch-live --sync-github` "
+            "- **双向自动同步**：运行 `python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` "
             "即可保持 GitHub 目录与 Hugging Face 模型卡实时同步。"
         ),
         "fork_h2": "预量化 Hugging Face 模型（`karwin7664`）",
@@ -840,7 +849,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "> [!NOTE]\n"
             "> **アップロード中のチェックポイント（`{inflight}` 件）**：`⏳ アップロード中` と記載されたリポジトリは現在量子化・"
             "アップロード中であり、404 リンクを防ぐためバッククォート（非リンク）で表記しています。公開完了後に "
-            "`python scripts/sync_hf_catalog.py --fetch-live --sync-github` を再実行すると自動で公開リンクに切り替わります。"
+            "`python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` を再実行すると自動で公開リンクに切り替わります。"
         ),
         "v11_note": (
             "> [!NOTE]\n"
@@ -880,6 +889,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "variant_drafter": "ドラフター",
         "variant_finetune": "ファインチューン",
         "tier_native": "⭐ ネイティブ特化",
+        "tier_native_sm12x": "⭐ ネイティブ特化（`sm_120a/121a`）· ✅ ポータブル互換（`sm_100a/103a`）",
         "tier_portable": "✅ ポータブル互換",
         "lbl_primary": "主要",
         "lbl_standard": "標準",
@@ -901,7 +911,7 @@ I18N: Dict[str, Dict[str, str]] = {
         ),
         "hub_footer": (
             "- **全 {total} チェックポイント 4 言語完全カタログ**：{doc_links} · `vx pull --list` から VRAM 別プリセットを取得可能。\n"
-            "- **双方向自動同期**：`python scripts/sync_hf_catalog.py --fetch-live --sync-github` により "
+            "- **双方向自動同期**：`python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` により "
             "GitHub カタログと Hugging Face モデルカードを常に同期できます。"
         ),
         "fork_h2": "事前量子化 Hugging Face モデル（`karwin7664`）",
@@ -1139,15 +1149,20 @@ def classify_repo(repo_id: str) -> Dict[str, Any]:
     tier = m.group(1) if m else qfmt
 
     native_archs = NATIVE_ARCHS_BY_EXEC_FAMILY[exec_family]
+    bw_sm12x_only = exec_family in BLACKWELL_SM12X_ONLY_EXEC_FAMILIES
     engine_tiers: Dict[str, str] = {}
     for eng in primary:
         if eng == "CUDAXceed":
             engine_tiers[eng] = "primary_hub"
+        elif eng == "BlackwellXceed" and bw_sm12x_only:
+            engine_tiers[eng] = "primary_native_sm12x"
         else:
             engine_tiers[eng] = "primary_native" if _arch_prefix(eng) in native_archs else "primary_portable"
     for eng in compat:
         if eng in force_portable or _arch_prefix(eng) not in native_archs:
             engine_tiers[eng] = "compatible_portable"
+        elif eng == "BlackwellXceed" and bw_sm12x_only:
+            engine_tiers[eng] = "compatible_native_sm12x"
         else:
             engine_tiers[eng] = "compatible_native"
 
@@ -1194,6 +1209,7 @@ def fetch_live_catalog(
     rows: List[Dict[str, Any]] = []
     seen: set = set()
 
+    size_targets: List[Tuple[int, str]] = []
     for item in sorted(raw_models, key=lambda x: str(x.get("id", "")).lower()):
         rid = str(item.get("id", "")).strip()
         if not rid:
@@ -1202,16 +1218,9 @@ def fetch_live_catalog(
         cls = classify_repo(rid)
         siblings = item.get("siblings") or []
         total_bytes = sum(int(s.get("size") or 0) for s in siblings)
+        idx = len(rows)
         if with_sizes and total_bytes == 0:
-            try:
-                detail = _http_get_json(
-                    f"https://huggingface.co/api/models/{urllib.parse.quote(rid, safe='/')}?blobs=true",
-                    token=token,
-                )
-                siblings = detail.get("siblings") or siblings
-                total_bytes = sum(int(s.get("size") or 0) for s in siblings)
-            except Exception:
-                pass
+            size_targets.append((idx, rid))
         rows.append({
             "repo_id": rid,
             "name": rid.split("/")[-1],
@@ -1227,6 +1236,34 @@ def fetch_live_catalog(
             "last_modified": str(item.get("lastModified") or ""),
             "tags": list(item.get("tags") or []),
         })
+
+    if size_targets:
+        def _fetch_blob_size(target: Tuple[int, str]) -> Tuple[int, int, int]:
+            idx_i, rid_i = target
+            url_i = f"https://huggingface.co/api/models/{urllib.parse.quote(rid_i, safe='/')}?blobs=true"
+            for attempt in range(3):
+                try:
+                    detail = _http_get_json(url_i, token=token)
+                    sibs = detail.get("siblings") or []
+                    tbytes = sum(
+                        int(s.get("size") or (s.get("lfs") or {}).get("size") or 0)
+                        for s in sibs
+                    )
+                    if tbytes > 0 or attempt == 2:
+                        return idx_i, len(sibs), tbytes
+                except Exception:
+                    if attempt == 2:
+                        return idx_i, 0, 0
+                time.sleep(0.5 * (attempt + 1))
+            return idx_i, 0, 0
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for idx_i, fcnt, tbytes in pool.map(_fetch_blob_size, size_targets):
+                if fcnt > 0:
+                    rows[idx_i]["file_count"] = fcnt
+                if tbytes > 0:
+                    rows[idx_i]["total_bytes"] = tbytes
+                    rows[idx_i]["total_gib"] = round(tbytes / (1024 ** 3), 2)
 
     for raw_rid in in_flight_repos:
         rid = raw_rid.strip()
@@ -1277,14 +1314,26 @@ def fetch_live_catalog(
 
 def load_catalog(path: Path) -> Dict[str, Any]:
     doc = json.loads(path.read_text(encoding="utf-8"))
-    # Ensure every entry has derived fields consistent with classify_repo
-    for r in doc.get("repos", []):
-        if "all_engines" not in r:
-            r.update(classify_repo(r["repo_id"]))
+    rows = doc.get("repos", [])
+    # Always recompute derived engine classification & aggregates from current rules
+    # (while preserving raw metadata such as status, file_count, total_bytes, total_gib).
+    for r in rows:
+        r.update(classify_repo(r["repo_id"]))
         if "url" not in r:
             r["url"] = f"https://huggingface.co/{r['repo_id']}"
         if "status" not in r:
             r["status"] = "live"
+    per_engine_compat = Counter(e for r in rows for e in r["all_engines"])
+    per_engine_primary = Counter(e for r in rows for e in r["primary_engines"])
+    doc["engines"] = ENGINE_META
+    doc["quantizers"] = QUANTIZER_META
+    doc["total_repos"] = len(rows)
+    doc["live_count"] = sum(1 for r in rows if r["status"] == "live")
+    doc["in_flight_count"] = doc["total_repos"] - doc["live_count"]
+    doc["summary"] = {
+        "per_engine_compatible_count": {k: per_engine_compat[k] for k in ENGINE_META},
+        "per_engine_primary_count": {k: per_engine_primary[k] for k in ENGINE_META},
+    }
     return doc
 
 
@@ -1703,11 +1752,11 @@ def render_models_doc(catalog: Dict[str, Any], lang: str) -> str:
     out.append(t["maint_desc"])
     out.append("")
     out.append("```bash")
-    out.append("# Refresh directly from Hugging Face API and update CUDAXceed + 12 forks")
-    out.append("python scripts/sync_hf_catalog.py --fetch-live --sync-github --cudaxceed-root . --fanout-root ../fanout")
+    out.append("# Refresh directly from Hugging Face API (with per-repo sizes) and update CUDAXceed + 12 forks")
+    out.append("python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github --cudaxceed-root . --fanout-root ../fanout")
     out.append("")
     out.append("# Verify all 52 GitHub READMEs + 4-language docs/MODELS*.md + live Hugging Face model cards")
-    out.append("python scripts/sync_hf_catalog.py --fetch-live --verify-github --cudaxceed-root . --fanout-root ../fanout")
+    out.append("python scripts/sync_hf_catalog.py --fetch-live --with-sizes --verify-github --cudaxceed-root . --fanout-root ../fanout")
     out.append("python scripts/sync_hf_catalog.py --verify-hf")
     out.append("```")
     out.append("")
@@ -2158,7 +2207,10 @@ def render_fork_readme_block(catalog: Dict[str, Any], engine_name: str, lang: st
             g_live = sum(1 for r in grp_repos if r["status"] == "live")
             g_inf = len(grp_repos) - g_live
             is_native = arch in NATIVE_ARCHS_BY_EXEC_FAMILY[g["exec_family"]]
-            tier_lbl = t["tier_native"] if is_native else t["tier_portable"]
+            if engine_name == "BlackwellXceed" and g["exec_family"] in BLACKWELL_SM12X_ONLY_EXEC_FAMILIES:
+                tier_lbl = t["tier_native_sm12x"]
+            else:
+                tier_lbl = t["tier_native"] if is_native else t["tier_portable"]
             fam_link = f"[**{g['title'][lang]}**]({local_doc}#{g['anchor']})"
             cell = _format_moe_fork_group_cell(engine_name, g["key"], grp_repos, lang)
             lines.append(
@@ -2398,6 +2450,11 @@ def verify_github(
                 if r["url"] in txt:
                     errors.append(f"{label}/docs/{MODELS_DOC_BY_LANG[lang]}: clickable 404 URL found for in-flight {r['repo_id']}")
             row_counts[lang] = sum(1 for ln in txt.splitlines() if ln.startswith("| "))
+            if live_repos and " GiB`" not in txt:
+                errors.append(
+                    f"{label}/docs/{MODELS_DOC_BY_LANG[lang]}: 0 live checkpoint sizes populated "
+                    f"(re-run with --with-sizes or a catalog JSON containing total_gib)"
+                )
             for b in _check_relative_links(dp, repo_root):
                 errors.append(f"{label}: broken link {b}")
         if len(set(row_counts.values())) > 1:
