@@ -106,19 +106,25 @@ int main() {
     expect(saw_vtq, "Registry contains bw_mxfp8_vtq_sm120 for VTQ_T4");
   }
 
-  // 5. Registry includes Hopper sm_90a WGMMA entries when hopper pack is compiled.
+  // 5. Registry includes Hopper sm_90a WGMMA, W4A8-FP8 & FP8-KV entries when hopper pack is compiled.
   if (is_pack_compiled("hopper")) {
     const auto& reg = vx::kern::validation_registry();
-    bool saw_fp8 = false, saw_fa3 = false, saw_s4 = false;
+    bool saw_fp8 = false, saw_fa3 = false, saw_fp8kv = false, saw_nvfp4 = false, saw_mxfp4 = false, saw_s4 = false;
     for (const auto& e : reg.entries()) {
       if (e.card.min_cc == 90 && e.card.max_cc == 90) {
         if (e.impl == "hopper_fp8_wgmma_sm90a") saw_fp8 = true;
         if (e.impl == "hopper_fa3_mla_wgmma_sm90a") saw_fa3 = true;
+        if (e.impl == "hopper_fa3_mla_fp8kv_wgmma_sm90a") saw_fp8kv = true;
+        if (e.impl == "hopper_nvfp4_w4a8_wgmma_sm90a") saw_nvfp4 = true;
+        if (e.impl == "hopper_mxfp4_w4a8_wgmma_sm90a") saw_mxfp4 = true;
         if (e.impl == "s4_sm90a") saw_s4 = true;
       }
     }
     expect(saw_fp8, "Registry contains hopper_fp8_wgmma_sm90a");
     expect(saw_fa3, "Registry contains hopper_fa3_mla_wgmma_sm90a");
+    expect(saw_fp8kv, "Registry contains hopper_fa3_mla_fp8kv_wgmma_sm90a");
+    expect(saw_nvfp4, "Registry contains hopper_nvfp4_w4a8_wgmma_sm90a");
+    expect(saw_mxfp4, "Registry contains hopper_mxfp4_w4a8_wgmma_sm90a");
     expect(saw_s4, "Registry contains s4_sm90a");
   }
 

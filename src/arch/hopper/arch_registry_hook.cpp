@@ -18,8 +18,8 @@ void register_hopper_pack_entries(vx::kern::Registry& reg) {
   sm90_only.max_cc = 90;
 
   const Origin hopper_wgmma_origin{
-      "HopperXceed sm_90a native WGMMA (FP8 E4M3 / INT8 FITQ 2.0 / FP16 FA3+MLA) + TMA 2D + PDL",
-      "src/arch/hopper/hopper_kernels.cu, hopper_wgmma.cuh, hopper_tma.cuh, hopper_pdl.cuh, hopper_fp8_sm90.cuh, hopper_fitq2_sm90.cuh",
+      "HopperXceed sm_90a native FITQ 2.0 wgmma.s8 + NVFP4/MXFP4 W4A8-FP8 wgmma.e4m3 + Block-FP8/FP8-KV + TMA 2D + PDL",
+      "src/arch/hopper/hopper_kernels.cu, hopper_wgmma.cuh, hopper_tma.cuh, hopper_pdl.cuh, hopper_fp8_sm90.cuh, hopper_fitq2_sm90.cuh, hopper_nvfp4_e4m3_sm90.cuh",
       "",
       "MIT (HopperXceed)",
       "original"};
@@ -48,10 +48,16 @@ void register_hopper_pack_entries(vx::kern::Registry& reg) {
     reg.add(std::move(e));
   };
 
-  // Native Hopper sm_90a FP8 E4M3 & BF16/F16/Q8/FITQ/VTQ single-limb pf_hi & WGMMA specialization.
+  // Native Hopper sm_90a FP8 E4M3, W4A8-FP8 (NVFP4/MXFP4), FP8-KV FA3/MLA, & single-limb pf_hi specialization.
   add_hopper_entry("pf_gemm_hi", "hopper_fp8_wgmma_sm90a", static_cast<uint32_t>(vx::GgmlType::MXFP8),
                    true, Lossy::DefaultOn, "pf_hi");
+  add_hopper_entry("pf_gemm_hi", "hopper_nvfp4_w4a8_wgmma_sm90a", static_cast<uint32_t>(T_GGML_NVFP4),
+                   true, Lossy::DefaultOn, "pf_hi");
+  add_hopper_entry("pf_gemm_hi", "hopper_mxfp4_w4a8_wgmma_sm90a", static_cast<uint32_t>(T_MXFP4),
+                   true, Lossy::DefaultOn, "pf_hi");
   add_hopper_entry("pf_gemm_hi", "hopper_fa3_mla_wgmma_sm90a", static_cast<uint32_t>(T_F16),
+                   true, Lossy::DefaultOn, "pf_hi");
+  add_hopper_entry("pf_gemm_hi", "hopper_fa3_mla_fp8kv_wgmma_sm90a", static_cast<uint32_t>(vx::GgmlType::MXFP8),
                    true, Lossy::DefaultOn, "pf_hi");
 
   const int fmts[] = {
