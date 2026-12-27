@@ -6708,6 +6708,17 @@ void test_v040_usability_suite() {
     const auto b2 = vx::serve::discover_serve_bundle(d_fitq, false, false);
     check(b2.is_fitq && b2.model_path.filename() == "muse-FITQ_T3P5.fitq",
           "v040: discover_serve_bundle detects .fitq");
+    // Mistral 5 auto-discovery must never attach a partial/corrupt mmproj GGUF (P1 #3)
+    {
+      const auto d_m5 = tmp / "m5-corrupt-mmproj";
+      fs::create_directories(d_m5);
+      std::ofstream(d_m5 / "NemoChonk-Nano.fitq", std::ios::binary) << std::string(2048, 'F');
+      std::ofstream(d_m5 / "mmproj-F16.gguf", std::ios::binary) << std::string(128, 'X');
+      const auto bm5 = vx::serve::discover_serve_bundle(d_m5 / "NemoChonk-Nano.fitq", false, false);
+      check(bm5.vision_path.empty(),
+            "v040: mistral5 discover_serve_bundle ignores unreadable/partial mmproj-F16.gguf");
+      fs::remove_all(d_m5);
+    }
 
     const auto scanned = vx::serve::scan_serve_models_dir(tmp);
     check(scanned.size() == 2, "v040: scan_serve_models_dir discovers 2 distinct bundles");

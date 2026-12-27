@@ -382,7 +382,12 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_M5_SUPER_CHUNK`** | `auto` | Layer-First super-chunk prefill capacity for offloaded FITQ 1.0 (`auto` up to `16384`; `0`=off). |
 | **`VX_M5_DRAFT_LM_Q4`** | `auto` | Draft-only group-32 Q4 shortlist `lm_head` for MTP (`auto` `vocab >= 65536`; `1`=lift; `0`=off). |
 | **`VX_M5_ADAPTIVE_DEPTH`** | `1` | Acceptance-aware adaptive MTP depth (`1`=on, `0`=fixed base depth; fixed in `reproducible`). |
-| **`VX_M5_SPLIT_USER_CHARS`** | `0` | Opt-in: splits one user message above this size (bytes) near its end and repeats its start there (`800000` suits 500K prompts). |
+| **`VX_M5_MOE_TC`** | `1` | INT8 Tensor Core `MXFP4` routed-expert MoE kernels on `sm_75+` (`1`=on when eligible, `0`=`dp4a`). |
+| **`VX_M5_MOE_GRP`** | `16` | Routed-expert cell group size for INT8-activation `Q8_0`/`MXFP4` MoE (`16`=default, `4`=4-cell everywhere). |
+| **`VX_M5_VISION_RESERVE_MB`** | `640` | Rank-0 VRAM headroom (MiB, `[0..65536]`) reserved for vision scratch when `--mmproj` is passed. |
+| **`VX_M5_DENSE_SHARE`** | *(unset)* | Colon-separated per-rank integer weights (`1..16`, e.g. `2:1`) skewing GDP heads, dense FFN, and shared FFN. |
+| **`VX_M5_MTP_KV`** | `f16` | KV cache precision override for single-layer Mistral 5 MTP MQA (`f16`\|`i8`; rejected with `f32` KV). |
+| **`VX_M5_SPLIT_USER_CHARS`** | `0` | Opt-in: splits one user message above this size (bytes, `> 44000`) near its end and repeats its start there (`800000` suits 500K prompts). |
 | **`VX_ALLOW_EMPTY_ANSWER`** | `0` | `1` allows an end token as first token after prompts of `200,000`+ tokens (all models). |
 
 - **Mistral 5 Detailed Rules**:

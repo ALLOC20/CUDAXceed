@@ -1178,6 +1178,7 @@ template <bool IsDown>
 __global__ void __launch_bounds__(128) c7_moe_tc_kernel(
     const uint64_t* __restrict__ ptrs, const int* __restrict__ starts, const int* __restrict__ cell_row,
     const float* __restrict__ cell_w, const M5Q8Act32* __restrict__ x_q8, float* __restrict__ out, int ng, int K, int M) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   __shared__ uint32_t sm_w[64][33];
   __shared__ float sm_ws[64][4];
   __shared__ int32_t sm_x[32][33];
@@ -1256,6 +1257,9 @@ __global__ void __launch_bounds__(128) c7_moe_tc_kernel(
       else out[static_cast<int64_t>(ec0 + c) * M + o] = acc[nt][q];
     }
   }
+#else
+  (void)ptrs; (void)starts; (void)cell_row; (void)cell_w; (void)x_q8; (void)out; (void)ng; (void)K; (void)M;
+#endif
 }
 
 // Generic warp-vectorized Split-K GEMV for BF16, F16, and F32 (handles 1..4 rows + optional dual output!).
@@ -3371,9 +3375,10 @@ __global__ void __launch_bounds__(256) m5_gdp_chain_fused_kernel(
 // 2-kernel design: (1) 100%-parallel WY prep across Grid=(n_chunks, H_l) with parallel W+U solve & 0-bank-conflict TC,
 // (2) 4-way Dv-split register-state sweep across Grid=(H_l, 4) cutting chunk_ws HBM re-reads 2x & running 8/8 warps!
 constexpr int kWyM = 16;
-constexpr int kWyC = 48;
 // FP16-packed W_tilde [48,128], pre-transposed K_T [128,48], and Q [16,128] -> 128-bit coalesced loads!
 constexpr size_t kWyChunkFloats = 11040;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+constexpr int kWyC = 48;
 constexpr size_t kWyOffW_f    = 0;      // [48 * 128] __half = 3072 floats
 constexpr size_t kWyOffU      = 3072;   // [48 * 64]  float  = 3072 floats
 constexpr size_t kWyOffKt_f   = 6144;   // [128 * 48] __half = 3072 floats (pre-transposed!)
@@ -3392,7 +3397,6 @@ __device__ __forceinline__ void m5_warp_mma_16x8(
     const __half* __restrict__ A_sm, int ldA,
     const __half* __restrict__ B_sm, int ldB,
     int lane, float& d0, float& d1, float& d2, float& d3) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int a_r = lane & 15;
   const int a_c8 = (lane >> 4) << 3;
   const int b_r = lane & 7;
@@ -3410,23 +3414,6 @@ __device__ __forceinline__ void m5_warp_mma_16x8(
                  : "=r"(b0), "=r"(b1) : "r"(sb));
     vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
   }
-#else
-  const int g = lane >> 2;
-  const int t4 = lane & 3;
-  const __half* a_lo = A_sm + g * ldA;
-  const __half* a_hi = A_sm + (g + 8) * ldA;
-  const __half* b_row = B_sm + g * ldB;
-#pragma unroll
-  for (int k0 = 0; k0 < K_DIM; k0 += 16) {
-    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(a_lo + k0 + 2 * t4);
-    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(a_hi + k0 + 2 * t4);
-    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(a_lo + k0 + 2 * t4 + 8);
-    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(a_hi + k0 + 2 * t4 + 8);
-    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(b_row + k0 + 2 * t4);
-    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(b_row + k0 + 2 * t4 + 8);
-    vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-  }
-#endif
 }
 
 // Zero-bank-conflict XOR-swizzled K=128 Ampere TC helper: A_sm/B_sm rows have ld=128 with 16B chunk c8 stored at
@@ -3435,7 +3422,6 @@ __device__ __forceinline__ void m5_warp_mma_16x8_swz128(
     const __half* __restrict__ A_sm,
     const __half* __restrict__ B_sm,
     int lane, float& d0, float& d1, float& d2, float& d3) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int a_r = lane & 15;
   const int a_c8_lo = lane >> 4;
   const int a_swz = a_r & 7;
@@ -3454,31 +3440,14 @@ __device__ __forceinline__ void m5_warp_mma_16x8_swz128(
                  : "=r"(b0), "=r"(b1) : "r"(sb));
     vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
   }
-#else
-  const int g = lane >> 2;
-  const int t4 = lane & 3;
-  const __half* a_lo = A_sm + g * 128;
-  const __half* a_hi = A_sm + (g + 8) * 128;
-  const __half* b_row = B_sm + g * 128;
-#pragma unroll
-  for (int k8 = 0; k8 < 16; k8 += 2) {
-    const int off0 = ((k8 ^ g) << 3) + 2 * t4;
-    const int off1 = (((k8 + 1) ^ g) << 3) + 2 * t4;
-    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(a_lo + off0);
-    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(a_hi + off0);
-    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(a_lo + off1);
-    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(a_hi + off1);
-    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(b_row + off0);
-    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(b_row + off1);
-    vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-  }
-#endif
 }
+#endif
 
 __global__ void __launch_bounds__(256) m5_gdp_wy_prep_kernel(
     const float* __restrict__ qkv_conv, const float* __restrict__ a_in, const float* __restrict__ b_in,
     const float* __restrict__ ssm_a, const float* __restrict__ dt_bias, float decay_min,
     int T, int H_l, int n_chunks, float* __restrict__ ws) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   __shared__ alignas(16) float buf[kWyC][128];     // 24 KB: k -> W_tilde
   __shared__ alignas(16) union {
     __half k_h[kWyC][128];                         // 12 KB: XOR-swizzled FP16 k (Steps 2..4b)
@@ -3694,6 +3663,10 @@ __global__ void __launch_bounds__(256) m5_gdp_wy_prep_kernel(
       chunk_ws[kWyOffU + static_cast<size_t>(i) * 64 + col] = u_sm[i][col];
     }
   }
+#else
+  (void)qkv_conv; (void)a_in; (void)b_in; (void)ssm_a; (void)dt_bias; (void)decay_min;
+  (void)T; (void)H_l; (void)n_chunks; (void)ws;
+#endif
 }
 
 // Upgraded 4-Way Dv-Split Register-State WY Sweep (Grid: dim3(H_l, 4), Block: 256, 30.8 KB SMEM -> 3 CTAs/SM sm_86!):
@@ -3704,6 +3677,7 @@ __global__ void __launch_bounds__(256, 2) m5_gdp_wy_sweep_dvsplit_kernel(
     const float* __restrict__ ws, const float* __restrict__ z_in,
     int T, int H_l, int n_chunks, float* __restrict__ S_live_slot,
     float* __restrict__ u_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   constexpr int kKtLd = 56;  // 56 halfs = 112 B = 28 banks (-4 mod 32) -> 0-bank-conflict ldmatrix & 16B aligned!
   union WOrKt {
     alignas(16) __half w_h[kWyC][128];        // 12,288 B (XOR-swizzled W_tilde)
@@ -3898,6 +3872,9 @@ __global__ void __launch_bounds__(256, 2) m5_gdp_wy_sweep_dvsplit_kernel(
 
   *reinterpret_cast<float4*>(S_base + sr_r0 * 128 + lane * 4) = s_r0;
   *reinterpret_cast<float4*>(S_base + sr_r1 * 128 + lane * 4) = s_r1;
+#else
+  (void)ws; (void)z_in; (void)T; (void)H_l; (void)n_chunks; (void)S_live_slot; (void)u_out;
+#endif
 }
 
 // Fast per-head Dv=64 RMSNorm in-place on u_out [T, H_l, 64] (1 warp per (t, h), 8 warps/CTA).
@@ -4251,6 +4228,7 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_tc_kernel(
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
     int R, int max_ctx, int score_stride, int n_kv_layers, int kv_l, int topk, int k_splits,
     float* __restrict__ scores_scratch) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   extern __shared__ __half sm_dsa_dyn[];
   __half (*q_h)[128] = reinterpret_cast<__half (*)[128]>(sm_dsa_dyn);                      // [IDX_H * 16][128]
   __half (*k_h)[128] = reinterpret_cast<__half (*)[128]>(sm_dsa_dyn + IDX_H * 16 * 128);   // [64][128]
@@ -4360,6 +4338,11 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_tc_kernel(
     emit_sc(r_hi, c_loc1, tot3);
     __syncthreads();
   }
+#else
+  (void)q_idx; (void)w_idx; (void)idx_k_pool; (void)slot_ids; (void)pos_ids;
+  (void)R; (void)max_ctx; (void)score_stride; (void)n_kv_layers; (void)kv_l;
+  (void)topk; (void)k_splits; (void)scores_scratch;
+#endif
 }
 
 
@@ -8504,6 +8487,36 @@ static inline int m5_device_cc() {
   return 0;
 }
 
+template <typename KernelPtr>
+static bool m5_kernel_sm75_ok(KernelPtr fn, std::atomic<int> (&cache)[64]) {
+  if (m5_device_cc() < 75) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  const int cached = cache[dev].load(std::memory_order_acquire);
+  if (cached != 0) return cached > 0;
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) {
+    (void)cudaGetLastError();
+    cache[dev].store(-1, std::memory_order_release);
+    return false;
+  }
+  const bool ok = (fa.binaryVersion >= 75) && (fa.ptxVersion == 0 || fa.ptxVersion >= 75);
+  cache[dev].store(ok ? 1 : -1, std::memory_order_release);
+  return ok;
+}
+
+static bool m5_dsa_tc_hw_ok(int idx_H) {
+  if (idx_H == 4) {
+    static std::atomic<int> s_dsa4_ok[64]{};
+    return m5_kernel_sm75_ok(m5_dsa_score_prefill_tc_kernel<4>, s_dsa4_ok);
+  }
+  if (idx_H == 8) {
+    static std::atomic<int> s_dsa8_ok[64]{};
+    return m5_kernel_sm75_ok(m5_dsa_score_prefill_tc_kernel<8>, s_dsa8_ok);
+  }
+  return false;
+}
+
 static bool m5_use_q8_imma() {
   static const bool enabled = []() {
     const char* env = std::getenv("VX_M5_Q8_IMMA");
@@ -8940,6 +8953,13 @@ void launch_m5_gdp_commit_replay(float* S_live_pool, const float* ver_replay_poo
       S_live_pool, ver_replay_pool, slot, ci, n_acc, max_chain_len, n_gdp_layers, H_l);
 }
 
+bool m5_gdp_wy_tc_supported() {
+  static std::atomic<int> s_prep_ok[64]{};
+  static std::atomic<int> s_sweep_ok[64]{};
+  return m5_kernel_sm75_ok(m5_gdp_wy_prep_kernel, s_prep_ok) &&
+         m5_kernel_sm75_ok(m5_gdp_wy_sweep_dvsplit_kernel, s_sweep_ok);
+}
+
 size_t m5_gdp_wy_workspace_floats(int T, int H_l) {
   const int n_chunks = (T + kWyM - 1) / kWyM;
   return static_cast<size_t>(std::max(1, n_chunks)) * static_cast<size_t>(std::max(1, H_l)) * kWyChunkFloats;
@@ -8992,7 +9012,7 @@ static bool m5_dsa_split_enabled() {
 static bool m5_dsa_uses_tc_prefill(int R, int idx_H, int idx_D, bool idx_is_f32,
                                    bool det_mode, bool single_slot_prefill, int max_kv_len) {
   return !det_mode && single_slot_prefill && !idx_is_f32 && (idx_H == 4 || idx_H == 8) && idx_D == 128 &&
-         (R >= 16 || (R >= 2 && max_kv_len >= 4096));
+         (R >= 16 || (R >= 2 && max_kv_len >= 4096)) && m5_dsa_tc_hw_ok(idx_H);
 }
 
 int m5_dsa_prefill_score_stride(int R, int max_ctx, int idx_H, int idx_D, bool idx_is_f32,
@@ -9340,13 +9360,21 @@ bool m5_moe_tc_enabled() {
   return on;
 }
 
+// Verify both the live device CC and the compiled binary/PTX of c7_moe_tc_kernel support sm_75+ INT8 MMA.
+template <bool IsDown>
+static bool m5_moe_tc_hw_ok() {
+  static std::atomic<int> s_tc_ok[64]{};
+  return m5_kernel_sm75_ok(c7_moe_tc_kernel<IsDown>, s_tc_ok);
+}
+
 // Layout limits of c7_moe_tc_kernel. Its grid is sized from n_cells_hint, which must be the exact cell count of the batch.
 template <bool IsDown, bool AtomicOut>
 static bool m5_moe_tc_ok(int ng_max, int K, int M, const int* d_counts, const int* exp_ff_opt, int h_stride,
                          int n_cells_hint, bool ptrs_aligned4) {
   return (!IsDown || AtomicOut) && ptrs_aligned4 && d_counts == nullptr && exp_ff_opt == nullptr &&
          (h_stride == 0 || h_stride == (IsDown ? K : M)) && M % 64 == 0 && K % 128 == 0 &&
-         n_cells_hint >= 16 * ng_max && m5_moe_grp16_enabled() && m5_moe_tc_enabled();
+         n_cells_hint >= 16 * ng_max && m5_moe_grp16_enabled() && m5_moe_tc_enabled() &&
+         m5_moe_tc_hw_ok<IsDown>();
 }
 
 template <bool IsDown, bool AtomicOut>
@@ -10658,11 +10686,13 @@ int run_synthetic_kcheck(int dev) {
         VX_CK(cudaStreamSynchronize(s));
         return o;
       };
-      const std::vector<float> o4 = run(c.tc ? kCells : 0, false), o16 = run(kCells, c.tc);
+      const bool tc_hw = !c.tc || (c.down ? m5_moe_tc_hw_ok<true>() : m5_moe_tc_hw_ok<false>());
+      const std::vector<float> o4 = run(c.tc && tc_hw ? kCells : 0, false), o16 = run(kCells, c.tc);
       // Without this, a tc case that fell back to the 16-cell kernel would compare it with itself and pass.
-      const bool picked = !c.tc || (c.down ? m5_moe_tc_ok<true, true>(kNg, c.K, c.M, nullptr, nullptr, stride, kCells, true)
-                                           : m5_moe_tc_ok<false, false>(kNg, c.K, c.M, nullptr, nullptr, stride, kCells, true));
-      bool same = picked && std::memcmp(o4.data(), o16.data(), n_out * sizeof(float)) == 0;
+      const bool picked = (c.down ? m5_moe_tc_ok<true, true>(kNg, c.K, c.M, nullptr, nullptr, stride, kCells, true)
+                                  : m5_moe_tc_ok<false, false>(kNg, c.K, c.M, nullptr, nullptr, stride, kCells, true));
+      const bool dispatch_ok = !c.tc || (tc_hw ? picked : !picked);
+      bool same = dispatch_ok && std::memcmp(o4.data(), o16.data(), n_out * sizeof(float)) == 0;
       double ma = 0.0, e2 = 0.0, r2 = 0.0;
       for (size_t i = 0; i < n_out; ++i) {
         if (!std::isfinite(o4[i]) || !std::isfinite(o16[i])) same = false;
@@ -10672,7 +10702,8 @@ int run_synthetic_kcheck(int dev) {
         r2 += static_cast<double>(o4[i]) * static_cast<double>(o4[i]);
       }
       // r2 > 0 rejects a pair of all-zero outputs, which would match without testing anything.
-      check_report(c.name, same && r2 > 0.0, ma, std::sqrt(e2 / std::max(r2, 1e-12)));
+      const std::string lbl = (c.tc && !tc_hw) ? (std::string(c.name) + " (sm_<75 dp4a fallback)") : std::string(c.name);
+      check_report(lbl.c_str(), same && r2 > 0.0, ma, std::sqrt(e2 / std::max(r2, 1e-12)));
       cudaFree(d_w); cudaFree(d_x); cudaFree(d_cw); cudaFree(d_out);
       cudaFree(d_st); cudaFree(d_cr); cudaFree(d_ptr); cudaFree(d_xq);
     }

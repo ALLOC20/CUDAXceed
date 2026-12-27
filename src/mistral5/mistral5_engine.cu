@@ -68,18 +68,6 @@ namespace {
 constexpr int kMaxWorld = 8;
 constexpr int kMaxVerifyChain = 12;
 
-// Start of rank r when n units are split by weights w; w == nullptr keeps the original even split.
-constexpr int tp_cut(int n, int r, int W, const int* w) {
-  if (!w) return (r * n) / W;
-  long tot = 0, cum = 0;
-  for (int i = 0; i < W; ++i) { tot += w[i]; if (i < r) cum += w[i]; }
-  return std::clamp(static_cast<int>((2 * cum * n + tot) / (2 * tot)), r, n - (W - r));
-}
-constexpr int kTp21[] = {2, 1};
-static_assert(tp_cut(24, 1, 2, nullptr) == 12 && tp_cut(24, 1, 2, kTp21) == 16);
-static_assert(tp_cut(192, 1, 2, kTp21) == 128 && tp_cut(64, 1, 2, kTp21) == 43);
-static_assert(tp_cut(24, 0, 2, kTp21) == 0 && tp_cut(24, 2, 2, kTp21) == 24);
-
 inline double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -2020,12 +2008,61 @@ struct Mistral5Engine::Impl {
       }
     }
     const int* const dense_w = dense_share.empty() ? nullptr : dense_share.data();
-    const int ff_unit = dense_w ? 64 : 32;  // skewed cuts stay on the 64-row tiles of the Q8_0 IMMA kernel
-    if (dense_w && (dense_ff % ff_unit != 0 || shared_ff % ff_unit != 0 || H_gdp < W || dense_ff / ff_unit < W ||
-                    shared_ff / ff_unit < W)) {
-      fail("mistral5: VX_M5_DENSE_SHARE={}: cannot split GDP heads {}, FFN {}, shared FFN {} over {} GPUs in units of {}",
-           std::getenv("VX_M5_DENSE_SHARE"), H_gdp, dense_ff, shared_ff, W, ff_unit);
+    const int base_ff_unit = dense_w ? 64 : 32;  // skewed cuts stay on the 64-row tiles of the Q8_0 IMMA kernel
+    int gdp_col_unit = 64;
+    int ff_unit = base_ff_unit;
+    int sff_unit = base_ff_unit;
+    bool has_dense_ffn = false;
+    bool has_moe_shexp = false;
+    if (W > 1) {
+      auto scan_col_units = [&](const gguf::ModelFiles& src_mf, bool scan_gdp_and_dense) {
+        if (src_mf.is_fitq()) {
+          if (scan_gdp_and_dense) {
+            gdp_col_unit = std::lcm(gdp_col_unit, 128);
+            ff_unit = std::lcm(ff_unit, 128);
+            has_dense_ffn = has_dense_ffn || (dense_ff > 0);
+          }
+          sff_unit = std::lcm(sff_unit, 128);
+          has_moe_shexp = has_moe_shexp || (shared_ff > 0);
+          return;
+        }
+        for (const auto* t : src_mf.tensors()) {
+          if (!t) continue;
+          std::string_view nm = t->name;
+          if (nm.ends_with(".weight")) nm.remove_suffix(7);
+          if (scan_gdp_and_dense && (nm.ends_with(".ssm_out") || nm.ends_with(".attn_output"))) {
+            gdp_col_unit = m5_col_slice_unit(gdp_col_unit, t->type, false);
+          } else if (scan_gdp_and_dense && nm.ends_with(".ffn_down")) {
+            has_dense_ffn = true;
+            ff_unit = m5_col_slice_unit(ff_unit, t->type, false);
+          } else if (nm.ends_with(".ffn_down_shexp")) {
+            has_moe_shexp = true;
+            sff_unit = m5_col_slice_unit(sff_unit, t->type, false);
+          }
+        }
+      };
+      scan_col_units(*mf, /*scan_gdp_and_dense=*/true);
+      if (mtp_mf) scan_col_units(*mtp_mf, /*scan_gdp_and_dense=*/false);
     }
+    const int gdp_head_unit = std::max(1, gdp_col_unit / 64);
+    if (W > 1) {
+      const bool gdp_bad = (H_gdp % gdp_head_unit != 0) || (H_gdp / gdp_head_unit < W);
+      const bool ff_bad = has_dense_ffn && (dense_ff % ff_unit != 0 || dense_ff / ff_unit < W);
+      const bool sff_bad = has_moe_shexp && (shared_ff % sff_unit != 0 || shared_ff / sff_unit < W);
+      if (dense_w && (gdp_bad || ff_bad || sff_bad)) {
+        fail("mistral5: VX_M5_DENSE_SHARE={}: cannot split GDP heads {} (unit {}), FFN {} (unit {}), shared FFN {} (unit {}) over {} GPUs",
+             std::getenv("VX_M5_DENSE_SHARE"), H_gdp, gdp_head_unit, dense_ff, ff_unit, shared_ff, sff_unit, W);
+      }
+      if (!dense_w && (gdp_bad || ff_bad || sff_bad)) {
+        fail("mistral5: cannot split GDP heads {} (unit {}), FFN {} (unit {}), shared FFN {} (unit {}) over {} GPUs",
+             H_gdp, gdp_head_unit, dense_ff, ff_unit, shared_ff, sff_unit, W);
+      }
+    }
+    const std::vector<int> h_cuts = (W > 1) ? compute_m5_tp_cuts(H_gdp / gdp_head_unit, W, dense_w) : std::vector<int>{0, H_gdp};
+    const std::vector<int> f_cuts =
+        (W > 1 && has_dense_ffn) ? compute_m5_tp_cuts(dense_ff / ff_unit, W, dense_w) : std::vector<int>{0, dense_ff};
+    const std::vector<int> sf_cuts =
+        (W > 1 && has_moe_shexp) ? compute_m5_tp_cuts(shared_ff / sff_unit, W, dense_w) : std::vector<int>{0, shared_ff};
 
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -2061,16 +2098,25 @@ struct Mistral5Engine::Impl {
       kern::cublas_init(Rk.cublas, Rk.dev, Rk.stream);
 
       // Compute TP+EP shard slices
-      Rk.h0 = tp_cut(H_gdp, r, W, dense_w);
-      Rk.H_l = tp_cut(H_gdp, r + 1, W, dense_w) - Rk.h0;
+      const int eff_h_u = (W > 1) ? gdp_head_unit : 1;
+      Rk.h0 = h_cuts[static_cast<size_t>(r)] * eff_h_u;
+      Rk.H_l = h_cuts[static_cast<size_t>(r + 1)] * eff_h_u - Rk.h0;
       Rk.q0 = (r * H_q) / W;
       Rk.Q_l = ((r + 1) * H_q) / W - Rk.q0;
-      const int f_blks = dense_ff / ff_unit;
-      Rk.f0 = tp_cut(f_blks, r, W, dense_w) * ff_unit;
-      Rk.F_l = tp_cut(f_blks, r + 1, W, dense_w) * ff_unit - Rk.f0;
-      const int sf_blks = shared_ff / ff_unit;
-      Rk.sf0 = tp_cut(sf_blks, r, W, dense_w) * ff_unit;
-      Rk.SF_l = tp_cut(sf_blks, r + 1, W, dense_w) * ff_unit - Rk.sf0;
+      if (W > 1 && has_dense_ffn) {
+        Rk.f0 = f_cuts[static_cast<size_t>(r)] * ff_unit;
+        Rk.F_l = f_cuts[static_cast<size_t>(r + 1)] * ff_unit - Rk.f0;
+      } else {
+        Rk.f0 = (r == 0) ? 0 : dense_ff;
+        Rk.F_l = (r == 0) ? dense_ff : 0;
+      }
+      if (W > 1 && has_moe_shexp) {
+        Rk.sf0 = sf_cuts[static_cast<size_t>(r)] * sff_unit;
+        Rk.SF_l = sf_cuts[static_cast<size_t>(r + 1)] * sff_unit - Rk.sf0;
+      } else {
+        Rk.sf0 = (r == 0) ? 0 : shared_ff;
+        Rk.SF_l = (r == 0) ? shared_ff : 0;
+      }
       Rk.e0 = exp_map.rank_offsets[static_cast<size_t>(r)];
       Rk.E_l = exp_map.rank_counts[static_cast<size_t>(r)];
       Rk.v0 = (r * V) / W;
@@ -11972,7 +12018,7 @@ struct Mistral5Engine::Impl {
           } else {  // Prefill (single slot pf_slot, R tokens)
             float* conv_slot = Rk.d_gdp_conv + (static_cast<size_t>(pf_slot) * n_gdp + lw.mixer_idx) * 3 * conv_C;
             kern::launch_m5_gdp_conv_prefill(Rk.d_qkv, g.conv_w, conv_slot, R, conv_C, Rk.d_qkv_conv, Rk.stream);
-            if (R > 8 && !det) {
+            if (R > 8 && !det && kern::m5_gdp_wy_tc_supported()) {
               ensure_wy_scratch(Rk, R);
               float* S_slot = Rk.d_gdp_S + (static_cast<size_t>(pf_slot) * n_gdp + lw.mixer_idx) * Rk.H_l * 64 * 128;
               kern::launch_m5_gdp_prefill_wy(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
@@ -12206,8 +12252,8 @@ struct Mistral5Engine::Impl {
           run_moe_phase_c_prep(prev_moe_layer, m0, mb);
         }
 
-        // Upload micro-chunk metadata only when consumed by MQA+DSA or short-tail GDP chain kernel
-        if (!is_gdp || mb <= 8) {
+        // Upload micro-chunk metadata when consumed by MQA+DSA or GDP chain kernel (mb <= 8 or sm_<75 fallback)
+        {
           const int32_t ch_s = pf_slot, ch_o = 0, ch_l = mb;
           for (int r = 0; r < W; ++r) {
             RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -12217,7 +12263,7 @@ struct Mistral5Engine::Impl {
                                     cudaMemcpyHostToDevice, Rk.stream));
               VX_CK(cudaMemcpyAsync(Rk.d_pos_ids, pos_buf.data() + m0, static_cast<size_t>(mb) * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, Rk.stream));
-            } else {
+            } else if (mb <= 8 || !kern::m5_gdp_wy_tc_supported()) {
               VX_CK(cudaMemcpyAsync(Rk.d_chain_slots, &ch_s, sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
               VX_CK(cudaMemcpyAsync(Rk.d_chain_offs, &ch_o, sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
               VX_CK(cudaMemcpyAsync(Rk.d_chain_lens, &ch_l, sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
@@ -12332,7 +12378,7 @@ struct Mistral5Engine::Impl {
             if (prof_on && r == 0) prof_begin();
             float* conv_slot = Rk.d_gdp_conv + (static_cast<size_t>(pf_slot) * n_gdp + lw.mixer_idx) * 3 * conv_C;
             kern::launch_m5_gdp_conv_prefill(Rk.d_qkv, g.conv_w, conv_slot, mb, conv_C, Rk.d_qkv_conv, Rk.stream);
-            if (mb > 8) {
+            if (mb > 8 && kern::m5_gdp_wy_tc_supported()) {
               ensure_wy_scratch(Rk, mb);
               float* S_slot = Rk.d_gdp_S + (static_cast<size_t>(pf_slot) * n_gdp + lw.mixer_idx) * Rk.H_l * 64 * 128;
               kern::launch_m5_gdp_prefill_wy(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,

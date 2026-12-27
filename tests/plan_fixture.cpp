@@ -8345,6 +8345,35 @@ int main(int argc, char** argv) {
         const auto c_mmoff = vx::mistral5::parse_mistral5_config({{"mmproj", "off"}}, 4, 8192, 3, nullptr, false);
         check(c_mmoff.max_requests == 4 && c_mmoff.vision_reserve_mb == 0,
               "PASS 59: mistral5 allows --mmproj off without a vision reserve");
+        // Engine routing with external --mmproj on non-Blackwell VTQ models (P1 #2)
+        check(vx::mistral5::m5_select_vtq_mod_engine(true, false, false, 7, {}),
+              "PASS 59: text-only sm_70 VTQ routes to vtq_mod");
+        check(!vx::mistral5::m5_select_vtq_mod_engine(true, false, false, 7, {{"mmproj", "mmproj-F16.gguf"}}),
+              "PASS 59: uniform sm_70 VTQ with explicit --mmproj routes to primary engine");
+        check(vx::mistral5::m5_select_vtq_mod_engine(true, false, false, 7, {{"mmproj", "off"}}),
+              "PASS 59: sm_70 VTQ with --mmproj off routes to vtq_mod");
+        expect_throws([&] {
+          (void)vx::mistral5::m5_select_vtq_mod_engine(true, false, true, 7, {{"mmproj", "mmproj-F16.gguf"}});
+        }, "PASS 59: ragged-FFN sm_70 VTQ with explicit --mmproj fails fast");
+        expect_throws([&] {
+          (void)vx::mistral5::m5_select_vtq_mod_engine(true, false, false, 7,
+                                                       {{"lora", "ad.gguf"}, {"mmproj", "mmproj-F16.gguf"}});
+        }, "PASS 59: vtq_mod-only --lora with explicit --mmproj fails fast");
+        // Monotonic non-empty TP cuts & quantization block alignment (P1 #4)
+        {
+          const int w_12_1_12[3] = {12, 1, 12};
+          const auto c3 = vx::mistral5::compute_m5_tp_cuts(24, 3, w_12_1_12);
+          check(c3.size() == 4 && c3[0] == 0 && c3[3] == 24 &&
+                    c3[1] > c3[0] && c3[2] > c3[1] && c3[3] > c3[2],
+                "PASS 59: compute_m5_tp_cuts(24, 3, 12:1:12) yields strictly non-empty rank slices");
+          const int q4k_u = vx::mistral5::m5_col_slice_unit(64, static_cast<uint32_t>(vx::GgmlType::Q4_K), false);
+          const int w_2_1[2] = {2, 1};
+          const auto c2 = vx::mistral5::compute_m5_tp_cuts(4096 / q4k_u, 2, w_2_1);
+          const int s0 = (c2[1] - c2[0]) * q4k_u;
+          const int s1 = (c2[2] - c2[1]) * q4k_u;
+          check(q4k_u == 256 && s0 > 0 && s1 > 0 && (s0 % 256) == 0 && (s1 % 256) == 0 && (s0 + s1) == 4096,
+                "PASS 59: compute_m5_tp_cuts + m5_col_slice_unit keeps Q4_K shared FFN 256-col aligned");
+        }
 
         const auto c_auto = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"kv", "auto"}}, 4, 8192, 3, &label, false);
         check(c_auto.draft_depth == 3 && c_auto.kv_mode == vx::KvMode::F16 && label == "default",

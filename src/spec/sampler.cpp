@@ -548,7 +548,7 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
     size_t sorted = 0;
     for (size_t j = 0; j < ord.size(); ++j) {
       if (j == sorted) {
-        const auto last = (j == 0) ? mid : end;
+        const auto last = (j == 0 && mid != begin) ? mid : end;
         const auto first = (j == 0) ? begin : begin + static_cast<std::ptrdiff_t>(j);
         std::sort(first, last, before);
         sorted = static_cast<size_t>(last - begin);

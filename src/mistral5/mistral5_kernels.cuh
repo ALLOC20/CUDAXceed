@@ -135,6 +135,7 @@ void launch_m5_gdp_commit_replay(float* S_live_pool, const float* ver_replay_poo
                                  int n_gdp_layers, int H_l, cudaStream_t s);
 
 // Native Ampere sm_80+ mma.m16n8k16.f32.f16 chunked parallel WY prefill for GDP (M=16, C=48, exact FP32 S).
+bool m5_gdp_wy_tc_supported();
 size_t m5_gdp_wy_workspace_floats(int T, int H_l);
 void launch_m5_gdp_prefill_wy(const float* qkv_conv, const float* z_in,
                               const float* a_in, const float* b_in,

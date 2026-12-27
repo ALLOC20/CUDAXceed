@@ -178,6 +178,16 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
   --kv-mode fp4 --no-relax --host 127.0.0.1 --port 8080
 ```
 
+**V100 与 Q4_K。** 当单张 SM70 GPU 装下完整模型和 DFlash 且所有层线性投影均使用 Q4_K 时，FP16 KV 自动验证模式会在活跃槽位之间共享 8 行验证预算；活跃槽位超过 4 个的步骤会跳过草稿生成。
+
+使用 `--kv-f16` 时，满足条件且单次为 33–192 行的 Q4_K 提示词处理会启用在寄存器中解包权重的 Tensor Core MMQ 内核。INT8 KV 默认保持原有提示词路径；设置 `AXD_VOLTA_Q4K_MMQ_INT8=1` 可在 INT8 KV 下试用 MMQ，但由于累加顺序不同，即使温度为 0 也可能改变生成文本。该开关独立于 `AXD_VOLTA_Q4K_TC_INT8`。
+
+启用 Q4_K DFlash 草稿器时默认使用 Tensor Core；设置 `AXD_VOLTA_Q4K_DRAFT_TC=0` 可恢复原有算术路径。
+
+INT8 KV 自动解码模式会跳过 GPU 草稿器分配，每个槽位单步解码 1 个 token。如需启用草稿生成，请传入至少为 2 的验证窗口（例如 `--spec-m 8`）。设置 `AXD_VOLTA_Q4K_TC_INT8=1` 可为 3–32 行解码启用 Tensor Core 加速及 8 行自动预算；此时即使温度为 0 也可能改变输出文本。
+
+对于头宽为 128 的多槽位 INT8 KV 服务，单次不超过 128 行的 Q4_K 提示词处理在不同前缀缓存命中长度下会保持同一 Tensor Core 路径；更长的提示词则改用单次大矩阵乘，在长提示词下快数倍。因此使用 INT8 KV 时，若长提示词的部分内容已命中缓存，输出答案可能会有所不同。默认解码会在不同活跃批大小间保持一致的归约顺序，在 4 个及以上并发请求时可能影响吞吐。可针对运行中的本地服务执行 `python tests/check_dense_batch_parity.py` 检查可重复性；该检查在 INT8 KV 下可能报告不一致，使用 `--kv-f16` 可大幅降低但无法完全消除差异。
+
 #### C. `Hy4.1-flash`（`hy4`）与 `DeepSeek-V4.1-Flash`（`ds41`）
 
 ```bash
