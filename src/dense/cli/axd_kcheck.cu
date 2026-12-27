@@ -439,6 +439,178 @@ int check_q4k_tc_volta() {
   return failures;
 }
 
+// Q4_K product for 33 rows and more (Volta): accuracy against FP64, and bits that depend on neither the number of rows,
+// the scratch size, the weight alignment nor the segments.
+int check_q4k_mmq_volta() {
+  if (kern::gpu::current_device_cc() != 70) {
+    std::printf(" [SKIP] Q4_K Tensor Core GEMM (needs sm_70; cc=%d)\n", kern::gpu::current_device_cc());
+    return 0;
+  }
+
+  const auto tp = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+  constexpr int kRows = kern::gpu::kQ4kMmqMaxRows;
+  constexpr int kRefRows = 40;
+  // {N, K}: rows below, at and off the 64 and 128 row tiles, and both launch shapes.
+  const int cases[][2] = {{8, 256}, {131, 512}, {1376, 2048}, {4096, 1536}, {33024, 256}};
+  int failures = 0;
+
+  for (const auto& c : cases) {
+    const int N = c[0];
+    const int K = c[1];
+    const int ldx = K + 7;  // rows of x need no alignment
+    std::mt19937 rng(20261227 + N + K);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> unit_dist(0.0f, 1.0f);
+    std::normal_distribution<float> normal_dist(0.0f, 1.0f);
+
+    const size_t rb = vx::quant::row_bytes(tp, K);
+    std::vector<uint8_t> hw(static_cast<size_t>(N) * rb);
+    for (uint8_t& b : hw) b = static_cast<uint8_t>(byte_dist(rng));
+    for (size_t off = 0; off + 144 <= hw.size(); off += 144) {
+      const float u = unit_dist(rng);
+      const uint16_t scales[2] = {vx::quant::fp32_to_fp16(0.002f + 0.004f * u), vx::quant::fp32_to_fp16(0.02f * u)};
+      std::memcpy(hw.data() + off, scales, sizeof(scales));
+    }
+
+    std::vector<float> hx(static_cast<size_t>(kRows) * ldx, -777.0f);
+    const float row_scale[] = {1.0f, 1e5f, 1e-5f, 0.0f};
+    for (int m = 0; m < kRows; ++m) {
+      for (int k = 0; k < K; ++k) hx[static_cast<size_t>(m) * ldx + k] = normal_dist(rng) * (m < 4 ? row_scale[m] : 1.0f);
+    }
+    hx[static_cast<size_t>(4) * ldx + 7] = 300.0f;
+
+    const size_t out_floats = static_cast<size_t>(kRows) * N;
+    size_t scale_offset = 0;
+    const size_t scratch_bytes = kern::gpu::ggml_gpu::q4k_mmq::scratch_layout(kRows, K, scale_offset);
+    const size_t small_scratch = kern::gpu::ggml_gpu::q4k_mmq::scratch_layout(64, K, scale_offset);
+    uint8_t* d_w = nullptr;
+    float* d_x = nullptr;
+    float* d_y = nullptr;
+    void* d_scratch = nullptr;
+    const bool ready = cudaMalloc(&d_w, hw.size() + 16) == cudaSuccess &&
+                       cudaMalloc(&d_x, hx.size() * sizeof(float)) == cudaSuccess &&
+                       cudaMalloc(&d_y, out_floats * sizeof(float)) == cudaSuccess &&
+                       cudaMalloc(&d_scratch, scratch_bytes) == cudaSuccess &&
+                       cudaMemcpy(d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+
+    const auto read = [&](int rows) {
+      std::vector<float> v(static_cast<size_t>(rows) * N);
+      if (cudaDeviceSynchronize() != cudaSuccess ||
+          cudaMemcpy(v.data(), d_y, v.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) v.clear();
+      return v;
+    };
+    const auto launch = [&](const uint8_t* w, int first, int rows, const kern::gpu::OutSeg4& segs, bool accumulate,
+                            size_t bytes) {
+      return kern::gpu::try_launch_q4k_mmq_sm70(nullptr, tp, w, rb, N, K, d_x + static_cast<size_t>(first) * ldx, ldx,
+                                                rows, segs, accumulate, d_scratch, bytes);
+    };
+    const auto one = kern::gpu::OutSeg4::single(d_y, N, N);
+
+    std::vector<float> base;
+    if (ready && launch(d_w, 0, kRows, one, false, scratch_bytes)) base = read(kRows);
+    const bool ran = !base.empty();
+    // Rows [first, first + rows) computed on their own must have the bits they have in `base`.
+    const auto same = [&](int first, const std::vector<float>& got, int rows) {
+      return got.size() == static_cast<size_t>(rows) * N &&
+             std::memcmp(got.data(), base.data() + static_cast<size_t>(first) * N, got.size() * sizeof(float)) == 0;
+    };
+
+    bool accuracy = ran;
+    double largest_rel_l2 = 0.0;
+    std::vector<float> row_deq(K);
+    std::vector<float> ref(static_cast<size_t>(kRefRows) * N);
+    for (int r = 0; ran && r < N; ++r) {
+      vx::quant::dequant_row(tp, hw.data() + static_cast<size_t>(r) * rb, K, row_deq.data());
+      for (int m = 0; m < kRefRows; ++m) {
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) {
+          acc += static_cast<double>(row_deq[k]) * static_cast<double>(hx[static_cast<size_t>(m) * ldx + k]);
+        }
+        ref[static_cast<size_t>(m) * N + r] = static_cast<float>(acc);
+      }
+    }
+    for (int m = 0; ran && m < kRefRows; ++m) {
+      std::vector<float> want(ref.begin() + static_cast<std::ptrdiff_t>(m) * N,
+                              ref.begin() + static_cast<std::ptrdiff_t>(m + 1) * N);
+      std::vector<float> got(base.begin() + static_cast<std::ptrdiff_t>(m) * N,
+                             base.begin() + static_cast<std::ptrdiff_t>(m + 1) * N);
+      if (m == 3) {
+        for (float v : got) accuracy = accuracy && v == 0.0f;
+        continue;
+      }
+      if (m == 2) {
+        for (float& v : want) v *= 1e5f;
+        for (float& v : got) v *= 1e5f;
+      }
+      const VecMatchStats stats = eval_vec_match(want, got);
+      largest_rel_l2 = std::max(largest_rel_l2, stats.rel_l2);
+      accuracy = accuracy && vec_match_ok(stats, 0.999999, 1e-3);
+    }
+
+    bool rows_ok = ran;
+    for (int m : {33, 63, 64, 65, 100}) {
+      rows_ok = rows_ok && launch(d_w, 0, m, one, false, scratch_bytes) && same(0, read(m), m);
+    }
+    rows_ok = rows_ok && launch(d_w, 19, 37, one, false, scratch_bytes) && same(19, read(37), 37);
+    rows_ok = rows_ok && launch(d_w, 0, kRows, one, false, small_scratch) && same(0, read(kRows), kRows);
+
+    bool dispatch_ok = ran;
+    const auto dispatch = [&](int rows, bool exact_fp32, bool mmq) {
+      kern::gpu::launch_dense_linear_segs_cuda(nullptr, tp, d_w, rb, N, K, d_x, ldx, nullptr, nullptr, nullptr, rows, one,
+                                               false, exact_fp32, true, nullptr, false, d_scratch, scratch_bytes,
+                                               false, false, false, true, false, false, false, mmq);
+      return read(rows);
+    };
+    dispatch_ok = dispatch_ok && same(0, dispatch(kRows, false, true), kRows) &&
+                  !same(0, dispatch(kRows, true, true), kRows) && !same(0, dispatch(kRows, false, false), kRows);
+
+    bool segments_ok = ran;
+    if (N >= 131) {
+      constexpr int kSegRows = 45;
+      std::vector<float> init(static_cast<size_t>(kSegRows) * N);
+      for (size_t i = 0; i < init.size(); ++i) init[i] = 0.25f * static_cast<float>(i % 7);
+      kern::gpu::OutSeg4 segs;
+      segs.nseg = 3;
+      const int ends[] = {N / 4 + 3, N / 2, N};
+      const float scales[] = {1.0f, 0.5f, -2.0f};
+      for (int s = 0; s < 3; ++s) {
+        segs.end_row[s] = ends[s];
+        segs.scale[s] = scales[s];
+        segs.y[s] = d_y + (s == 0 ? 0 : ends[s - 1]);
+        segs.ldy[s] = N;
+      }
+      segments_ok = segments_ok &&
+                    cudaMemcpy(d_y, init.data(), init.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                    launch(d_w, 0, kSegRows, segs, true, scratch_bytes);
+      const std::vector<float> sum = segments_ok ? read(kSegRows) : std::vector<float>();
+      segments_ok = segments_ok && sum.size() == init.size();
+      for (size_t i = 0; segments_ok && i < sum.size(); ++i) {
+        const int r = static_cast<int>(i % static_cast<size_t>(N));
+        volatile float product = base[i] * scales[r < ends[0] ? 0 : (r < ends[1] ? 1 : 2)];
+        const float expected = init[i] + product;
+        segments_ok = std::memcmp(&sum[i], &expected, sizeof(float)) == 0;
+      }
+    }
+
+    // Last, because it overwrites the weights: a matrix that starts 2 bytes off any larger alignment.
+    const bool align_ok = ran &&
+                          cudaMemcpy(d_w + 2, hw.data(), hw.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                          launch(d_w + 2, 0, 35, one, false, scratch_bytes) && same(0, read(35), 35);
+
+    const bool ok = accuracy && rows_ok && dispatch_ok && segments_ok && align_ok;
+    if (!ok) ++failures;
+    std::printf(" [%s] Q4_K Tensor Core GEMM N=%d K=%d M=33..%d: rel_l2=%.2e accuracy=%d rows=%d dispatch=%d segments=%d "
+                "alignment=%d\n",
+                ok ? "PASS" : "FAIL", N, K, kRows, largest_rel_l2, accuracy, rows_ok, dispatch_ok, segments_ok, align_ok);
+    (void)cudaFree(d_w);
+    (void)cudaFree(d_x);
+    (void)cudaFree(d_y);
+    (void)cudaFree(d_scratch);
+  }
+  return failures;
+}
+
 }  // namespace
 
 int run_gpu_kcheck(int device) {
@@ -2202,6 +2374,7 @@ int run_gpu_kcheck(int device) {
     }
 
     failures += check_q4k_tc_volta();
+    failures += check_q4k_mmq_volta();
 
     // Direct independent GGML ground-truth vector check on GPU for MXFP4 (32 elems) & GGML_NVFP4 (64 elems)
     // using unit basis vectors e_k so a shared CPU+GPU indexing error can never cancel out!

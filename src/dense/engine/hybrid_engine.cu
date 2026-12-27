@@ -2722,7 +2722,8 @@ struct GgufEngineImpl {
         act_f16,
         cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp,
         prefer_two_term, false, allow_adapair_mode, allow_imma4, pre_quant_ada_fp8,
-        !kv_fp4 && axd::spec::dflash2::volta_q4k_tc(kv_int8));
+        !kv_fp4 && axd::spec::dflash2::volta_q4k_tc(kv_int8),
+        !kv_fp4 && axd::spec::dflash2::volta_q4k_mmq(kv_int8));
   }
 
   void linear_gpu(uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,

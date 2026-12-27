@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -4901,6 +4902,10 @@ static void test_ddtree_draft_depths() {
   AXD_EXPECT(dflash2::ddtree_draft_depths(16, 32) == 0, "DDTree depth cap: window 32");
   AXD_EXPECT(dflash2::ddtree_draft_depths(8, 4) == 3, "DDTree depth cap: block 8, window 4");
   AXD_EXPECT(dflash2::ddtree_draft_depths(8, 8) == 0, "DDTree depth cap: block 8, window 8");
+  AXD_EXPECT(dflash2::volta_q4k_mmq(false), "Volta Q4_K MMQ enabled for FP16 KV");
+  const char* mmq_env = std::getenv("AXD_VOLTA_Q4K_MMQ_INT8");
+  AXD_EXPECT(dflash2::volta_q4k_mmq(true) == (mmq_env && std::string_view(mmq_env) == "1"),
+             "Volta Q4_K MMQ requires an explicit INT8 opt-in");
   AXD_EXPECT(!dflash2::volta_q4k_prompt_tc(0), "Volta Q4_K prompt rows: zero is false");
   AXD_EXPECT(dflash2::volta_q4k_prompt_tc(1), "Volta Q4_K prompt rows: one is true");
   AXD_EXPECT(dflash2::volta_q4k_prompt_tc(128), "Volta Q4_K prompt rows: 128 is true");

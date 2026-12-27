@@ -61,6 +61,24 @@ inline bool volta_q4k_tc(bool int8_kv) noexcept {
   return !int8_kv || opt_in;
 }
 
+// Keep the prompt reduction order unchanged for INT8 unless explicitly requested.
+inline bool volta_q4k_mmq(bool int8_kv) noexcept {
+  static const bool opt_in = [] {
+    const char* value = std::getenv("AXD_VOLTA_Q4K_MMQ_INT8");
+    return value && std::string_view(value) == "1";
+  }();
+  return !int8_kv || opt_in;
+}
+
+// AXD_VOLTA_Q4K_DRAFT_TC=0 keeps the FP32 drafter path.
+inline bool volta_q4k_draft_tc() noexcept {
+  static const bool off = [] {
+    const char* value = std::getenv("AXD_VOLTA_Q4K_DRAFT_TC");
+    return value && std::string_view(value) == "0";
+  }();
+  return !off;
+}
+
 // The tensor core path computes prompt rows in groups of 16, so its time
 // grows with the prompt length. Above this many rows, unpacking the weights
 // once for a single large product is faster.

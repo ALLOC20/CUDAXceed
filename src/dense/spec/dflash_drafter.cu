@@ -3967,7 +3967,8 @@ struct DFlashDrafter::Impl {
                                         accumulate, /*exact_fp32=*/false, /*allow_tc=*/true,
                                         act_f16, /*force_wmma_fp16=*/false,
                                         d_w_unpack_scratch, unpack_scratch_bytes, w.fitq_sp,
-                                        w_ada, w.scale2, /*allow_imma4=*/false);
+                                        w_ada, w.scale2, /*allow_imma4=*/false,
+                                        axd::spec::dflash2::volta_q4k_draft_tc());
   }
 
   void linear_prequant_2seg(const DeviceWeight2D& w, const float* d_in, int M,
@@ -3987,7 +3988,8 @@ struct DFlashDrafter::Impl {
                                              /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
                                              act_f16, /*force_wmma_fp16=*/false,
                                              d_w_unpack_scratch, unpack_scratch_bytes, w.fitq_sp,
-                                             false, false, w_ada, /*allow_imma4=*/false);
+                                             false, false, w_ada, /*allow_imma4=*/false,
+                                             /*pre_quant_ada_fp8=*/false, axd::spec::dflash2::volta_q4k_draft_tc());
   }
 
   void linear_proj(const DeviceWeight2D& w, const float* d_in, int M, float* d_out, bool accumulate = false) {
@@ -5064,7 +5066,8 @@ void DFlashDrafter::propose_block(int32_t root_token,
                                             head_f16,
                                             /*force_wmma_fp16=*/false,
                                             impl_->d_w_unpack_scratch, impl_->unpack_scratch_bytes,
-                                            head.fitq_sp, head_ada, head.scale2);
+                                            head.fitq_sp, head_ada, head.scale2, /*allow_imma4=*/false,
+                                            axd::spec::dflash2::volta_q4k_draft_tc());
       }
     }
     prof_add(prof_head_ms);
@@ -5590,7 +5593,8 @@ void DFlashDrafter::propose_chained_continuation(int32_t root_token,
                                           impl_->fitq_f16_dst(head_vtq, n_draft),
                                           /*force_wmma_fp16=*/false,
                                           impl_->d_w_unpack_scratch, impl_->unpack_scratch_bytes,
-                                          head.fitq_sp);
+                                          head.fitq_sp, /*allow_adapair=*/true, /*out_scale=*/1.0f,
+                                          /*allow_imma4=*/false, axd::spec::dflash2::volta_q4k_draft_tc());
     }
 
     const int top_k = impl_->proposal_top_k_val;
@@ -6219,7 +6223,8 @@ void DFlashDrafter::propose_batch_single(std::span<const BatchDraftRequest> reqs
                                             nullptr, nullptr, cur, impl_->d_logits, head.n_vocab,
                                             false, false, true, head_f16,
                                             false, impl_->d_w_unpack_scratch, impl_->unpack_scratch_bytes, head.fitq_sp,
-                                            head_ada, head.scale2);
+                                            head_ada, head.scale2, /*allow_imma4=*/false,
+                                            axd::spec::dflash2::volta_q4k_draft_tc());
       }
       prof_add(prof_head_ms);
 

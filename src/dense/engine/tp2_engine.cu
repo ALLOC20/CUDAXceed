@@ -1,3 +1,4 @@
+#include "spec/dflash_policy.h"
 #include "dense/engine/tp2_engine.h"
 #include "dense/engine/tp2_executor.h"
 
@@ -3469,7 +3470,9 @@ struct GgufTpState {
         d_in, ld, rs.d_xq, rs.d_x_rot, rs.d_x_sum, M, out_segs,
         accumulate, cfg.exact_fp32_fitq, cfg.allow_imma,
         rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
-        cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp);
+        cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp,
+        false, false, true, false, false, false,
+        kv_fmt == kKvFmtFp16 || (kv_int8 && axd::spec::dflash2::volta_q4k_mmq(true)));
   }
 
   void linear_gpu(int r, uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,
