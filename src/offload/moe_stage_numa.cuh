@@ -720,6 +720,7 @@ struct MoeStage::Impl {
   }
 
   ~Impl() {
+    if (cfg.peer_cache) cfg.peer_cache->clear_rank(cfg.peer_rank);
     pre_stop();
     if (lane) lane->stop();
     if (!cfg.auto_pop_cache_path.empty() && dec_acc.windows >= 16) save_ewma_popularity_atomic();
@@ -1285,19 +1286,22 @@ struct MoeStage::Impl {
         }
       } sg;
       VX_CK(cudaStreamCreateWithFlags(&sg.s, cudaStreamNonBlocking));
+      MemcpyBatch grow_batch;
+      grow_batch.reserve(landed.size() * 3);
       for (const Landing& d : landed) {
         const size_t i = static_cast<size_t>(d.layer) * E + d.expert;
         uint8_t* dst = reinterpret_cast<uint8_t*>(mk->ptr(d.layer, d.expert));
         const uint8_t* src = hex[i].blob;
         if (src) {
-          VX_CK(cudaMemcpyAsync(dst, src, static_cast<size_t>(L[d.layer].blob), cudaMemcpyHostToDevice, sg.s));
+          grow_batch.add(dst, src, static_cast<size_t>(L[d.layer].blob));
         } else if (hex[i].gate_slab && hex[i].up_slab && hex[i].down_slab) {
           const auto& lw = L[d.layer];
-          VX_CK(cudaMemcpyAsync(dst, hex[i].gate_slab, static_cast<size_t>(lw.slab_gu), cudaMemcpyHostToDevice, sg.s));
-          VX_CK(cudaMemcpyAsync(dst + lw.slab_gu, hex[i].up_slab, static_cast<size_t>(lw.slab_gu), cudaMemcpyHostToDevice, sg.s));
-          VX_CK(cudaMemcpyAsync(dst + 2 * lw.slab_gu, hex[i].down_slab, static_cast<size_t>(lw.slab_down), cudaMemcpyHostToDevice, sg.s));
+          grow_batch.add(dst, hex[i].gate_slab, static_cast<size_t>(lw.slab_gu));
+          grow_batch.add(dst + lw.slab_gu, hex[i].up_slab, static_cast<size_t>(lw.slab_gu));
+          grow_batch.add(dst + 2 * lw.slab_gu, hex[i].down_slab, static_cast<size_t>(lw.slab_down));
         }
       }
+      VX_CK(grow_batch.submit(BatchDirection::HostToDevice, sg.s, device));
       VX_CK(cudaStreamSynchronize(sg.s));
       VX_CK(cudaStreamDestroy(sg.s));
       sg.s = nullptr;

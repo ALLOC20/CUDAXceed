@@ -27,18 +27,18 @@ void expect(bool cond, const char* msg) {
 int main() {
   using namespace vx::arch;
 
-  // 1. BlackwellXceed MoE specialization matrix (sm_120a & sm_121a ONLY; sm_100a & Gemma4 non-priority).
+  // 1. BlackwellXceed & VoltaXceed MoE specialization matrix (sm_120a/121a & sm_70 incl. Gemma4Moe).
   const bool has_blackwell_pack = is_pack_compiled("blackwell");
   const bool has_volta_pack = is_pack_compiled("volta");
   const ExecutionTier expected_sm12x =
       has_blackwell_pack ? ExecutionTier::NativeSpecialized : ExecutionTier::PortableCompat;
+  const ExecutionTier expected_sm70 =
+      has_volta_pack ? ExecutionTier::NativeSpecialized : ExecutionTier::PortableCompat;
 #if defined(CX_ENABLE_DS41)
   const ExecutionTier expected_ds_sm12x = expected_sm12x;
-  const ExecutionTier expected_ds_sm70 =
-      has_volta_pack ? ExecutionTier::NativeSpecialized : ExecutionTier::PortableCompat;
+  const ExecutionTier expected_ds_sm70 = expected_sm70;
   const ExecutionTier expected_ds_sm100 = ExecutionTier::PortableCompat;
 #else
-  (void)has_volta_pack;
   const ExecutionTier expected_ds_sm12x = ExecutionTier::Unsupported;
   const ExecutionTier expected_ds_sm70 = ExecutionTier::Unsupported;
   const ExecutionTier expected_ds_sm100 = ExecutionTier::Unsupported;
@@ -53,17 +53,21 @@ int main() {
     expect(m5.tier == expected_sm12x,
            has_blackwell_pack ? "sm_12x Mistral5 NativeSpecialized" : "sm_12x Mistral5 PortableCompat (no blackwell pack)");
     expect(ds.tier == expected_ds_sm12x, "sm_12x DeepSeekV41 tier matches CX_ENABLE_DS41 + blackwell pack");
-    expect(g4.tier == ExecutionTier::PortableCompat, "sm_12x Gemma4Moe stays PortableCompat (non-priority)");
+    expect(g4.tier == expected_sm12x,
+           has_blackwell_pack ? "sm_12x Gemma4Moe NativeSpecialized" : "sm_12x Gemma4Moe PortableCompat (no blackwell pack)");
   }
   {
     const auto q4_b200 = query_model_support(ModelFamily::Qwen4Exp, 10, 0);
     const auto m5_b200 = query_model_support(ModelFamily::Mistral5, 10, 0);
     const auto ds_b200 = query_model_support(ModelFamily::DeepSeekV41, 10, 0);
     const auto ds_v100 = query_model_support(ModelFamily::DeepSeekV41, 7, 0);
+    const auto g4_v100 = query_model_support(ModelFamily::Gemma4Moe, 7, 0);
     expect(q4_b200.tier == ExecutionTier::PortableCompat, "sm_100 Qwen4Exp stays PortableCompat (dropped)");
     expect(m5_b200.tier == ExecutionTier::PortableCompat, "sm_100 Mistral5 stays PortableCompat (dropped)");
     expect(ds_b200.tier == expected_ds_sm100, "sm_100 DeepSeekV41 tier matches CX_ENABLE_DS41");
     expect(ds_v100.tier == expected_ds_sm70, "sm_70 DeepSeekV41 tier matches CX_ENABLE_DS41 + volta pack");
+    expect(g4_v100.tier == expected_sm70,
+           has_volta_pack ? "sm_70 Gemma4Moe NativeSpecialized" : "sm_70 Gemma4Moe PortableCompat (no volta pack)");
   }
 
   // 2. Blackwell hardware bandwidth & UMA profile accuracy (RTX 5090, RTX PRO 6000 96GB, DGX Spark GB10).

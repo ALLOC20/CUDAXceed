@@ -958,6 +958,49 @@ target_link_libraries(vx-blackwell-profile-fixture PRIVATE vxhost)
 add_test(NAME vx-blackwell-profile-fixture COMMAND vx-blackwell-profile-fixture)
 set_tests_properties(vx-blackwell-profile-fixture PROPERTIES TIMEOUT 60)
 
+add_executable(vx-phase1-roofline-fixture tests/phase1_roofline_fixture.cpp)
+target_include_directories(vx-phase1-roofline-fixture PRIVATE src)
+target_link_libraries(vx-phase1-roofline-fixture PRIVATE vxhost vxserve)
+add_test(NAME vx-phase1-roofline-fixture COMMAND vx-phase1-roofline-fixture)
+set_tests_properties(vx-phase1-roofline-fixture PROPERTIES TIMEOUT 60)
+
+add_test(
+  NAME vx-kernel-stack-ratchet-selftest
+  COMMAND ${CMAKE_COMMAND}
+    -DSELFTEST=ON
+    -DALLOWLIST=${CMAKE_CURRENT_SOURCE_DIR}/scripts/ptxas_spill_allowlist.json
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake
+)
+set_tests_properties(vx-kernel-stack-ratchet-selftest PROPERTIES TIMEOUT 30)
+
+if(VX_CUDA)
+  find_program(_VX_CUOBJDUMP NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}")
+  if(_VX_CUOBJDUMP)
+    set(_VX_STACK_RATCHET_FILTER "(k_head_proxy|k_g4_gemm_q8_0_tc_sm70|k_g4_moe_.*_tc_sm70|k_g4_flash_prefill_sm70|k_g4_.*_sm120|ds_topk_sliced_stage1_kernel)")
+    add_custom_target(vx-kernel-stack-ratchet
+      COMMAND ${CMAKE_COMMAND}
+        -DBINARY=$<TARGET_FILE:vx>
+        -DCUOBJDUMP=${_VX_CUOBJDUMP}
+        -DMAX_STACK=0
+        "-DFILTER_REGEX=${_VX_STACK_RATCHET_FILTER}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake
+      DEPENDS vx
+      COMMENT "Auditing compiled CUDA binary kernel stack usage (STACK:0 ratchet) via cuobjdump -res-usage"
+      VERBATIM
+    )
+    add_test(
+      NAME vx-kernel-stack-ratchet
+      COMMAND ${CMAKE_COMMAND}
+        -DBINARY=$<TARGET_FILE:vx>
+        -DCUOBJDUMP=${_VX_CUOBJDUMP}
+        -DMAX_STACK=0
+        "-DFILTER_REGEX=${_VX_STACK_RATCHET_FILTER}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake
+    )
+    set_tests_properties(vx-kernel-stack-ratchet PROPERTIES TIMEOUT 120)
+  endif()
+endif()
+
 add_executable(vx-m5-mxfp4-cpu-fixture tests/m5_mxfp4_cpu_fixture.cpp)
 target_include_directories(vx-m5-mxfp4-cpu-fixture PRIVATE src)
 target_link_libraries(vx-m5-mxfp4-cpu-fixture PRIVATE vxhost)

@@ -43,6 +43,7 @@
 #include "gpu/arch_policy.cuh"
 #include "gpu/device_ctx.cuh"
 #include "gpu/engine.h"
+#include "plan/super_chunk_policy.h"
 #include "kern/kcommon.cuh"
 #include "mistral5/mistral5_collective_plan.h"
 #include "mistral5/mistral5_fitq1.cuh"
@@ -4911,11 +4912,10 @@ struct Mistral5Engine::Impl {
     const uint64_t existing_stream_b = static_cast<uint64_t>(br) * stream_row_b;
     const int align_step = std::max(1, std::min(cfg.prefill_chunk, 512));
 
-    // 100%-resident MoE rank with ample VRAM slack (e.g. 2x A100 80GB FITQ 1.0): unlock Layer-First
-    // Super-Chunk strictly inside slack minus 768 MiB cushion so 100% VRAM residency & CUDA Graphs
-    // are untouched while 4K..32K prefill reads all 512 experts ONCE instead of 8x..64x!
+    // 100%-resident MoE rank with ample VRAM slack: unlock Layer-First SuperChunk-Auto strictly inside
+    // slack minus 768 MiB cushion so 100% VRAM residency & CUDA Graphs are untouched while 4K..32K prefill
+    // amortizes expert weight reads across M_ridge * E / K_top tokens!
     if (total_need <= budget) {
-      if (!mf->is_fitq() && env_super < 0) return 0;
       const uint64_t slack = budget - total_need;
       constexpr uint64_t kResReserve = 768ULL << 20;
       if (slack <= kResReserve) return 0;
@@ -4924,9 +4924,29 @@ struct Mistral5Engine::Impl {
                                      ? free_for_super
                                      : std::min<uint64_t>(free_for_super, 3072ULL << 20);
       const int hard_max = std::min(cfg.max_context, (env_super > 0) ? std::min(env_super, 32768) : 32768);
-      int cand = static_cast<int>(std::min<uint64_t>(
+      int vram_cand = static_cast<int>(std::min<uint64_t>(
           static_cast<uint64_t>(hard_max), (avail_cap + existing_stream_b) / std::max<uint64_t>(1ULL, row_b)));
-      cand = (cand / align_step) * align_step;
+      vram_cand = (vram_cand / align_step) * align_step;
+      if (env_super > 0 || mf->is_fitq()) {
+        return (vram_cand >= 2 * cfg.prefill_chunk && vram_cand > br) ? vram_cand : 0;
+      }
+      cudaDeviceProp rp{};
+      (void)cudaGetDeviceProperties(&rp, Rk.dev);
+      vx::plan::SuperChunkPlanInput sc_in{};
+      sc_in.cc_major = rp.major;
+      sc_in.cc_minor = rp.minor;
+      sc_in.sm_count = rp.multiProcessorCount;
+      sc_in.vram_total_bytes = static_cast<uint64_t>(rp.totalGlobalMem);
+      sc_in.vram_free_bytes = free_for_super;
+      sc_in.integrated = (rp.integrated != 0);
+      sc_in.weight_bpw = 4.5;
+      sc_in.n_experts = std::max(1, hp.n_expert);
+      sc_in.top_k = std::max(1, hp.n_expert_used);
+      sc_in.min_chunk = std::max(1024, 2 * cfg.prefill_chunk);
+      sc_in.max_chunk = hard_max;
+      sc_in.vram_max_chunk = vram_cand;
+      sc_in.align = align_step;
+      const int cand = vx::plan::plan_moe_super_chunk(sc_in).chunk;
       return (cand >= 2 * cfg.prefill_chunk && cand > br) ? cand : 0;
     }
 

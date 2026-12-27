@@ -125,6 +125,14 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
               "Portable CUDA fallback execution (native specialization available on Volta sm_70, Turing sm_75, Ampere sm_80/86, Ada sm_89 & Blackwell sm_120a/121a)"};
 
     case ModelFamily::Gemma4Moe:
+      if (has_blackwell_sm12x) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Blackwell sm_120a/121a native MXFP8 / mxf4nvf4 / IMMA Gemma 4 MoE + Full-Rate FlashPrefill + DFlash B=16"};
+      }
+      if (has_volta) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Volta sm_70 native HMMA.884 Gemma 4 MoE + FlashPrefill + DFlash B=16 specialized"};
+      }
       if (has_turing) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Turing sm_75 native Gemma 4 MoE HMMA.1688 + DFlash B=16 specialized"};
@@ -138,7 +146,7 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
                 "Ada sm_89 native Gemma 4 MoE + DFlash B=16 + Adaptive L2 specialized"};
       }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA fallback execution (native specialization available on Turing sm_75, Ampere sm_80/86 & Ada sm_89)"};
+              "Portable CUDA fallback execution (native specialization available on Volta sm_70, Turing sm_75, Ampere sm_80/86, Ada sm_89 & Blackwell sm_120a/121a)"};
 
     case ModelFamily::DeepSeekV41:
 #if !defined(CX_ENABLE_DS41)
