@@ -55,7 +55,7 @@ def main() -> int:
             dst = out_root / repo_name
             assert dst.is_dir(), f"Missing dense export dir: {dst}"
             cm_txt = (dst / "CMakeLists.txt").read_text(encoding="utf-8")
-            assert f"project({proj_name} VERSION 1.0.1" in cm_txt
+            assert f"project({proj_name} VERSION 1.1.0" in cm_txt
             assert f"add_executable({bin_name} " in cm_txt
             assert f"option({pfx}_CUDA " in cm_txt
             assert pack_def in cm_txt
@@ -115,6 +115,8 @@ def main() -> int:
         assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_pdl.cuh").is_file()
         assert (dst_hxd / "tests" / "hopper_policy_fixture.cpp").is_file()
         assert 'set(HXD_CUDA_ARCH "90a-real")' in (dst_hxd / "CMakeLists.txt").read_text(encoding="utf-8")
+        assert "hxd" in (dst_hxd / "scripts" / "install.sh").read_text(encoding="utf-8")
+        assert '"hxd.exe"' in (dst_hxd / "scripts" / "install.ps1").read_text(encoding="utf-8")
 
         dst_bxd = out_root / "BlackwellXceed-Dense"
         ci_bxd = (dst_bxd / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -148,7 +150,7 @@ def main() -> int:
             assert (dst / "THIRD_PARTY_NOTICES.md").is_file()
             prof = (dst / "fork" / "profile.cmake").read_text(encoding="utf-8")
             assert f'CX_BRAND_NAME "{brand_name}"' in prof
-            assert 'CX_FORK_VERSION "1.0.1"' in prof
+            assert 'CX_FORK_VERSION "1.1.0"' in prof
             assert (dst / ".github" / "workflows" / "release.yml").is_file()
             ci_txt = (dst / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
             assert f"share/{slug}/" in ci_txt

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.0.1 Ecosystem.
+"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.1.0 Ecosystem.
 
 Exports specialized repositories directly from the unified CUDAXceed source tree:
   - MoE + Dense specialized repos (`voltaxceed`, `turingxceed`, `amperexceed`, `adaxceed`, `hopperxceed`, `blackwellxceed`):
@@ -7,7 +7,7 @@ Exports specialized repositories directly from the unified CUDAXceed source tree
   - Lean standalone Dense/VLM repos (`voltaxceed-dense`, `turingxceed-dense`, `amperexceed-dense`,
     `adaxceed-dense`, `hopperxceed-dense`, `blackwellxceed-dense`):
       Lightweight ~175-file Dense-only tree (`src/dense/*` -> `src/*` + exact shared core
-      closure + standalone `CMakeLists.txt` v1.0.1 + unified CI/Release workflows + `ptxas` zero-spill gate),
+      closure + standalone `CMakeLists.txt` v1.1.0 + unified CI/Release workflows + `ptxas` zero-spill gate),
       completely free of MoE source bloat.
 
 Usage:
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Iterable
 
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 INCLUDE_DENSE_RE = re.compile(r'^(\s*#\s*include\s+")dense/([^"]+")', re.M)
 
@@ -39,8 +39,8 @@ class TargetSpec:
     brand_name: str
     cmake_project: str
     scope: str  # "dense" or "moe"
-    bin_name: str  # primary executable: vxd / txd / axd / adx / bxd / vx
-    prefix: str  # CMake option prefix: VXD / TXD / AXD / ADX / BXD / VX
+    bin_name: str  # primary executable: vxd / txd / axd / adx / hxd / bxd / vx
+    prefix: str  # CMake option prefix: VXD / TXD / AXD / ADX / HXD / BXD / VX
     arch_packs: str  # semicolon-separated packs
     default_cuda_arch: str  # default CUDA arch spec
     arm64_cuda_arch: str  # optional ARM64 override (e.g. 121a-real for GB10)
@@ -1837,7 +1837,7 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.0.1 repos from CUDAXceed SSOT")
+    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.1.0 repos from CUDAXceed SSOT")
     ap.add_argument(
         "--target",
         required=True,

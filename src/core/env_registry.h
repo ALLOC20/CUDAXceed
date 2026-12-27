@@ -1,5 +1,5 @@
 #pragma once
-// Central registry of supported public VX_* environment variables for AmpereXceed.
+// Central registry of supported public VX_* environment variables for CUDAXceed.
 // Cross-checked against docs/CLI_AND_ENV.md by vx-plan-fixture and exposed via `vx env [--json]`.
 #include <array>
 #include <string_view>
@@ -226,6 +226,22 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_PP_REMOTE_STAGES", "", "mistral5", "Explicit remote worker GPU stage grouping override for Mistral 5 2-node PP (e.g. '0,1|2'; empty=auto topology-adaptive grouping)."},
     {"VX_M5_PP_CUTS", "", "mistral5", "Explicit ascending layer cut boundaries for Mistral 5 multi-stage PP (e.g. '10,30,42'; empty=exact DP bottleneck-optimal cuts)."},
     {"VX_M5_PP_FP32", "0", "mistral5", "Force FP32 wire transport for Mistral 5 multi-stage PP inter-stage & RoCEv2 activation handoffs (0 uses overflow-guarded FP16 in default mode; always FP32 in exact/reproducible)."},
+    // Hopper sm_90a & Blackwell Wave 4 runtime policy controls (hopper_policy.h / bw_datacenter_policy.h):
+    {"VX_HOPPER_ENABLE", "auto", "hopper", "Master switch for Hopper sm_90a native architecture pack (auto=enabled on sm_90a, 0=force Ampere/portable fallback, 1=force on)."},
+    {"VX_HOPPER_PDL", "auto", "hopper", "Enable Hopper sm_90a Programmatic Dependent Launch (griddepcontrol) kernel overlap (auto|0|1)."},
+    {"VX_HOPPER_TMA", "auto", "hopper", "Enable Hopper sm_90a Tensor Memory Accelerator 2D bulk async transfers via dynamic driver entry point (auto|0|1)."},
+    {"VX_HOPPER_WGMMA", "auto", "hopper", "Enable Hopper sm_90a Warpgroup MMA (wgmma.mma_async FP8/INT8/FP16) kernels (auto|0|1)."},
+    {"VX_HOPPER_L2_PERSIST", "auto", "hopper", "Enable Hopper sm_90a 50 MiB L2 cache persistence planner (auto|0|1)."},
+    {"VX_HOPPER_L2_FRAC", "auto", "hopper", "Optional Hopper L2 persistence window fraction override in [0.0, 0.85] (empty/auto uses workload-adaptive policy)."},
+    {"VX_HOPPER_FA3_MLA", "auto", "hopper", "Enable Hopper sm_90a 228 KiB SMEM FlashAttention-3 and MLA WGMMA attention kernels (auto|0|1)."},
+    {"VX_HOPPER_MOE_GROUPED", "auto", "hopper", "Enable Hopper sm_90a grouped MoE WGMMA kernels across FITQ 2.0, FP8, and MXFP4/NVFP4 (auto|0|1)."},
+    {"VX_HOPPER_W4A8_FP8", "auto", "hopper", "Enable Hopper sm_90a native W4A8-FP8 (NVFP4/MXFP4 -> E4M3 WGMMA) prefill and HBM3 decode paths (auto|0|1)."},
+    {"VX_HOPPER_FP8_KV", "auto", "hopper", "Enable Hopper sm_90a native FP8 E4M3 KV cache FlashAttention-3 / MLA QGMMA path (auto|0|1)."},
+    {"VX_BW_TMA_REDUCE_ADD", "auto", "blackwell", "Enable hardware 1D TMA Reduce-Add Split-K epilogue (cp.reduce.async.bulk.add) on sm_90a/100a/103a/120a (auto|0|1; fail-closed deterministic fallback in exact/reproducible)."},
+    {"VX_BW_TCGEN05", "auto", "blackwell", "Enable Blackwell datacenter sm_100a/103a tcgen05/TMEM GEMM & attention kernels (auto|0|1)."},
+    {"VX_BW_PDL", "auto", "blackwell", "Enable Blackwell Programmatic Dependent Launch overlap (auto|0|1)."},
+    {"VX_BW_CLC", "auto", "blackwell", "Enable Blackwell Cluster Launch Control persistent tile scheduling on sm_103a (auto|0|1)."},
+    {"VX_BW_ULTRA_K96", "auto", "blackwell", "Enable Blackwell Ultra sm_103a K=96 FP4 tcgen05 MMA path on CUDA 12.9+ / PTX ISA 8.8+ (auto|0|1)."},
 });
 
 }  // namespace vx
