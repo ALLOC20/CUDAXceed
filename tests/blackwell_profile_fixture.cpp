@@ -92,18 +92,27 @@ int main() {
     expect(vx::gpu::recommended_pull_ctas_for_cc(28, 86) == 3, "RTX 3060 (28 SMs, sm_86) pull_ctas == 3");
   }
 
-  // 4. Registry includes Blackwell sm_12x 5th-gen FP4 & VTQ MXFP8 entries when blackwell pack is compiled.
+  // 4. Registry includes Blackwell sm_12x 5th-gen FP4/VTQ & Wave 4 Datacenter sm_100a/103a tcgen05/TMA entries.
   if (has_blackwell_pack) {
     const auto& reg = vx::kern::validation_registry();
     bool saw_nvfp4 = false, saw_mxfp4 = false, saw_vtq = false;
+    bool saw_tcgen05_fp16 = false, saw_tcgen05_fp4 = false, saw_tcgen05_attn = false, saw_tma_reduce = false;
     for (const auto& e : reg.entries()) {
       if (e.impl == "bw_mxf4nvf4_sm120" && e.format == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) saw_nvfp4 = true;
       if (e.impl == "bw_mxf4nvf4_sm120" && e.format == static_cast<uint32_t>(vx::GgmlType::MXFP4)) saw_mxfp4 = true;
       if (e.impl == "bw_mxfp8_vtq_sm120" && e.format == static_cast<uint32_t>(vx::GgmlType::VTQ_T4)) saw_vtq = true;
+      if (e.impl == "bw_tcgen05_fp16_sm100" && e.card.min_cc == 100 && e.card.max_cc == 103) saw_tcgen05_fp16 = true;
+      if (e.impl == "bw_tcgen05_fp4_sm100" && e.card.min_cc == 100 && e.card.max_cc == 103) saw_tcgen05_fp4 = true;
+      if (e.impl == "bw_tcgen05_attn_sm100" && e.card.min_cc == 100 && e.card.max_cc == 103) saw_tcgen05_attn = true;
+      if (e.impl == "bw_tma_reduce_splitk" && e.card.min_cc == 90) saw_tma_reduce = true;
     }
     expect(saw_nvfp4, "Registry contains bw_mxf4nvf4_sm120 for GGML_NVFP4");
     expect(saw_mxfp4, "Registry contains bw_mxf4nvf4_sm120 for MXFP4");
     expect(saw_vtq, "Registry contains bw_mxfp8_vtq_sm120 for VTQ_T4");
+    expect(saw_tcgen05_fp16, "Registry contains bw_tcgen05_fp16_sm100 (cc 100..103)");
+    expect(saw_tcgen05_fp4, "Registry contains bw_tcgen05_fp4_sm100 (cc 100..103)");
+    expect(saw_tcgen05_attn, "Registry contains bw_tcgen05_attn_sm100 (cc 100..103)");
+    expect(saw_tma_reduce, "Registry contains bw_tma_reduce_splitk (cc >= 90)");
   }
 
   // 5. Registry includes Hopper sm_90a WGMMA, W4A8-FP8 & FP8-KV entries when hopper pack is compiled.

@@ -19,6 +19,7 @@
 #include "core/error.h"
 #include "fitq/fitq2_codec.h"
 #include "gpu/device_ctx.cuh"
+#include "arch/blackwell/bw_tma_reduce.cuh"
 #if defined(CX_ARCH_PACK_HOPPER)
 #include "arch/hopper/hopper_kernels.h"
 #endif
@@ -1910,7 +1911,7 @@ __device__ __forceinline__ uint4 fq2_ld_stream_u4(const uint4* p) {
 #endif
 }
 
-template <uint8_t CODE_U8, bool B128>
+template <uint8_t CODE_U8, bool B128, bool USE_TMA_REDUCE = false>
 __global__ void __launch_bounds__(128, 8) fitq2_packed_gemv_m1_roofl_kernel(
     const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, float unit,
@@ -2131,27 +2132,34 @@ __global__ void __launch_bounds__(128, 8) fitq2_packed_gemv_m1_roofl_kernel(
     }
   }
 
-  // Deterministic self-resetting Split-K reduction across CTAs (zero host sync, CUDA-Graph safe!)
-  if (sk_total > 1) {
-    float* ws_slot = d_ws + static_cast<int64_t>(nb) * sk_total * 128;
-    ws_slot[sk * 128 + tid] = f_acc;
-    __syncthreads();
-    __threadfence();
-    if (tid == 0) {
-      const unsigned int done = atomicAdd(d_cnt + nb, 1u);
-      sm_is_last = (done == static_cast<unsigned int>(sk_total - 1)) ? 1 : 0;
+  // Split-K reduction across CTAs:
+  //   - USE_TMA_REDUCE == false (default & mandatory when det_mode == true): deterministic self-resetting
+  //     workspace + atomic counter combine (exact bit-reproducible sum order).
+  //   - USE_TMA_REDUCE == true (sm_90+ non-deterministic fast path, verified by plan_blackwell_splitk_tma_reduce):
+  //     each split applies linear scaling/rotation (with -kEffCentre*ws applied once by sk == 0) and issues
+  //     hardware 1D TMA Reduce-Add directly into global output (zero workspace traffic, zero combine pass).
+  if constexpr (!USE_TMA_REDUCE) {
+    if (sk_total > 1) {
+      float* ws_slot = d_ws + static_cast<int64_t>(nb) * sk_total * 128;
+      ws_slot[sk * 128 + tid] = f_acc;
+      __syncthreads();
+      __threadfence();
+      if (tid == 0) {
+        const unsigned int done = atomicAdd(d_cnt + nb, 1u);
+        sm_is_last = (done == static_cast<unsigned int>(sk_total - 1)) ? 1 : 0;
+      }
+      __syncthreads();
+      if (!sm_is_last) return;
+      if (tid == 0) d_cnt[nb] = 0u;
+      float tot = 0.0f;
+      for (int s = 0; s < sk_total; ++s) {
+        tot += ws_slot[s * 128 + tid];
+      }
+      f_acc = tot;
     }
-    __syncthreads();
-    if (!sm_is_last) return;
-    if (tid == 0) d_cnt[nb] = 0u;
-    float tot = 0.0f;
-    for (int s = 0; s < sk_total; ++s) {
-      tot += ws_slot[s * 128 + tid];
-    }
-    f_acc = tot;
   }
 
-  if (!x_wsum && x_sum) {
+  if (!x_wsum && x_sum && (!USE_TMA_REDUCE || sk == 0)) {
     if (warp == 0) {
       double wloc = 0.0;
       for (int blk = lane; blk < n_blks; blk += 32) {
@@ -2165,8 +2173,43 @@ __global__ void __launch_bounds__(128, 8) fitq2_packed_gemv_m1_roofl_kernel(
   }
 
   const float sr_unit = (row < N) ? (__ldg(s_row + row) * unit) : 0.0f;
-  const float ws = x_wsum ? __ldg(x_wsum) : (x_sum ? sm_ws : 0.0f);
+  const float ws = (!USE_TMA_REDUCE || sk == 0)
+                       ? (x_wsum ? __ldg(x_wsum) : (x_sum ? sm_ws : 0.0f))
+                       : 0.0f;
   f_acc = sr_unit * fmaf(-Tr::kEffCentre, ws, f_acc);
+
+  if constexpr (USE_TMA_REDUCE) {
+    __syncthreads();
+    sm.out[tid] = f_acc;
+    __syncthreads();
+    if (fuse_rot128) {
+      if (warp == 0) {
+        const int base = (nb << 7) + (lane << 2);
+        const uint32_t sw = out_signs ? __ldg(out_signs + (base >> 5)) : 0u;
+        const int sh = base & 31;
+        float r[4];
+        r[0] = sm.out[(lane << 2) + 0];
+        r[1] = sm.out[(lane << 2) + 1];
+        r[2] = sm.out[(lane << 2) + 2];
+        r[3] = sm.out[(lane << 2) + 3];
+        (void)warp_fwht128_4reg(r, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float v = r[j];
+          if ((sw >> (sh + j)) & 1u) v = -v;
+          sm.out[(lane << 2) + j] = v;
+        }
+      }
+      __syncthreads();
+    }
+    const int gr_base = nb << 7;
+    const int cols_here = min(128, N - gr_base);
+    if (cols_here > 0) {
+      vx::arch::blackwell::bw_tma_reduce_add_rows_f32(
+          segs.y[0] + gr_base, segs.ldy[0], sm.out, 128, 1, cols_here);
+    }
+    return;
+  }
 
   if (!fuse_rot128) {
     if (row < N) write_seg_val(segs, 0, row, f_acc, add_to_y);
@@ -3349,8 +3392,8 @@ __global__ void __launch_bounds__(256, 2) fitq2_packed_gemm_imma_sm80_kernel(
 // 3d-r16. Dedicated Small-Batch Split-K INT8 Tensor Core (`BM=16, BN=128, BK=32`, 128 threads, `<= 64` regs -> 8 CTAs/SM!)
 // Fixes the C=4/8/16 scaling cliff on high-SM GPUs (132 SMs on H100!): fills all SMs via Split-K while
 // computing up to 16 concurrent tokens simultaneously via 4x `mma.m16n8k32.s32.s8.s8` + fused `inv_rot128`!
-template <uint8_t CODE_U8>
-__global__ void __launch_bounds__(128, 8) fitq2_packed_gemm_imma_r16_splitk_kernel(
+template <uint8_t CODE_U8, bool USE_TMA_REDUCE = false>
+__global__ void __launch_bounds__(128, USE_TMA_REDUCE ? 4 : 8) fitq2_packed_gemm_imma_r16_splitk_kernel(
     const uint32_t* __restrict__ streams, const float* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, float unit,
     const int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
@@ -3509,7 +3552,7 @@ __global__ void __launch_bounds__(128, 8) fitq2_packed_gemm_imma_r16_splitk_kern
   const size_t slot = static_cast<size_t>(mb) * static_cast<size_t>(n_blk128) + static_cast<size_t>(nb);
   const size_t n_slots = static_cast<size_t>(gridDim.z) * static_cast<size_t>(n_blk128);
 
-  if (sk_total > 1) {
+  if (!USE_TMA_REDUCE && sk_total > 1) {
     float* ws_dst = d_ws + (static_cast<size_t>(sk) * n_slots + slot) * 2048u;
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
@@ -3572,17 +3615,19 @@ __global__ void __launch_bounds__(128, 8) fitq2_packed_gemm_imma_r16_splitk_kern
   for (int lm = warp; lm < m_here; lm += 4) {
     const int gm = m0 + lm;
     float ws = 0.0f;
-    if (x_wsum) {
-      ws = __ldg(x_wsum + gm);
-    } else if (x_sum) {
-      double wloc = 0.0;
-      const int64_t off = static_cast<int64_t>(gm) * n_blks;
-      for (int b = lane; b < n_blks; b += 32) {
-        wloc += static_cast<double>(__ldg(x_scale + off + b)) * static_cast<double>(__ldg(x_sum + off + b));
-      }
+    if (!USE_TMA_REDUCE || sk == 0) {
+      if (x_wsum) {
+        ws = __ldg(x_wsum + gm);
+      } else if (x_sum) {
+        double wloc = 0.0;
+        const int64_t off = static_cast<int64_t>(gm) * n_blks;
+        for (int b = lane; b < n_blks; b += 32) {
+          wloc += static_cast<double>(__ldg(x_scale + off + b)) * static_cast<double>(__ldg(x_sum + off + b));
+        }
 #pragma unroll
-      for (int o = 16; o > 0; o >>= 1) wloc += __shfl_xor_sync(0xFFFFFFFFu, wloc, o);
-      ws = static_cast<float>(__shfl_sync(0xFFFFFFFFu, wloc, 0));
+        for (int o = 16; o > 0; o >>= 1) wloc += __shfl_xor_sync(0xFFFFFFFFu, wloc, o);
+        ws = static_cast<float>(__shfl_sync(0xFFFFFFFFu, wloc, 0));
+      }
     }
     const float4 fv = *reinterpret_cast<const float4*>(&sm.out[lm][col4]);
     float r[4];
@@ -3594,15 +3639,24 @@ __global__ void __launch_bounds__(128, 8) fitq2_packed_gemm_imma_r16_splitk_kern
       (void)warp_fwht128_4reg(r, lane);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        float v = r[j];
-        if ((sw >> (sh + j)) & 1u) v = -v;
-        write_seg_val(segs, gm, out_base + j, v, add_to_y);
+        if ((sw >> (sh + j)) & 1u) r[j] = -r[j];
       }
+    }
+    if constexpr (USE_TMA_REDUCE) {
+      *reinterpret_cast<float4*>(&sm.out[lm][col4]) = make_float4(r[0], r[1], r[2], r[3]);
     } else {
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        if (out_base + j < N) write_seg_val(segs, gm, out_base + j, r[j], add_to_y);
+        if (fuse_rot128 || (out_base + j < N)) write_seg_val(segs, gm, out_base + j, r[j], add_to_y);
       }
+    }
+  }
+  if constexpr (USE_TMA_REDUCE) {
+    const int cols_here = min(128, N - gr_base);
+    if (cols_here > 0) {
+      vx::arch::blackwell::bw_tma_reduce_add_rows_f32(
+          segs.y[0] + static_cast<int64_t>(m0) * segs.ldy[0] + gr_base,
+          segs.ldy[0], &sm.out[0][0], 128, m_here, cols_here);
     }
   }
 #else
@@ -4294,9 +4348,36 @@ void dispatch_packed_code(
     const int sk_total = choose_fitq2_splitk(n_blk128, m_blks, n_blks, 16, /*ctas_per_sm=*/8, sk_buf);
     const dim3 grid(static_cast<unsigned>(n_blk128), static_cast<unsigned>(sk_total),
                     static_cast<unsigned>(m_blks));
-    fitq2_packed_gemm_imma_r16_splitk_kernel<CODE_U8><<<grid, 128, 0, s>>>(
-        streams, s_row, out_signs, unit, x_i8, x_scale, x_sum, x_wsum,
-        R, N, K, b_a8, sk_total, fuse_rot, segs, add_to_y, sk_buf.d_ws, sk_buf.d_cnt);
+    const auto tma_plan = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+        cc, vx::arch::blackwell::compiled_binary_has_tma_reduce_add(), det_mode, sk_total,
+        segs.nseg, static_cast<int>(sizeof(float)),
+        reinterpret_cast<uintptr_t>(segs.y[0]), R, N, static_cast<int64_t>(segs.ldy[0]),
+        add_to_y, /*linear_epilogue=*/true, vx::arch::blackwell::bw_tma_reduce_env_enabled());
+    bool launched_tma_r16 = false;
+    if (tma_plan.use_tma_reduce) {
+      if (!tma_plan.need_zero_dst ||
+          cudaMemsetAsync(segs.y[0], 0,
+                          static_cast<size_t>(R) * static_cast<size_t>(N) * sizeof(float), s) == cudaSuccess) {
+        static vx::gpu::PerDeviceOnce carved_r16_tma;
+        if (carved_r16_tma.needs_init(dev_id, s)) {
+          (void)cudaFuncSetAttribute(fitq2_packed_gemm_imma_r16_splitk_kernel<CODE_U8, true>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+          carved_r16_tma.mark_done(dev_id);
+        }
+        fitq2_packed_gemm_imma_r16_splitk_kernel<CODE_U8, true><<<grid, 128, 0, s>>>(
+            streams, s_row, out_signs, unit, x_i8, x_scale, x_sum, x_wsum,
+            R, N, K, b_a8, sk_total, fuse_rot, segs, add_to_y, sk_buf.d_ws, sk_buf.d_cnt);
+        launched_tma_r16 = true;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+    if (!launched_tma_r16) {
+      fitq2_packed_gemm_imma_r16_splitk_kernel<CODE_U8, false><<<grid, 128, 0, s>>>(
+          streams, s_row, out_signs, unit, x_i8, x_scale, x_sum, x_wsum,
+          R, N, K, b_a8, sk_total, fuse_rot, segs, add_to_y, sk_buf.d_ws, sk_buf.d_cnt);
+    }
     if (out_fused_rot) *out_fused_rot = fuse_rot;
     return;
   }
@@ -4338,11 +4419,37 @@ void dispatch_packed_code(
       const int sk_total = choose_fitq2_splitk(n_blk128, 1, n_blks, 1, /*ctas_per_sm=*/8, sk_buf);
       const dim3 grid(static_cast<unsigned>(n_blk128), static_cast<unsigned>(sk_total), 1u);
       if (b_a8 == 128) {
-        fitq2_packed_gemv_m1_roofl_kernel<CODE_U8, true><<<grid, 128, 0, s>>>(
-            streams, s_row, out_signs, unit, x_i8, x_scale, x_sum, x_wsum,
-            N, n_blks, 8, sk_total, fuse_rot, segs, add_to_y, sk_buf.d_ws, sk_buf.d_cnt);
+        const auto tma_plan = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+            cc, vx::arch::blackwell::compiled_binary_has_tma_reduce_add(), det_mode, sk_total,
+            segs.nseg, static_cast<int>(sizeof(float)),
+            reinterpret_cast<uintptr_t>(segs.y[0]), 1, N, static_cast<int64_t>(segs.ldy[0]),
+            add_to_y, /*linear_epilogue=*/true, vx::arch::blackwell::bw_tma_reduce_env_enabled());
+        bool launched_tma_m1 = false;
+        if (tma_plan.use_tma_reduce) {
+          if (!tma_plan.need_zero_dst ||
+              cudaMemsetAsync(segs.y[0], 0, static_cast<size_t>(N) * sizeof(float), s) == cudaSuccess) {
+            static vx::gpu::PerDeviceOnce carved_m1_tma;
+            if (carved_m1_tma.needs_init(dev_id, s)) {
+              (void)cudaFuncSetAttribute(fitq2_packed_gemv_m1_roofl_kernel<CODE_U8, true, true>,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout,
+                                         cudaSharedmemCarveoutMaxShared);
+              carved_m1_tma.mark_done(dev_id);
+            }
+            fitq2_packed_gemv_m1_roofl_kernel<CODE_U8, true, true><<<grid, 128, 0, s>>>(
+                streams, s_row, out_signs, unit, x_i8, x_scale, x_sum, x_wsum,
+                N, n_blks, 8, sk_total, fuse_rot, segs, add_to_y, sk_buf.d_ws, sk_buf.d_cnt);
+            launched_tma_m1 = true;
+          } else {
+            (void)cudaGetLastError();
+          }
+        }
+        if (!launched_tma_m1) {
+          fitq2_packed_gemv_m1_roofl_kernel<CODE_U8, true, false><<<grid, 128, 0, s>>>(
+              streams, s_row, out_signs, unit, x_i8, x_scale, x_sum, x_wsum,
+              N, n_blks, 8, sk_total, fuse_rot, segs, add_to_y, sk_buf.d_ws, sk_buf.d_cnt);
+        }
       } else {
-        fitq2_packed_gemv_m1_roofl_kernel<CODE_U8, false><<<grid, 128, 0, s>>>(
+        fitq2_packed_gemv_m1_roofl_kernel<CODE_U8, false, false><<<grid, 128, 0, s>>>(
             streams, s_row, out_signs, unit, x_i8, x_scale, x_sum, x_wsum,
             N, n_blks, b_a8 >> 4, sk_total, fuse_rot, segs, add_to_y, sk_buf.d_ws, sk_buf.d_cnt);
       }

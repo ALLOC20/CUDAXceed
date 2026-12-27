@@ -988,6 +988,12 @@ target_link_libraries(vx-blackwell-profile-fixture PRIVATE vxhost)
 add_test(NAME vx-blackwell-profile-fixture COMMAND vx-blackwell-profile-fixture)
 set_tests_properties(vx-blackwell-profile-fixture PROPERTIES TIMEOUT 60)
 
+add_executable(vx-blackwell-wave4-policy-fixture tests/blackwell_wave4_policy_fixture.cpp)
+target_include_directories(vx-blackwell-wave4-policy-fixture PRIVATE src)
+target_link_libraries(vx-blackwell-wave4-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-blackwell-wave4-policy-fixture COMMAND vx-blackwell-wave4-policy-fixture)
+set_tests_properties(vx-blackwell-wave4-policy-fixture PROPERTIES TIMEOUT 60)
+
 add_executable(vx-silicon-atlas-policy-fixture tests/silicon_atlas_policy_fixture.cpp)
 target_include_directories(vx-silicon-atlas-policy-fixture PRIVATE src)
 target_link_libraries(vx-silicon-atlas-policy-fixture PRIVATE vxhost)
@@ -1016,7 +1022,7 @@ set_tests_properties(vx-kernel-stack-ratchet-selftest PROPERTIES TIMEOUT 30)
 if(VX_CUDA)
   find_program(_VX_CUOBJDUMP NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}")
   if(_VX_CUOBJDUMP)
-    set(_VX_STACK_RATCHET_FILTER "(k_head_proxy|k_g4_gemm_q8_0_tc_sm70|k_g4_moe_.*_tc_sm70|k_g4_flash_prefill_sm70|k_g4_.*_sm120|ds_topk_sliced_stage1_kernel)")
+    set(_VX_STACK_RATCHET_FILTER "(k_head_proxy|k_g4_gemm_q8_0_tc_sm70|k_g4_moe_.*_tc_sm70|k_g4_flash_prefill_sm70|k_g4_.*_sm120|ds_topk_sliced_stage1_kernel|k_bw_tcgen05_.*|k_bw_tma_reduce_.*)")
     add_custom_target(vx-kernel-stack-ratchet
       COMMAND ${CMAKE_COMMAND}
         -DBINARY=$<TARGET_FILE:vx>

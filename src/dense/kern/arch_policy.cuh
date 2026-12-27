@@ -166,6 +166,35 @@ inline constexpr int recommended_pull_ctas(int sm_count) {
   return sm_count <= 0 ? 8 : (sm_count / 8 < 2 ? 2 : (sm_count / 8 > 8 ? 8 : sm_count / 8));
 }
 
+// Silicon Atlas Wave 4 architecture capability helpers (cc = major * 10 + minor).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool arch_has_tcgen05(int cc) {
+  return cc == 100 || cc == 103;
+}
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool arch_has_tma_reduce_add(int cc) {
+  return cc >= 90;
+}
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool arch_has_ultra_k96_fp4(int cc) {
+  return cc == 103;
+}
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int arch_mufu_ex2_ops_per_cyc(int cc) {
+  return (cc == 103) ? 32 : 16;
+}
+
 // L2-aware 2D CTA swizzle group_m sized across 24..128 MiB L2 SKUs:
 #if defined(__CUDACC__)
 __host__ __device__

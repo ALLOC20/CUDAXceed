@@ -13,6 +13,11 @@
 #include <vector>
 
 #include "arch/rank_route.h"
+#include "arch/blackwell/bw_datacenter_policy.h"
+#include "arch/blackwell/bw_tma_reduce.cuh"
+#if defined(CX_ARCH_PACK_BLACKWELL)
+#include "arch/blackwell/bw_tcgen05_sm100.h"
+#endif
 #if defined(CX_ARCH_PACK_HOPPER)
 #include "arch/hopper/hopper_kernels.h"
 #endif
@@ -7044,6 +7049,30 @@ int run_gpu_kcheck(int device) {
   failures += vx::dense_fitq2::run_fitq2_synthetic_kcheck(device);
 #if defined(CX_ARCH_PACK_HOPPER)
   failures += vx::arch::hopper::run_hopper_sm90_kcheck(device);
+#endif
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  failures += vx::arch::blackwell::run_blackwell_wave4_kcheck(device);
+#else
+  {
+    // Portable Wave 4 fail-closed & deterministic Split-K fallback verification on non-Blackwell builds (sm_70..90a).
+    const auto info = vx::gpu::query_device_exec_info(device);
+    const auto caps = vx::arch::blackwell::query_blackwell_silicon_caps(
+        info.cc_major, info.cc_minor, info.acc_f32_halved, info.optin_smem_bytes);
+    const bool has_tma_bin = vx::arch::blackwell::compiled_binary_has_tma_reduce_add();
+    const auto p_det = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+        info.cc, has_tma_bin, /*det_mode=*/true, /*split_k=*/4, /*n_segs=*/1,
+        /*elem_bytes=*/4, 0x1000u, 8, 256, 256, /*accumulate=*/false, /*linear_epilogue=*/true);
+    const auto p_live = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+        info.cc, has_tma_bin, /*det_mode=*/false, /*split_k=*/4, /*n_segs=*/1,
+        /*elem_bytes=*/4, 0x1000u, 8, 256, 256, /*accumulate=*/false, /*linear_epilogue=*/true);
+    const bool ok_w4 = !p_det.use_tma_reduce &&
+                       (info.cc >= 90 ? (caps.has_tma_reduce_add && (p_live.use_tma_reduce == has_tma_bin))
+                                      : (!caps.has_tma_reduce_add && !has_tma_bin && !p_live.use_tma_reduce)) &&
+                       (caps.has_tcgen05 == (info.cc == 100 || info.cc == 103));
+    if (!ok_w4) ++failures;
+    std::printf(" [%s] Wave 4 Split-K TMA Reduce-Add Fail-Closed Fallback Gate (cc=%d.%d, tma_bin=%d, det_reject=%s)\n",
+                ok_w4 ? "PASS" : "FAIL", info.cc_major, info.cc_minor, has_tma_bin ? 1 : 0, p_det.reject_reason);
+  }
 #endif
 
   std::printf("================================================================================\n");

@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 
+#include "arch/blackwell/bw_datacenter_policy.h"
 #include "core/cuda_arch_compat.h"
 #include "gpu/arch_policy.cuh"
 #include "gpu/device_ctx.cuh"
@@ -760,6 +761,20 @@ void probe_gpus(Result& r, const Options& o) {
         (void)cudaGetLastError();
         g.error += (g.error.empty() ? "" : "; ") + std::string("cannot create a context: ") + cudaGetErrorString(se);
       }
+    }
+    {
+      const auto caps = vx::arch::blackwell::query_blackwell_silicon_caps(
+          g.cc_major, g.cc_minor, g.acc_f32_halved, g.optin_smem_bytes);
+      g.silicon_sub_arch = vx::arch::blackwell::blackwell_sub_arch_slug(caps.sub_arch);
+      g.smem_optin_cap_kib = caps.smem_optin_cap_kib;
+      g.has_tcgen05 = caps.has_tcgen05;
+      g.has_tma_reduce_add = caps.has_tma_reduce_add;
+      g.mxfp8_2x_required = caps.mxfp8_2x_required;
+      g.fp6_f32_full_rate = caps.fp6_f32_full_rate;
+      g.has_ultra_k96_fp4 = caps.has_ultra_k96_fp4;
+      g.prefer_mxfp4_over_nvfp4 = caps.prefer_mxfp4_over_nvfp4;
+      g.prefer_clc_scheduling = caps.prefer_clc_scheduling;
+      g.mufu_ex2_ops_per_cyc = caps.mufu_ex2_ops_per_cyc;
     }
     r.gpus.push_back(g);
   }

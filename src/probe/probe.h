@@ -29,6 +29,17 @@ struct GpuInfo {
   int driver_version = 0;
   bool integrated = false;
   std::string driver_model;       // Windows: "TCC" / "WDDM"; Linux: ""
+  // 40-GPU Silicon Atlas Wave 4 capability telemetry (derived from CC, SMEM cap, and acc_f32 fuse)
+  std::string silicon_sub_arch;
+  int smem_optin_cap_kib = 0;
+  bool has_tcgen05 = false;
+  bool has_tma_reduce_add = false;
+  bool mxfp8_2x_required = false;
+  bool fp6_f32_full_rate = false;
+  bool has_ultra_k96_fp4 = false;
+  bool prefer_mxfp4_over_nvfp4 = false;
+  bool prefer_clc_scheduling = false;
+  int mufu_ex2_ops_per_cyc = 16;
   std::string error;              // non-empty if the card could not be used
 };
 

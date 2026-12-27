@@ -118,9 +118,19 @@ def main() -> int:
 
         dst_bxd = out_root / "BlackwellXceed-Dense"
         ci_bxd = (dst_bxd / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        cm_bxd = (dst_bxd / "CMakeLists.txt").read_text(encoding="utf-8")
         assert "build-linux-arm64-sm121a" in ci_bxd
         assert "fitq_encoder vtq_encoder" in ci_bxd
         assert (dst_bxd / "tools" / "blackwell" / "convert_hf_dense_blackwell.py").is_file()
+        assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_datacenter_policy.h").is_file()
+        assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_tma_reduce.cuh").is_file()
+        assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_tcgen05_sm100.cuh").is_file()
+        assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_tcgen05_sm100.h").is_file()
+        assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_tcgen05_sm100.cu").is_file()
+        assert (dst_bxd / "tests" / "blackwell_wave4_policy_fixture.cpp").is_file()
+        assert "src/arch/blackwell/bw_tcgen05_sm100.cu" in cm_bxd
+        assert '100a-real' in cm_bxd and '103a-real' in cm_bxd
+        assert "blackwell-wave4-policy-fixture" in cm_bxd
 
         # Verify all 6 MoE + Dense specialized targets
         moe_specs = [

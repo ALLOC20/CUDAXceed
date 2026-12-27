@@ -185,10 +185,30 @@ inline constexpr int recommended_pull_ctas_for_cc(int sm_count, int cc) {
     if (sm_count >= 64) return 12;   // RTX 5070 Ti (70 SMs) / RTX 5080 (84 SMs)
     return 6;                        // RTX 5060 / 5060 Ti / 5070
   }
+  if (cc == 100 || cc == 103) {
+    return sm_count >= 128 ? 16 : 12;  // Blackwell Datacenter B200 / B300 Ultra (148..160 SMs, NVLink 5.0 / PCIe Gen5)
+  }
   if (cc == 90) {
     return sm_count >= 120 ? 16 : 12;  // Hopper H100/H200 (114..132 SMs, PCIe Gen5 / NVLink 4.0)
   }
   return recommended_pull_ctas(sm_count);
+}
+
+// Silicon Atlas Wave 4 architecture capability helpers (cc = major * 10 + minor).
+VX_ARCH_POLICY_HD constexpr bool arch_has_tcgen05(int cc) {
+  return cc == 100 || cc == 103;
+}
+
+VX_ARCH_POLICY_HD constexpr bool arch_has_tma_reduce_add(int cc) {
+  return cc >= 90;
+}
+
+VX_ARCH_POLICY_HD constexpr bool arch_has_ultra_k96_fp4(int cc) {
+  return cc == 103;
+}
+
+VX_ARCH_POLICY_HD constexpr int arch_mufu_ex2_ops_per_cyc(int cc) {
+  return (cc == 103) ? 32 : 16;
 }
 
 // L2-aware 2D CTA swizzle group_m sized across 24..128 MiB L2 SKUs:

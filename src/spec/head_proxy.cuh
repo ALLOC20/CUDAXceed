@@ -371,7 +371,7 @@ static __global__ void __launch_bounds__(256) k_head_proxy_collect_candidates(
 
 // Pass 2A: Exact FP16 rescore of the <= 64 screened candidates per non-overflow row + exact top-K selection.
 // Grid = (R), Block = 256 (8 warps cooperatively rescore up to 64 candidates -> <= 8 candidates/warp!).
-static __global__ void __launch_bounds__(256) k_head_proxy_rescore_exact(
+static __global__ void __launch_bounds__(256, 4) k_head_proxy_rescore_exact(
     const __half* __restrict__ w_f16, const __half* __restrict__ x_f16,
     int R, int V, int H, int K_out,
     const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_cnt,

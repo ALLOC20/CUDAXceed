@@ -8390,7 +8390,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     const bool two_term = (w4a4_mode == 3) || (w4a4_mode == 1 && prefer_two_term);
     if (nvfp4_w4a4::launch_nvfp4_w4a4_gemm_sm120(
             stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
-            d_w_unpack_scratch, unpack_scratch_bytes, two_term, pre_quant_nvfp4)) {
+            d_w_unpack_scratch, unpack_scratch_bytes, two_term, pre_quant_nvfp4, exact_fp32)) {
       return;
     }
   }

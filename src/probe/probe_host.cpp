@@ -27,6 +27,7 @@
 #include <unistd.h>
 #endif
 
+#include "arch/blackwell/bw_datacenter_policy.h"
 #include "core/json.h"
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
@@ -714,6 +715,20 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
       g.driver_model = attr(35) ? "TCC" : "WDDM";
     }
 #endif
+    {
+      const auto caps = vx::arch::blackwell::query_blackwell_silicon_caps(
+          g.cc_major, g.cc_minor, g.acc_f32_halved, g.optin_smem_bytes);
+      g.silicon_sub_arch = vx::arch::blackwell::blackwell_sub_arch_slug(caps.sub_arch);
+      g.smem_optin_cap_kib = caps.smem_optin_cap_kib;
+      g.has_tcgen05 = caps.has_tcgen05;
+      g.has_tma_reduce_add = caps.has_tma_reduce_add;
+      g.mxfp8_2x_required = caps.mxfp8_2x_required;
+      g.fp6_f32_full_rate = caps.fp6_f32_full_rate;
+      g.has_ultra_k96_fp4 = caps.has_ultra_k96_fp4;
+      g.prefer_mxfp4_over_nvfp4 = caps.prefer_mxfp4_over_nvfp4;
+      g.prefer_clc_scheduling = caps.prefer_clc_scheduling;
+      g.mufu_ex2_ops_per_cyc = caps.mufu_ex2_ops_per_cyc;
+    }
 
     const bool dev_selected =
         o.devices.empty() || std::find(o.devices.begin(), o.devices.end(), i) != o.devices.end();
@@ -990,7 +1005,18 @@ std::string to_json(const Result& r) {
     j.key("pcie_gen_max").value(g.pcie_gen_max).key("pcie_width_max").value(g.pcie_width_max);
     j.key("numa_node").value(g.numa_node).key("power_limit_w").value(g.power_limit_w);
     j.key("driver_version").value(g.driver_version).key("integrated").value(g.integrated);
-    j.key("driver_model").value(g.driver_model).key("error").value(g.error).end_object();
+    j.key("driver_model").value(g.driver_model);
+    j.key("silicon_sub_arch").value(g.silicon_sub_arch)
+        .key("smem_optin_cap_kib").value(g.smem_optin_cap_kib)
+        .key("has_tcgen05").value(g.has_tcgen05)
+        .key("has_tma_reduce_add").value(g.has_tma_reduce_add)
+        .key("mxfp8_2x_required").value(g.mxfp8_2x_required)
+        .key("fp6_f32_full_rate").value(g.fp6_f32_full_rate)
+        .key("has_ultra_k96_fp4").value(g.has_ultra_k96_fp4)
+        .key("prefer_mxfp4_over_nvfp4").value(g.prefer_mxfp4_over_nvfp4)
+        .key("prefer_clc_scheduling").value(g.prefer_clc_scheduling)
+        .key("mufu_ex2_ops_per_cyc").value(g.mufu_ex2_ops_per_cyc);
+    j.key("error").value(g.error).end_object();
   }
   j.end_array();
   j.key("links").begin_array();
@@ -1469,6 +1495,19 @@ bool from_json(std::string_view json, Result& out) {
       g.driver_version = gv.get_int("driver_version", 0);
       g.integrated = gv.get_bool("integrated", false);
       g.driver_model = gv.get_str("driver_model");
+      const auto def_caps = vx::arch::blackwell::query_blackwell_silicon_caps(
+          g.cc_major, g.cc_minor, g.acc_f32_halved, g.optin_smem_bytes);
+      g.silicon_sub_arch = gv.get_str("silicon_sub_arch",
+                                      vx::arch::blackwell::blackwell_sub_arch_slug(def_caps.sub_arch));
+      g.smem_optin_cap_kib = gv.get_int("smem_optin_cap_kib", def_caps.smem_optin_cap_kib);
+      g.has_tcgen05 = gv.get_bool("has_tcgen05", def_caps.has_tcgen05);
+      g.has_tma_reduce_add = gv.get_bool("has_tma_reduce_add", def_caps.has_tma_reduce_add);
+      g.mxfp8_2x_required = gv.get_bool("mxfp8_2x_required", def_caps.mxfp8_2x_required);
+      g.fp6_f32_full_rate = gv.get_bool("fp6_f32_full_rate", def_caps.fp6_f32_full_rate);
+      g.has_ultra_k96_fp4 = gv.get_bool("has_ultra_k96_fp4", def_caps.has_ultra_k96_fp4);
+      g.prefer_mxfp4_over_nvfp4 = gv.get_bool("prefer_mxfp4_over_nvfp4", def_caps.prefer_mxfp4_over_nvfp4);
+      g.prefer_clc_scheduling = gv.get_bool("prefer_clc_scheduling", def_caps.prefer_clc_scheduling);
+      g.mufu_ex2_ops_per_cyc = gv.get_int("mufu_ex2_ops_per_cyc", def_caps.mufu_ex2_ops_per_cyc);
       g.error = gv.get_str("error");
       r.gpus.push_back(std::move(g));
     }

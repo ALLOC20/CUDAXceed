@@ -144,7 +144,7 @@ TARGETS: dict[str, TargetSpec] = {
         arch_packs="blackwell;ampere;portable",
         default_cuda_arch="120a-real",
         arm64_cuda_arch="121a-real",
-        cuda_desc="Blackwell sm_120a/sm_121a (RTX 50xx / DGX Spark GB10) MoE + Dense",
+        cuda_desc="Blackwell sm_120a/sm_121a/sm_100a/sm_103a (RTX 50xx / PRO 6000 / DGX Spark GB10 / B200 / B300 Ultra) MoE + Dense",
         ci_cuda_pkg="12-9",
         ci_cuda_dir="/usr/local/cuda-12.9",
         ci_cuda_arch="120a-real",
@@ -242,7 +242,7 @@ TARGETS: dict[str, TargetSpec] = {
         arch_packs="blackwell;ampere;portable",
         default_cuda_arch="120a-real",
         arm64_cuda_arch="121a-real",
-        cuda_desc="Blackwell sm_120a (RTX 50xx / PRO 6000) & sm_121a (DGX Spark GB10) Universal Dense/VLM Engine",
+        cuda_desc="Blackwell sm_120a/sm_121a (RTX 50xx / PRO 6000 / DGX Spark) & sm_100a/sm_103a (B200 / B300 Ultra) Universal Dense/VLM Engine",
         ci_cuda_pkg="12-9",
         ci_cuda_dir="/usr/local/cuda-12.9",
         ci_cuda_arch="120a-real",
@@ -261,6 +261,10 @@ DENSE_SHARED_SRC_FILES = [
     "arch/ada/ada_nvfp4_e4m3_sm89.cuh",
     "arch/ada/ada_policy.h",
     "arch/ada/adapair_s8_imma_sm89.cuh",
+    "arch/blackwell/bw_datacenter_policy.h",
+    "arch/blackwell/bw_tcgen05_sm100.cuh",
+    "arch/blackwell/bw_tcgen05_sm100.h",
+    "arch/blackwell/bw_tma_reduce.cuh",
     "arch/blackwell/gpu_mxfp8_gemm_sm120.cuh",
     "arch/blackwell/gpu_vtq_sm120.cuh",
     "arch/hopper/hopper_fitq2_sm90.cuh",
@@ -933,17 +937,25 @@ def render_dense_cmakelists(spec: TargetSpec) -> str:
   endif()
   set(_bw_norm_archs "")
   foreach(_bw_arch IN LISTS {pfx}_CUDA_ARCH)
-    if(_bw_arch STREQUAL "120-real")
+    if(_bw_arch STREQUAL "100-real")
+      list(APPEND _bw_norm_archs "100a-real")
+    elseif(_bw_arch STREQUAL "103-real")
+      list(APPEND _bw_norm_archs "103a-real")
+    elseif(_bw_arch STREQUAL "120-real")
       list(APPEND _bw_norm_archs "120a-real")
     elseif(_bw_arch STREQUAL "121-real")
       list(APPEND _bw_norm_archs "121a-real")
+    elseif(_bw_arch STREQUAL "100a-virtual")
+      list(APPEND _bw_norm_archs "100-virtual")
+    elseif(_bw_arch STREQUAL "103a-virtual")
+      list(APPEND _bw_norm_archs "103-virtual")
     elseif(_bw_arch STREQUAL "120a-virtual")
       list(APPEND _bw_norm_archs "120-virtual")
     elseif(_bw_arch STREQUAL "121a-virtual")
       list(APPEND _bw_norm_archs "121-virtual")
-    elseif(_bw_arch STREQUAL "120" OR _bw_arch STREQUAL "121")
+    elseif(_bw_arch STREQUAL "100" OR _bw_arch STREQUAL "103" OR _bw_arch STREQUAL "120" OR _bw_arch STREQUAL "121")
       message(FATAL_ERROR
-        "{spec.brand_name}: {pfx}_CUDA_ARCH='${{_bw_arch}}' lacks the Blackwell 'a' suffix needed for block-scaled MMA. "
+        "{spec.brand_name}: {pfx}_CUDA_ARCH='${{_bw_arch}}' lacks the Blackwell 'a' suffix needed for block-scaled / tcgen05 MMA. "
         "Use -D{pfx}_CUDA_ARCH=${{_bw_arch}}a-real (or '${{_bw_arch}}a-real;${{_bw_arch}}-virtual') instead.")
     elseif(NOT _bw_arch STREQUAL "")
       list(APPEND _bw_norm_archs "${{_bw_arch}}")
@@ -965,7 +977,11 @@ def render_dense_cmakelists(spec: TargetSpec) -> str:
     endif()
   endif()"""
 
-    extra_cuda_src = "    src/arch/hopper/hopper_kernels.cu\n" if spec.slug == "hopperxceed-dense" else ""
+    extra_cuda_src = ""
+    if spec.slug == "hopperxceed-dense":
+        extra_cuda_src = "    src/arch/hopper/hopper_kernels.cu\n"
+    elif spec.slug == "blackwellxceed-dense":
+        extra_cuda_src = "    src/arch/blackwell/bw_tcgen05_sm100.cu\n"
     extra_hopper_test = ""
     if spec.slug == "hopperxceed-dense":
         extra_hopper_test = f"""
@@ -973,6 +989,13 @@ add_executable(hopper_policy_fixture tests/hopper_policy_fixture.cpp ${{_XCEED_W
 target_compile_definitions(hopper_policy_fixture PRIVATE CX_DENSE_STANDALONE=1)
 target_link_libraries(hopper_policy_fixture PRIVATE {host_lib})
 add_test(NAME hopper-policy-fixture COMMAND hopper_policy_fixture)
+"""
+    elif spec.slug == "blackwellxceed-dense":
+        extra_hopper_test = f"""
+add_executable(blackwell_wave4_policy_fixture tests/blackwell_wave4_policy_fixture.cpp ${{_XCEED_WIN_MANIFEST}})
+target_compile_definitions(blackwell_wave4_policy_fixture PRIVATE CX_DENSE_STANDALONE=1)
+target_link_libraries(blackwell_wave4_policy_fixture PRIVATE {host_lib})
+add_test(NAME blackwell-wave4-policy-fixture COMMAND blackwell_wave4_policy_fixture)
 """
     return f"""# Auto-generated from CUDAXceed v{VERSION} SSOT via scripts/export_fork.py ({spec.slug})
 cmake_minimum_required(VERSION 3.24)
@@ -1140,7 +1163,7 @@ if({pfx}_CUDA)
     )
     if(_xceed_nvsmi_rc EQUAL 0 AND _xceed_nvsmi_out MATCHES "([0-9]+)\\.([0-9]+)")
       set(_xceed_cc "${{CMAKE_MATCH_1}}${{CMAKE_MATCH_2}}")
-      if(_xceed_cc STREQUAL "90" OR _xceed_cc STREQUAL "100" OR _xceed_cc STREQUAL "120" OR _xceed_cc STREQUAL "121")
+      if(_xceed_cc STREQUAL "90" OR _xceed_cc STREQUAL "100" OR _xceed_cc STREQUAL "103" OR _xceed_cc STREQUAL "120" OR _xceed_cc STREQUAL "121")
         set(_XCEED_NATIVE_SM "${{_xceed_cc}}a-real")
       else()
         set(_XCEED_NATIVE_SM "${{_xceed_cc}}-real")
@@ -1610,6 +1633,13 @@ def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existi
             rewrite_dense_inc=True,
         )
         copied += 1
+    elif spec.slug == "blackwellxceed-dense":
+        copy_file_maybe_rewrite(
+            cx_root / "src" / "arch" / "blackwell" / "bw_tcgen05_sm100.cu",
+            dest / "src" / "arch" / "blackwell" / "bw_tcgen05_sm100.cu",
+            rewrite_dense_inc=True,
+        )
+        copied += 1
 
     # 4. Generate lightweight arch-pack stub (zero MoE dependency)
     write_text_lf(dest / "src" / "arch" / "arch_pack_dense_stub.cpp", render_arch_pack_dense_stub(spec))
@@ -1670,6 +1700,11 @@ def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existi
         htf = cx_root / "tests" / "hopper_policy_fixture.cpp"
         if htf.is_file():
             copy_file_maybe_rewrite(htf, dest / "tests" / "hopper_policy_fixture.cpp", rewrite_dense_inc=True)
+            copied += 1
+    elif spec.slug == "blackwellxceed-dense":
+        btf = cx_root / "tests" / "blackwell_wave4_policy_fixture.cpp"
+        if btf.is_file():
+            copy_file_maybe_rewrite(btf, dest / "tests" / "blackwell_wave4_policy_fixture.cpp", rewrite_dense_inc=True)
             copied += 1
 
     # 8b. Ensure MIT license, third-party notices, and LF attributes are always present.

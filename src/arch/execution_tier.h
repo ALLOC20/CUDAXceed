@@ -42,6 +42,7 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
   const bool is_ada_sm = (cc == 89);
   const bool is_hopper_sm = (cc == 90);
   const bool is_blackwell_sm = (cc == 100 || cc == 103 || cc == 120 || cc == 121);
+  const bool is_blackwell_dc_sm = (cc == 100 || cc == 103);
   const bool is_blackwell_sm12x = (cc == 120 || cc == 121);
 
   const bool has_volta = is_volta_sm && is_pack_compiled("volta");
@@ -51,6 +52,7 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
   const bool has_ada_ampere = is_ada_sm && is_pack_compiled("ada") && is_pack_compiled("ampere");
   const bool has_hopper = is_hopper_sm && is_pack_compiled("hopper");
   const bool has_blackwell = is_blackwell_sm && is_pack_compiled("blackwell");
+  const bool has_blackwell_dc = is_blackwell_dc_sm && is_pack_compiled("blackwell");
   const bool has_blackwell_sm12x = is_blackwell_sm12x && is_pack_compiled("blackwell");
 
   switch (family) {
@@ -75,9 +77,15 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Hopper sm_90a native FITQ 2.0 wgmma.s8 + NVFP4/MXFP4 W4A8-FP8 wgmma.e4m3 + Block-FP8/FP8-KV (TMA 2D + PDL + 228 KiB SMEM & 50 MiB L2)"};
       }
+      if (has_blackwell_dc) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                (cc == 103)
+                    ? "Blackwell Ultra sm_103a native tcgen05/TMEM (227 KiB SMEM, Ultra K=96 FP4, 2x MUFU.EX2, CLC, PDL, TMA Reduce-Add)"
+                    : "Blackwell Datacenter sm_100a native tcgen05/TMEM (227 KiB SMEM, 2-WG LDTM, MXFP4 TDP headroom, PDL, TMA Reduce-Add)"};
+      }
       if (has_blackwell) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
-                "Blackwell sm_100a/103a/120a/121a 5th-gen NVFP4 (mxf4nvf4) & NVFP4+VTQ specialized"};
+                "Blackwell sm_120a/121a 5th-gen NVFP4 (mxf4nvf4), Full-Rate MXFP8 & TMA Reduce-Add Split-K (99 KiB SMEM)"};
       }
       return {ExecutionTier::PortableCompat, "portable_compat",
               "Portable CUDA Dense execution (SM-specific specialization pending)"};

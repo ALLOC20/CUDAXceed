@@ -37,9 +37,12 @@
 #include "quant/nl4.h"
 #include "quant/nvfp4.h"
 #include "spec/head_proxy.cuh"
+#include "arch/blackwell/bw_datacenter_policy.h"
+#include "arch/blackwell/bw_tma_reduce.cuh"
 #if defined(CX_ARCH_PACK_BLACKWELL)
 #include "arch/blackwell/bw_common_sm120.cuh"
 #include "arch/blackwell/bw_moe_kernels_sm120.h"
+#include "arch/blackwell/bw_tcgen05_sm100.h"
 #endif
 
 namespace vx::gpu {
@@ -4718,6 +4721,31 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     const int tp_fails = engine_kcheck_topk_sliced_parity(device);
     ck.fails += tp_fails;
   }
+
+  // Silicon Atlas Wave 4: Blackwell TMA Reduce-Add Split-K + Datacenter tcgen05/TMEM fail-closed verification
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  ck.fails += vx::arch::blackwell::run_blackwell_wave4_kcheck(device);
+#else
+  {
+    const auto info = vx::gpu::query_device_exec_info(device);
+    const auto caps = vx::arch::blackwell::query_blackwell_silicon_caps(
+        info.cc_major, info.cc_minor, info.acc_f32_halved, info.optin_smem_bytes);
+    const bool has_tma_bin = vx::arch::blackwell::compiled_binary_has_tma_reduce_add();
+    const auto p_det = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+        info.cc, has_tma_bin, /*det_mode=*/true, /*split_k=*/4, /*n_segs=*/1,
+        /*elem_bytes=*/4, 0x1000u, 8, 256, 256, /*accumulate=*/false, /*linear_epilogue=*/true);
+    const auto p_live = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+        info.cc, has_tma_bin, /*det_mode=*/false, /*split_k=*/4, /*n_segs=*/1,
+        /*elem_bytes=*/4, 0x1000u, 8, 256, 256, /*accumulate=*/false, /*linear_epilogue=*/true);
+    const bool ok_w4 = !p_det.use_tma_reduce &&
+                       (info.cc >= 90 ? (caps.has_tma_reduce_add && (p_live.use_tma_reduce == has_tma_bin))
+                                      : (!caps.has_tma_reduce_add && !has_tma_bin && !p_live.use_tma_reduce)) &&
+                       (caps.has_tcgen05 == (info.cc == 100 || info.cc == 103));
+    ck.line(ok_w4, std::format("wave4-tma-reduce-fail-closed cc={}.{} tma_bin={} det_reject={} tcgen05={}",
+                               info.cc_major, info.cc_minor, has_tma_bin ? 1 : 0, p_det.reject_reason,
+                               caps.has_tcgen05 ? 1 : 0));
+  }
+#endif
 
   check_tc2_16816(ck, device, timing);
   VX_CK(cudaDeviceSynchronize());
