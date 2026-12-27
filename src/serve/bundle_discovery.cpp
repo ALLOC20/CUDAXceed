@@ -827,9 +827,7 @@ std::string detect_main_model_arch_hint(const fs::path& main_model) {
 }
 
 bool is_text_only_architecture(std::string_view arch) {
-  return arch.find("mistral5") != std::string_view::npos ||
-         arch.find("nemochonk") != std::string_view::npos ||
-         arch.find("deepseek_v41") != std::string_view::npos;
+  return arch.find("deepseek_v41") != std::string_view::npos;
 }
 
 bool names_share_model_prefix(std::string_view main_stem, std::string_view sidecar_name) {
@@ -894,8 +892,18 @@ bool is_vision_compatible_with_main(const fs::path& main_model,
            sig.find("mistral") != std::string::npos) &&
           (sig.find("gemma") == std::string::npos);
       if (looks_other) return false;
+    } else if (main_arch.find("mistral5") != std::string::npos || main_arch.find("nemochonk") != std::string::npos) {
+      const bool looks_other =
+          (sig.find("qwen") != std::string::npos || sig.find("gemma") != std::string::npos ||
+           sig.find("minicpm") != std::string::npos) &&
+          (sig.find("pixtral") == std::string::npos && sig.find("mistral") == std::string::npos);
+      if (looks_other) return false;
     }
   } catch (const std::exception&) {
+    // Mistral 5 requires a readable, compatible GGUF projector header for auto-discovery; never attach broken files.
+    if (main_arch.find("mistral5") != std::string::npos || main_arch.find("nemochonk") != std::string::npos) {
+      return false;
+    }
     // Synthetic / non-GGUF test file: fall back to filename family checks.
     if (main_arch.find("qwen") != std::string::npos &&
         (mm_name.find("gemma") != std::string::npos || mm_name.find("mistral") != std::string::npos)) {

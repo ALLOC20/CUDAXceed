@@ -1106,7 +1106,7 @@ struct BatchSeqDesc {
 
 // Fast Specialized `head_dim == 128` Online-Softmax Multi-Warp FlashDecoding (`4.7 KiB` SMEM vs `18.5 KiB`,
 // `o_acc[4]` vs `o_acc[16]`, `__expf` Volta SFU, ZERO integer `%` inside KV loop -> 2-3x faster Decode/Tree Attention!):
-template <bool KV_INT8 = false, bool IS_BATCH = false>
+template <bool KV_INT8 = false, bool IS_BATCH = false, bool ORDERED_TREE = false, bool LINEAR_PREFIX = false>
 static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -1170,7 +1170,9 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
   const int pos_m = positions ? positions[m] : (sd.prefix_len + m_local);
   const int min_pos = is_sliding ? max(0, pos_m - sliding_window + 1) : 0;
   const int hist_begin = max(0, min_pos);
-  const int hist_end = min(sd.prefix_len, pos_m + 1);
+  // For linear prefill the entire slice is already in KV. Assign prior
+  // positions to the same warps regardless of how much prefix was cached.
+  const int hist_end = LINEAR_PREFIX ? pos_m : min(sd.prefix_len, pos_m + 1);
 
   int32_t qp = 0;
   float q_reg[4];
@@ -1251,23 +1253,48 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     }
   }
 
-  const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
-  for (int j = warp; j < sd.tok_count; j += kWarps) {
-    const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m_local);
-    const int pj = positions ? positions[sd.tok_offset + j] : (sd.prefix_len + j);
-    if (visible && pj >= min_pos) {
-      int slot;
+  if constexpr (LINEAR_PREFIX) {
+    if (warp == 0) {
       if (kv_slots) {
-        slot = kv_slots[sd.tok_offset + j];
+        attend_slot(kv_slots[m]);
       } else if (bt_row) {
-        const int bid = bt_row[pj >> 4];
-        if (bid < 0) continue;
-        slot = (bid << 4) + (pj & 15);
+        const int bid = bt_row[pos_m >> 4];
+        if (bid >= 0) attend_slot((bid << 4) + (pos_m & 15));
       } else {
-        slot = IS_BATCH ? (sd.kv_base + (is_sliding ? (pj % ring_mod) : pj))
-                        : (is_sliding ? ((eff_prefix_len + j) % ring_mod) : (eff_prefix_len + j));
+        attend_slot(sd.kv_base + (is_sliding ? pos_m % ring_mod : pos_m));
       }
-      attend_slot(slot);
+    }
+  } else if constexpr (ORDERED_TREE) {
+    // Match M=1 online softmax: ancestors continue the history stripes, then warp 0
+    // handles self. Logical positions, not scratch slots, determine the SWA stripe.
+    // One lane per local node. Parents precede children, so low bits come first.
+    const int pos = lane < sd.tok_count ? positions[sd.tok_offset + lane] : -1;
+    const int owner = lane == m_local ? 0 : ((pos - hist_begin) & (kWarps - 1));
+    uint32_t pending = tree_mask[m] & __ballot_sync(0xffffffffu, pos >= min_pos && warp == owner);
+    while (pending) {
+      const int j = __ffs(pending) - 1;
+      pending &= pending - 1u;
+      attend_slot(kv_slots[sd.tok_offset + j]);
+    }
+  } else {
+    const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
+    for (int j = warp; j < sd.tok_count; j += kWarps) {
+      const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m_local);
+      const int pj = positions ? positions[sd.tok_offset + j] : (sd.prefix_len + j);
+      if (visible && pj >= min_pos) {
+        int slot;
+        if (kv_slots) {
+          slot = kv_slots[sd.tok_offset + j];
+        } else if (bt_row) {
+          const int bid = bt_row[pj >> 4];
+          if (bid < 0) continue;
+          slot = (bid << 4) + (pj & 15);
+        } else {
+          slot = IS_BATCH ? (sd.kv_base + (is_sliding ? (pj % ring_mod) : pj))
+                          : (is_sliding ? ((eff_prefix_len + j) % ring_mod) : (eff_prefix_len + j));
+        }
+        attend_slot(slot);
+      }
     }
   }
 
@@ -7223,6 +7250,13 @@ inline void launch_flash_attention(
 
   const dim3 attn_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(M));
   if (d_vision_block_id == nullptr && head_dim == 128) {
+    if (KV_INT8 && M > 1 && M <= 32 && d_tree_mask && d_positions && d_kv_slots) {
+      k_flash_tree_attention_d128<true, false, true><<<attn_grid, 256, 0, stream>>>(
+          d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
+          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+          d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, d_prefix_len_ptr, d_block_table);
+      return;
+    }
     k_flash_tree_attention_d128<KV_INT8><<<attn_grid, 256, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
         attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
@@ -8594,6 +8628,14 @@ inline void launch_flash_attention_batch(
   }
   const dim3 attn_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(total_M));
   if (head_dim == 128) {
+    if (KV_INT8 && max_seq_toks > 1 && max_seq_toks <= 32 && d_tree_mask && d_positions && d_kv_slots) {
+      k_flash_tree_attention_d128<true, true, true><<<attn_grid, 256, 0, stream>>>(
+          d_q, d_k_cache, d_v_cache, total_M, max_prefix_len, n_head, n_head_kv,
+          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+          d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
+          d_block_tables, nullptr, d_seqs, d_tok_seq_id, block_table_stride);
+      return;
+    }
     k_flash_tree_attention_d128<KV_INT8, true><<<attn_grid, 256, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, total_M, max_prefix_len, n_head, n_head_kv,
         attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,

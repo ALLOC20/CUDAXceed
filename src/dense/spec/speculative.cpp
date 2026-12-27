@@ -2422,8 +2422,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           tree.tokens.clear();
           tree.parent.clear();
           // Always run DFlash-2's 5 bidirectional layers at native `q_len = 16` (100% training parity!).
-          // When `DDTree` is active, keep all `15` draft depths (even on prose) so Best-First can reach depth 15
-          // on easy streaks AND branch wide across depths 1..6 on uncertain prose tokens!
+          // When `DDTree` is active, keep every draft depth the window can hold (even on prose) so Best-First can go
+          // deep on easy streaks AND branch wide across depths 1..6 on uncertain prose tokens!
           const int df_run_sz = dflash_drafter->block_size();
           const bool use_ddtree_round = ddtree_on && !force_full_chain && (win_budget >= 2) &&
                                         (df_run_sz - 1 <= DFlashDdTreeCandidates::kMaxDepth) &&
@@ -2436,6 +2436,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             const int ak_cap = std::max(1, adapt_target_B - 1);
             df_head_cap = (df_head_cap > 0) ? std::min(df_head_cap, ak_cap) : ak_cap;
           }
+          if (use_ddtree_round) df_head_cap = dflash2::ddtree_draft_depths(df_run_sz, M_cap);
           df_ddtree.depth = 0;
           df_ddtree.top_k = 0;
           df_ddtree.has_compat = 0;
