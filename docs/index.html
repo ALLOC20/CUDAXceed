@@ -669,7 +669,7 @@
     selModel.value = "muse_fitq";
 
     function kvMult(mode) {
-      if (mode === "fp4") return 0.28;
+      if (mode === "fp4" || mode === "q4") return 0.28;
       if (mode === "i8") return 0.52;
       return 1.0;
     }
@@ -681,13 +681,22 @@
       const ctx = parseInt(selCtx.value, 10);
       const kvMode = selKv.value;
 
-      const usableVram = os === "windows" ? +(gpu.vram * 0.90).toFixed(2) : +(gpu.vram * 0.95).toFixed(2);
-      const kvGb = +(model.kvPerK * (ctx / 1024) * kvMult(kvMode)).toFixed(2);
-      const weightGb = +(model.size + model.draft).toFixed(2);
-      const totalGb = +(weightGb + kvGb + 0.6).toFixed(2);
-      const fitsAll = totalGb <= usableVram;
       const key = `${gpu.id}|${model.id}`;
       const ver = VERIFIED[key];
+      const effKv = (ver && ver.kv) ? ver.kv : kvMode;
+      const cliKv = effKv === "fp4" ? "q4" : effKv;
+      const hasDrafter = gpu.mixed
+        ? false
+        : model.isDense
+          ? !(ver && ver.noDrafter)
+          : Boolean(ver && ver.draftPull);
+
+      const usableVram = os === "windows" ? +(gpu.vram * 0.90).toFixed(2) : +(gpu.vram * 0.95).toFixed(2);
+      const kvGb = +(model.kvPerK * (ctx / 1024) * kvMult(effKv)).toFixed(2);
+      const draftGb = hasDrafter ? model.draft : 0;
+      const weightGb = +(model.size + draftGb).toFixed(2);
+      const totalGb = +(weightGb + kvGb + 0.6).toFixed(2);
+      const fitsAll = totalGb <= usableVram;
 
       document.getElementById("out-title").textContent = `${model.name.split(" (")[0]} on ${gpu.name.split(" (")[0]}`;
       document.getElementById("out-arch").textContent = `Target SM: ${gpu.sm} · Usable VRAM Budget: ~${usableVram} GiB (${os.toUpperCase()})`;
@@ -725,7 +734,8 @@
       document.getElementById("bar-w").style.width = `${wPct.toFixed(1)}%`;
       document.getElementById("bar-kv").style.width = `${kvPct.toFixed(1)}%`;
       document.getElementById("bar-over").style.width = `${overPct.toFixed(1)}%`;
-      document.getElementById("vram-used-lbl").textContent = `Est. Footprint: ${totalGb} GiB (Weights+Draft ${weightGb} + KV ${kvGb})`;
+      const wLbl = hasDrafter ? `Weights+Draft ${weightGb}` : `Weights ${weightGb}`;
+      document.getElementById("vram-used-lbl").textContent = `Est. Footprint: ${totalGb} GiB (${wLbl} + KV[${cliKv.toUpperCase()}] ${kvGb})`;
       document.getElementById("vram-cap-lbl").textContent = `Usable VRAM: ${usableVram} GiB`;
 
       const bin = os === "windows" ? ".\\bin\\vx.exe" : "./bin/vx";
@@ -749,32 +759,31 @@
 
       let cmd = "";
       const pullTarget = (ver && ver.pull) ? ver.pull : model.hf;
-      const effKv = (ver && ver.kv) ? ver.kv : kvMode;
       if (gpu.mixed) {
         cmd = dlHeader +
               `# 2. Inspect cross-arch per-GPU routes & link policy\n` +
               `${bin} arch-matrix --live\n` +
               `# 3. Serve across mixed GPUs (zero downgrade to slower SM)\n` +
-              `${bin} dense serve --model ./model.fitq --devices 0,1 --gpu-share 70:30 --kv-mode ${effKv} --host 127.0.0.1 --port 8080`;
+              `${bin} dense serve --model ./model.fitq --devices 0,1 --gpu-share 70:30 --kv-mode ${cliKv} --host 127.0.0.1 --port 8080`;
       } else if (model.isDense) {
-        const draftArg = (ver && ver.noDrafter) ? "" : " --drafter ./drafter.gguf";
+        const draftArg = hasDrafter ? " --drafter ./drafter.gguf" : "";
         cmd = dlHeader +
               `# 2. Pull verified model from Hugging Face\n` +
               `${bin} pull ${pullTarget} --dir ./models/${model.id}\n` +
               `# 3. Launch OpenAI / Anthropic / Ollama compatible server\n` +
-              `${bin} dense serve --model ./models/${model.id}${draftArg} --paged-kv-tokens ${ctx} --kv-mode ${effKv} --no-relax --host 127.0.0.1 --port 8080`;
+              `${bin} dense serve --model ./models/${model.id}${draftArg} --paged-kv-tokens ${ctx} --kv-mode ${cliKv} --no-relax --host 127.0.0.1 --port 8080`;
       } else {
-        const draftCmd = (ver && ver.draftPull)
+        const draftCmd = hasDrafter
           ? `${bin} pull ${ver.draftPull} --dir ./models/${ver.draftPull}\n`
           : "";
-        const draftFlag = (ver && ver.draftPull) ? ` --drafter ./models/${ver.draftPull}` : "";
-        const extraFlag = (ver && ver.extraArgs) ? ` ${ver.extraArgs}` : "";
+        const draftFlag = hasDrafter ? ` --drafter ./models/${ver.draftPull}` : "";
+        const moeKvOptIn = cliKv === "i8" ? " --opt-in kv_int8" : (cliKv === "q4" ? " --opt-in kv_q4" : "");
         cmd = dlHeader +
               `# 2. Pull verified model${draftCmd ? " + drafter" : ""}\n` +
               `${bin} pull ${pullTarget} --dir ./models/${model.id}\n` +
               draftCmd +
               `# 3. Serve with auto topology & lossless default\n` +
-              `${bin} serve ./models/${model.id}${draftFlag} --stages auto --kv ${effKv} --lang-guard auto${extraFlag} --host 127.0.0.1 --port 8080`;
+              `${bin} serve ./models/${model.id}${draftFlag} --stages auto --kv ${cliKv}${moeKvOptIn} --lang-guard auto --host 127.0.0.1 --port 8080`;
       }
       document.getElementById("out-cmd").textContent = cmd;
       document.getElementById("out-note").textContent =

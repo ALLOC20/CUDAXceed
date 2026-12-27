@@ -290,10 +290,20 @@ BLACKWELL_SM12X_ONLY_EXEC_FAMILIES: set = {"Qwen4Exp", "Mistral5", "Gemma4Moe", 
 TIER_BADGES: Dict[str, str] = {
     "primary_hub": "⭐ **Primary Hub** *(통합 허브 · 主仓库 · 統合ハブ)*",
     "primary_native": "⭐ **Primary (Native)** *(주력 네이티브 · 主力原生 · 主要ネイティブ)*",
-    "primary_native_sm12x": "⭐ **Primary (`sm_120a/121a` Native · `sm_100a/103a` Portable)** *(주력 `sm_120a/121a` 네이티브 · `sm_100a/103a` 포터블)*",
+    "primary_native_sm12x": (
+        "⭐ **Primary (`sm_120a/121a` Native · `sm_100a/103a` Portable)** "
+        "*(주력 `sm_120a/121a` 네이티브 · `sm_100a/103a` 포터블 · "
+        "主力 `sm_120a/121a` 原生 / `sm_100a/103a` 兼容 · "
+        "主要 `sm_120a/121a` ネイティブ / `sm_100a/103a` 互換)*"
+    ),
     "primary_portable": "⭐ **Primary (Portable)** *(주력 호환 · 主力兼容 · 主要互換)*",
     "compatible_native": "✅ **Compatible (Native)** *(호환 네이티브 · 兼容原生 · 互換ネイティブ)*",
-    "compatible_native_sm12x": "✅ **Compatible (`sm_120a/121a` Native · `sm_100a/103a` Portable)** *(호환 `sm_120a/121a` 네이티브 · `sm_100a/103a` 포터블)*",
+    "compatible_native_sm12x": (
+        "✅ **Compatible (`sm_120a/121a` Native · `sm_100a/103a` Portable)** "
+        "*(호환 `sm_120a/121a` 네이티브 · `sm_100a/103a` 포터블 · "
+        "兼容 `sm_120a/121a` 原生 / `sm_100a/103a` 通用 · "
+        "互換 `sm_120a/121a` ネイティブ / `sm_100a/103a` ポータブル)*"
+    ),
     "compatible_portable": "✅ **Compatible (Portable)** *(호환 포터블 · 兼容通用 · 互換ポータブル)*",
 }
 
