@@ -826,9 +826,7 @@ std::string detect_main_model_arch_hint(const fs::path& main_model) {
 }
 
 bool is_text_only_architecture(std::string_view arch) {
-  return arch.find("mistral5") != std::string_view::npos ||
-         arch.find("nemochonk") != std::string_view::npos ||
-         arch.find("deepseek_v41") != std::string_view::npos;
+  return arch.find("deepseek_v41") != std::string_view::npos;
 }
 
 bool names_share_model_prefix(std::string_view main_stem, std::string_view sidecar_name) {

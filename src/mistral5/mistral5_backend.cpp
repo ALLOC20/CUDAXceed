@@ -2502,6 +2502,17 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
     }
     c.vram_margin_explicit = true;
   }
+  // The vision encoder allocates its scratch per image on the first device, after experts have filled the VRAM budget.
+  if (has_opt(norm, "mmproj") && !get_opt(norm, "mmproj").empty() &&
+      !vision::is_vision_disabled(flag_on(norm, "no-vision"), get_opt(norm, "mmproj"))) {
+    c.vision_reserve_mb = 640;
+    if (const auto e = platform::env_utf8("VX_M5_VISION_RESERVE_MB"); e && !e->empty()) {
+      c.vision_reserve_mb = cli::parse_strict_int(*e, "VX_M5_VISION_RESERVE_MB");
+      if (c.vision_reserve_mb < 0 || c.vision_reserve_mb > 65536) {
+        fail("mistral5: VX_M5_VISION_RESERVE_MB={}: expected in [0, 65536]", c.vision_reserve_mb);
+      }
+    }
+  }
   if (has_opt(norm, "load-threads")) {
     c.load_threads = cli::parse_strict_int(get_opt(norm, "load-threads"), "--load-threads");
     if (c.load_threads < 0) fail("mistral5: --load-threads {}: expected >= 0", c.load_threads);

@@ -45,6 +45,7 @@ struct Mistral5Config {
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU
   bool vram_margin_explicit = false; // true when --vram-margin-gb was passed explicitly
+  int vision_reserve_mb = 0;        // MiB kept free on rank 0 for vision scratch (explicit --mmproj only; VX_M5_VISION_RESERVE_MB)
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
   int draft_depth = 3;              // native mistral5_mtp draft depth (0 = disable)
   bool draft_depth_explicit = false;// true when --draft / --draft-depth was explicitly provided
