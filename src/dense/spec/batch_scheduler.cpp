@@ -382,7 +382,8 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
                                                    engine::HybridDenseEngine* companion_drafter,
                                                    DFlashDrafter* dflash_drafter,
                                                    int prefill_chunk_size,
-                                                   size_t max_pending_jobs)
+                                                   size_t max_pending_jobs,
+                                                   int auto_verify_rows)
     : target_(target),
       companion_drafter_(companion_drafter),
       dflash_drafter_(dflash_drafter),
@@ -393,6 +394,7 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
       max_pending_jobs_(max_pending_jobs > 0
                             ? max_pending_jobs
                             : std::max<size_t>(64, static_cast<size_t>(std::max(1, target.max_slots())) * 4u)) {
+  auto_verify_rows_ = auto_verify_rows;
   use_dflash_batched_ = (dflash_drafter_ != nullptr && dflash_drafter_->max_slots() >= max_slots_);
   if (const char* e = std::getenv("AXD_PROFILE_BATCH")) {
     batch_prof_enabled_ = (e[0] == '1');
@@ -1568,7 +1570,10 @@ bool ContinuousBatchScheduler::step_batched_decode() {
     dec_sids.resize(static_cast<size_t>(total_row_budget));
   }
   const int eff_C = static_cast<int>(dec_sids.size());
-  const int max_b_per_slot = std::max(1, total_row_budget / eff_C);
+  int max_b_per_slot = std::max(1, total_row_budget / eff_C);
+  if (auto_verify_rows_ > 0) {
+    max_b_per_slot = std::min(max_b_per_slot, dflash2::auto_slot_window(auto_verify_rows_, eff_C));
+  }
   bool run_dflash = use_dflash_batched_ && any_wants_dflash && (max_b_per_slot >= 2);
   const int df_block_cap = (run_dflash && dflash_drafter_) ? dflash_drafter_->block_size() : 1;
 
@@ -1653,11 +1658,13 @@ bool ContinuousBatchScheduler::step_batched_decode() {
         c1_ddtree_buf_.top_k = 0;
         c1_ddtree_buf_.has_compat = 0;
 
+        const int c1_depths = dflash2::ddtree_draft_depths(
+            df_run_sz, std::min({s0.req.cfg.window_size, engine::kMaxSpecWindow, max_b_per_slot}));
         const auto td0 = std::chrono::steady_clock::now();
         dflash_drafter_->propose_block(s0.pending_root, df_run_sz, c1_toks.data(),
                                        nullptr, 0.0f, 0ULL,
                                        s0.has_grammar ? c1_sids.data() : nullptr, nullptr,
-                                       &c1_df_prop, 0, &c1_ddtree_buf_);
+                                       &c1_df_prop, c1_depths, &c1_ddtree_buf_);
         dflash_ingest_pending_ = false;
         const auto td1 = std::chrono::steady_clock::now();
         draft_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();

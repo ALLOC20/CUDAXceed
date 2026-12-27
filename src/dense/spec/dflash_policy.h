@@ -39,6 +39,60 @@ inline int kv_max_proposal_margin(int block_size,
   return std::max(1, req);
 }
 
+// Draft depths that a DDTree round computes, for propose_block(max_draft_out); 0 = all block_size - 1 depths.
+// A tree of at most `window` nodes, root included, has no node deeper than window - 1.
+// `window` is the fixed window of the request, not the tokens left: every new value captures another CUDA graph.
+inline int ddtree_draft_depths(int block_size, int window) noexcept {
+  const int usable = std::max(1, window - 1);
+  return usable < block_size - 1 ? usable : 0;
+}
+
+// Verification rows per decoding step for an automatic --spec-m on Volta with Q4_K weights: the tensor core kernel
+// computes rows in groups of 8, so the 9th row costs as much as eight more.
+inline constexpr int kVoltaQ4kAutoRows = 8;
+
+// INT8 KV can amplify differences from the FP16 activation conversion.
+// Resolve once per process so graph capture and replay always use the same policy.
+inline bool volta_q4k_tc(bool int8_kv) noexcept {
+  static const bool opt_in = [] {
+    const char* value = std::getenv("AXD_VOLTA_Q4K_TC_INT8");
+    return value && std::string_view(value) == "1";
+  }();
+  return !int8_kv || opt_in;
+}
+
+// Keep the prompt reduction order unchanged for INT8 unless explicitly requested.
+inline bool volta_q4k_mmq(bool int8_kv) noexcept {
+  static const bool opt_in = [] {
+    const char* value = std::getenv("AXD_VOLTA_Q4K_MMQ_INT8");
+    return value && std::string_view(value) == "1";
+  }();
+  return !int8_kv || opt_in;
+}
+
+// AXD_VOLTA_Q4K_DRAFT_TC=0 keeps the FP32 drafter path.
+inline bool volta_q4k_draft_tc() noexcept {
+  static const bool off = [] {
+    const char* value = std::getenv("AXD_VOLTA_Q4K_DRAFT_TC");
+    return value && std::string_view(value) == "0";
+  }();
+  return !off;
+}
+
+// The tensor core path computes prompt rows in groups of 16, so its time
+// grows with the prompt length. Above this many rows, unpacking the weights
+// once for a single large product is faster.
+inline constexpr int kVoltaQ4kPromptRows = 128;
+
+inline bool volta_q4k_prompt_tc(int rows) noexcept {
+  return rows >= 1 && rows <= kVoltaQ4kPromptRows;
+}
+
+// A single row selects target-only decode when a root + draft no longer fits.
+inline int auto_slot_window(int rows, int active) noexcept {
+  return std::max(1, rows / std::max(1, active));
+}
+
 inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {

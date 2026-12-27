@@ -64,6 +64,7 @@
 #include "quant/fitq_encoder_128.h"
 #include "quant/vtq_encoder_sm70.h"
 #include "spec/batch_scheduler.h"
+#include "spec/dflash_policy.h"
 #include "spec/json_grammar.h"
 #include "spec/speculative.h"
 #include "vision/vision_encoder.h"
@@ -302,6 +303,27 @@ axd::cli::DiscoveredBundle resolve_cli_model_input(std::string& model_arg,
               d_note.c_str(), v_note.c_str());
   return b;
 }
+// Rows per decoding step for an automatic --spec-m with a DFlash drafter; 0 = no rule for this GPU and model.
+int auto_verify_rows(const axd::model::DenseModelSpec& m, const axd::plan::HardwareEnvelope& hw,
+                     const axd::plan::SplitPlan& plan, size_t n_devices) {
+  if (plan.opts.kv_fp4 || plan.opts.kv_q4_fwht ||
+      hw.cc_major != 7 || hw.cc_minor != 0 || n_devices > 1 ||
+      plan.host_pinned_dma_bytes + plan.host_avx2_ram_bytes != 0 || m.layers.empty()) {
+    return 0;
+  }
+  for (const auto& layer : m.layers) {
+    const uint32_t types[] = {
+        layer.eff_wq_type(), layer.eff_wk_type(), layer.eff_wv_type(), layer.eff_wgate_type(),
+        layer.eff_wo_type(), layer.eff_ffn_gate_type(), layer.eff_ffn_up_type(), layer.eff_ffn_down_type()};
+    for (const uint32_t type : types) {
+      if (type != static_cast<uint32_t>(vx::GgmlType::Q4_K)) return 0;
+    }
+  }
+  // With INT8 KV the direct verification path costs more than target-only decode.
+  return axd::spec::dflash2::volta_q4k_tc(plan.opts.kv_fp8_or_q8)
+             ? axd::spec::dflash2::kVoltaQ4kAutoRows : 1;
+}
+
 #endif  // AXD_HAVE_CUDA
 
 void populate_dense_device_hints(axd::plan::PlanOptions& popts, const vx::probe::Result& pr) {
@@ -2342,6 +2364,16 @@ struct PreparedCliDrafter {
   }
 };
 
+void apply_volta_auto_window(int rows, PreparedCliDrafter& draft, axd::plan::PlanOptions& opts) {
+  if (rows != 1) return;
+  // Replan without reserving the drafter or collecting taps for unused proposals.
+  draft = PreparedCliDrafter{};
+  opts.drafter_loaded = false;
+  opts.drafter_vram_bytes = 0;
+  std::fprintf(stderr, "[DFlash] Volta Q4_K INT8 KV: automatic target-only decode. "
+                       "Set --spec-m >= 2 to draft or AXD_VOLTA_Q4K_TC_INT8=1 for Tensor Cores.\n");
+}
+
 PreparedCliDrafter prepare_cli_drafter(const std::string& drafter_arg,
                                        const std::string& draft_svd_head_arg,
                                        const std::string& model_path,
@@ -2495,7 +2527,7 @@ int cmd_run(int argc, char** argv) {
   std::string engram_adapter_path;
   bool allow_remote_images = false;
   int threads = 0;
-  int spec_m = 0;  // 0 = auto (32 on 3-Way Offload for Wide SpecTree, 16 on Full-VRAM!)
+  int spec_m = 0;  // 0 = auto (32 with a drafter or offload, 1 or 8 on Volta with Q4_K, else 16)
   int reps = 1;
   int cooldown_temp = 0;
   int cooldown_sec = 0;
@@ -2843,7 +2875,10 @@ int cmd_run(int argc, char** argv) {
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
                               (draft.is_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
-  const int eff_spec_m = (drafter_arg == "none") ? 1 : (auto_wide_spec ? 32 : ((spec_m > 0) ? spec_m : 16));
+  const int auto_rows = (auto_wide_spec && draft.is_dflash)
+      ? auto_verify_rows(model_spec, hw, splan, popts.devices.size()) : 0;
+  apply_volta_auto_window(auto_rows, draft, popts);
+  const int eff_spec_m = (drafter_arg == "none") ? 1 : (auto_wide_spec ? (auto_rows > 0 ? auto_rows : 32) : ((spec_m > 0) ? spec_m : 16));
   if (auto_wide_spec) {
     popts.spec_window_m = eff_spec_m;
     splan = axd::plan::build_split_plan(model_spec, hw, popts);
@@ -3068,7 +3103,7 @@ int cmd_run(int argc, char** argv) {
       axd::spec::SpecConfig scfg;
       scfg.window_size = eff_spec_m;
       scfg.temperature = temp;
-      const bool active_relax = (!no_relax) && (temp <= 0.0f) && (!grammar) && (drafter_arg != "none") && (relax_r > 0.0f || relax_r_prose > 0.0f);
+      const bool active_relax = (!no_relax) && (temp <= 0.0f) && (!grammar) && (eff_spec_m > 1) && (relax_r > 0.0f || relax_r_prose > 0.0f);
       scfg.relax_r = active_relax ? relax_r : 0.0f;
       scfg.relax_r_prose = active_relax ? relax_r_prose : 0.0f;
       scfg.adaptive_relax = true;
@@ -3464,9 +3499,12 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (lp.spec_m <= 0) &&
                               (draft.is_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+  const int auto_rows = (auto_wide_spec && draft.is_dflash)
+      ? auto_verify_rows(model_spec, hw, splan, popts.devices.size()) : 0;
+  apply_volta_auto_window(auto_rows, draft, popts);
   if (auto_wide_spec) {
-    eff_spec_w = 32;
-    popts.spec_window_m = 32;
+    eff_spec_w = auto_rows > 0 ? auto_rows : 32;
+    popts.spec_window_m = eff_spec_w;
     splan = axd::plan::build_split_plan(model_spec, hw, popts);
   }
   const std::string plan_txt = axd::plan::format_split_plan(model_spec, splan);
@@ -3564,6 +3602,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   rt->vram_bytes = splan.total_vram_used_bytes;
   rt->max_context = max_ctx;
   rt->default_spec_window = eff_spec_w;
+  rt->auto_verify_rows = auto_rows;
   rt->sync_raw_ptrs();
   return rt;
 }
@@ -4296,8 +4335,11 @@ int cmd_chat(int argc, char** argv) {
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
                               (draft.is_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+  const int auto_rows = (auto_wide_spec && draft.is_dflash)
+      ? auto_verify_rows(model_spec, hw, splan, popts.devices.size()) : 0;
+  apply_volta_auto_window(auto_rows, draft, popts);
   if (auto_wide_spec) {
-    popts.spec_window_m = 32;
+    popts.spec_window_m = auto_rows > 0 ? auto_rows : 32;
     splan = axd::plan::build_split_plan(model_spec, hw, popts);
   }
 
@@ -4624,7 +4666,7 @@ int cmd_bench_serve(int argc, char** argv) {
   int max_tokens = 256;
   int max_ctx = 4096;
   int reps = 3;
-  int spec_m = 0;  // 0 = auto (M=32 DDTree for C=1, capped to block_size=16 per slot for C>=2)
+  int spec_m = 0;  // 0 = auto (32 for C=1, at most block_size=16 per slot for C>=2; Volta with Q4_K: 1 or 8 rows shared by the slots)
   float temperature = 0.0f;
   int device = 0;
   std::vector<int> devices_list;
@@ -4754,7 +4796,8 @@ int cmd_bench_serve(int argc, char** argv) {
   auto engram_adapter = load_cli_engram_adapter(engram_adapter_path, model_spec);
   const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
 
-  const int eff_spec_m = use_dflash ? ((spec_m > 0) ? spec_m : 32) : 1;
+  int eff_spec_m = use_dflash ? ((spec_m > 0) ? spec_m : 32) : 1;
+  int auto_rows = 0;
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
   popts.max_slots = max_slots;
@@ -4781,6 +4824,15 @@ int cmd_bench_serve(int argc, char** argv) {
   popts.enforce_host_ram_preflight = true;
   warn_if_ctx_exceeds_train("BENCH-SERVE", false, max_ctx, model_spec);
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
+  if (use_dflash && spec_m <= 0) {
+    auto_rows = auto_verify_rows(model_spec, hw, splan, devices_list.size());
+    apply_volta_auto_window(auto_rows, draft, popts);
+    if (auto_rows > 0) {
+      eff_spec_m = auto_rows;
+      popts.spec_window_m = auto_rows;
+      splan = axd::plan::build_split_plan(model_spec, hw, popts);
+    }
+  }
   const std::string plan_txt = axd::plan::format_split_plan(model_spec, splan);
   std::fwrite(plan_txt.data(), 1, plan_txt.size(), stdout);
 
@@ -4852,7 +4904,7 @@ int cmd_bench_serve(int argc, char** argv) {
     encoded_prompts.push_back(tok.encode(full_text));
   }
 
-  axd::spec::ContinuousBatchScheduler sched(*target_eng, nullptr, dflash_eng.get(), prefill_chunk);
+  axd::spec::ContinuousBatchScheduler sched(*target_eng, nullptr, dflash_eng.get(), prefill_chunk, 0, auto_rows);
 
   // Warmup pass (excluded from measurement)
   {

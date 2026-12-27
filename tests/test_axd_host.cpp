@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -6,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -115,6 +117,7 @@ void softmax_sample_probs_single_slot(const float* logits, int V, float temp,
 #include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_act_state.h"
+#include "spec/dflash_policy.h"
 #include "spec/json_grammar.h"
 #include "spec/prose.h"
 #include "spec/token_recycling.h"
@@ -2275,7 +2278,9 @@ void test_universal_rope_templates_and_think_parser() {
 
 void write_minimal_gguf(const std::filesystem::path& path,
                         const std::vector<std::pair<std::string, float>>& f32_kvs,
-                        const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>>& tensors) {
+                        const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>>& tensors,
+                        const std::string& arch = {},
+                        const std::vector<std::pair<std::string, uint32_t>>& u32_kvs = {}) {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   AXD_EXPECT(static_cast<bool>(out), "write_minimal_gguf opens temp file");
   auto w32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
@@ -2288,7 +2293,17 @@ void write_minimal_gguf(const std::filesystem::path& path,
   out.write("GGUF", 4);
   w32(3u);  // GGUF v3
   w64(static_cast<uint64_t>(tensors.size()));
-  w64(static_cast<uint64_t>(f32_kvs.size()));
+  w64(static_cast<uint64_t>(f32_kvs.size() + u32_kvs.size() + !arch.empty()));
+  if (!arch.empty()) {
+    wstr("general.architecture");
+    w32(static_cast<uint32_t>(vx::gguf::ValueType::STRING));
+    wstr(arch);
+  }
+  for (const auto& [k, v] : u32_kvs) {
+    wstr(k);
+    w32(static_cast<uint32_t>(vx::gguf::ValueType::U32));
+    w32(v);
+  }
   for (const auto& [k, v] : f32_kvs) {
     wstr(k);
     w32(static_cast<uint32_t>(vx::gguf::ValueType::F32));
@@ -2315,6 +2330,37 @@ void write_minimal_gguf(const std::filesystem::path& path,
     const uint64_t tpad = ((nbytes + 31ull) & ~31ull) - nbytes;
     for (uint64_t i = 0; i < tpad; ++i) out.put('\0');
   }
+}
+
+void test_muse_gguf_rope() {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("axd_muse_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+  std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>> tensors;
+  tensors.emplace_back("token_embd.weight", std::vector<uint64_t>{32, 32}, std::vector<float>(1024));
+  tensors.emplace_back("output_norm.weight", std::vector<uint64_t>{32}, std::vector<float>(32));
+  for (int l = 0; l < 4; ++l) {
+    const auto prefix = "blk." + std::to_string(l) + ".";
+    for (auto name : {"attn_norm", "ffn_norm"})
+      tensors.emplace_back(prefix + name + ".weight", std::vector<uint64_t>{32}, std::vector<float>(32));
+    for (auto name : {"attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"})
+      tensors.emplace_back(prefix + name + ".weight", std::vector<uint64_t>{32, 32}, std::vector<float>(1024));
+  }
+  auto load = [&](const std::string& arch, bool override_neox = false) {
+    std::vector<std::pair<std::string, uint32_t>> kvs = {
+        {arch + ".block_count", 4}, {arch + ".embedding_length", 32}, {arch + ".attention.head_count", 1}};
+    if (override_neox) kvs.emplace_back(arch + ".rope.is_neox", 1);
+    write_minimal_gguf(path, {{arch + ".rope.freq_base", 500000.f}, {arch + ".rope.freq_base_swa", 12345.f}},
+                       tensors, arch, kvs);
+    auto mf = vx::gguf::ModelFiles::open(path);
+    return axd::model::bind_dense_gguf(mf).spec;
+  };
+  const auto spec = load("muse-glimmer");
+  AXD_EXPECT(!spec.rope_neox, "community Muse uses adjacent RoPE pairs");
+  AXD_EXPECT(spec.layers[0].rope_base == 12345.f && spec.layers[0].rope_dim == 32, "Muse SWA frequency");
+  AXD_EXPECT(spec.layers[3].rope_dim == 0, "Muse global layers use NoPE despite scalar frequency");
+  AXD_EXPECT(load("muse-glimmer", true).rope_neox, "explicit RoPE layout takes precedence");
+  AXD_EXPECT(load("muse_glimmer").rope_neox, "native Muse retains split-half RoPE");
+  std::filesystem::remove(path);
 }
 
 void test_v070_commercial_features() {
@@ -4842,6 +4888,179 @@ void test_v101_codex_r3_lane1_fixes() {
 
 }  // namespace
 
+#if defined(AXD_HAVE_CUDA)
+static void test_ddtree_draft_depths() {
+  using namespace axd::spec;
+
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 1) == 1, "DDTree depth cap: window 1");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 2) == 1, "DDTree depth cap: window 2");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 3) == 2, "DDTree depth cap: window 3");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 8) == 7, "DDTree depth cap: window 8");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 15) == 14, "DDTree depth cap: window 15");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 16) == 0, "DDTree depth cap: window 16");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 17) == 0, "DDTree depth cap: window 17");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(16, 32) == 0, "DDTree depth cap: window 32");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(8, 4) == 3, "DDTree depth cap: block 8, window 4");
+  AXD_EXPECT(dflash2::ddtree_draft_depths(8, 8) == 0, "DDTree depth cap: block 8, window 8");
+  AXD_EXPECT(dflash2::volta_q4k_mmq(false), "Volta Q4_K MMQ enabled for FP16 KV");
+  const char* mmq_env = std::getenv("AXD_VOLTA_Q4K_MMQ_INT8");
+  AXD_EXPECT(dflash2::volta_q4k_mmq(true) == (mmq_env && std::string_view(mmq_env) == "1"),
+             "Volta Q4_K MMQ requires an explicit INT8 opt-in");
+  AXD_EXPECT(!dflash2::volta_q4k_prompt_tc(0), "Volta Q4_K prompt rows: zero is false");
+  AXD_EXPECT(dflash2::volta_q4k_prompt_tc(1), "Volta Q4_K prompt rows: one is true");
+  AXD_EXPECT(dflash2::volta_q4k_prompt_tc(128), "Volta Q4_K prompt rows: 128 is true");
+  AXD_EXPECT(!dflash2::volta_q4k_prompt_tc(129), "Volta Q4_K prompt rows: 129 is false");
+  AXD_EXPECT(!dflash2::volta_q4k_prompt_tc(4096), "Volta Q4_K prompt rows: 4096 is false");
+  AXD_EXPECT(dflash2::auto_slot_window(1, 1) == 1, "INT8 Q4_K auto rows: target only");
+  AXD_EXPECT(dflash2::auto_slot_window(1, 2) == 1, "INT8 Q4_K auto rows: target-only batch");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 0) == 8, "Volta Q4_K auto rows: active 0");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 1) == 8, "Volta Q4_K auto rows: active 1");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 2) == 4, "Volta Q4_K auto rows: active 2");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 3) == 2, "Volta Q4_K auto rows: active 3");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 4) == 2, "Volta Q4_K auto rows: active 4");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 5) == 1, "Volta Q4_K auto rows: active 5");
+  AXD_EXPECT(dflash2::auto_slot_window(dflash2::kVoltaQ4kAutoRows, 16) == 1, "Volta Q4_K auto rows: active 16");
+
+  auto full = std::make_unique<DFlashDdTreeCandidates>();
+  auto cut = std::make_unique<DFlashDdTreeCandidates>();
+  std::mt19937 rng(20261226);
+  std::uniform_int_distribution<int> random_id(0, 4095);
+  std::normal_distribution<float> unary_noise(0.0f, 2.0f);
+  std::normal_distribution<float> compat_noise(0.0f, 1.0f);
+  std::uniform_real_distribution<float> mass_dist(0.5f, 1.0f);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+
+  int deep_count = 0;
+  int branched_count = 0;
+  const int windows[] = {2, 3, 4, 6, 8, 12, 15, 16, 24, 32};
+
+  for (int round = 0; round < 200; ++round) {
+    full->depth = 15;
+    full->top_k = 16;
+    full->has_compat = 1;
+    const float first_bonus = round % 4 < 2 ? 14.0f : (round % 4 == 2 ? 3.0f : 0.0f);  // deep chains .. wide trees
+    for (int d = 0; d < full->depth; ++d) {
+      full->row_mass[d] = mass_dist(rng);
+      for (int c = 0; c < full->top_k; ++c) {
+        const int index = d * full->top_k + c;
+        full->cand_ids[index] = c * 4096 + random_id(rng);
+        float unary = unary_noise(rng);
+        if (c == 0) unary += first_bonus;
+        full->cand_unary[index] = unary;
+      }
+      for (int p = 0; p <= full->top_k; ++p) {
+        for (int c = 0; c < full->top_k; ++c) {
+          full->compat[((d * (full->top_k + 1) + p) * full->top_k) + c] = compat_noise(rng);
+        }
+      }
+    }
+
+    for (int w : windows) {
+      *cut = *full;
+      const int n = dflash2::ddtree_draft_depths(16, w);
+      if (n != 0) {
+        cut->depth = n;
+        for (int d = n; d < full->depth; ++d) {
+          for (int c = 0; c < full->top_k; ++c) {
+            cut->cand_ids[d * full->top_k + c] = -1;
+            cut->cand_unary[d * full->top_k + c] = nan;
+          }
+          cut->row_mass[d] = nan;
+          for (int p = 0; p <= full->top_k; ++p) {
+            for (int c = 0; c < full->top_k; ++c) {
+              cut->compat[((d * (full->top_k + 1) + p) * full->top_k) + c] = nan;
+            }
+          }
+        }
+      }
+
+      DFlashProposal df_prop;
+      df_prop.n_draft = 15;
+      DFlashTreeBuildInput input;
+      input.win_budget = w;
+      input.greedy = round % 2 == 0;
+      input.temperature = input.greedy ? 0.0f : 0.8f;
+      input.cur_tok = 7;
+      input.sel_top_k = 16;
+      input.ddtree = full.get();
+
+      axd::engine::TreeWindow full_tree;
+      std::vector<JsonGrammarState> full_states;
+      std::vector<int32_t> full_stoch;
+      int full_primary = 0;
+      int full_leaf = -1;
+      int full_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          full_tree, full_states, full_stoch, full_primary, full_leaf, full_step);
+
+      input.ddtree = cut.get();
+      df_prop.n_draft = n == 0 ? 15 : n;
+      axd::engine::TreeWindow cut_tree;
+      std::vector<JsonGrammarState> cut_states;
+      std::vector<int32_t> cut_stoch;
+      int cut_primary = 0;
+      int cut_leaf = -1;
+      int cut_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          cut_tree, cut_states, cut_stoch, cut_primary, cut_leaf, cut_step);
+
+      AXD_EXPECT(full_tree.tokens == cut_tree.tokens && full_tree.parent == cut_tree.parent &&
+                     full_stoch == cut_stoch && full_primary == cut_primary,
+                 "DDTree depth cap leaves the verification tree unchanged");
+      AXD_EXPECT(cut_tree.tokens.size() <= static_cast<size_t>(w),
+                 "DDTree verification tree respects the window budget");
+
+      if (w >= 8 && cut_primary == w - 1) ++deep_count;
+      for (size_t i = 1; i < cut_tree.parent.size(); ++i) {
+        if (cut_tree.parent[i] != static_cast<int32_t>(i - 1)) {
+          ++branched_count;
+          break;
+        }
+      }
+
+      input.win_budget = std::max(2, w - 3);
+      input.ddtree = full.get();
+      df_prop.n_draft = 15;
+      axd::engine::TreeWindow remaining_full_tree;
+      std::vector<JsonGrammarState> remaining_full_states;
+      std::vector<int32_t> remaining_full_stoch;
+      int remaining_full_primary = 0;
+      int remaining_full_leaf = -1;
+      int remaining_full_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          remaining_full_tree, remaining_full_states, remaining_full_stoch,
+          remaining_full_primary, remaining_full_leaf, remaining_full_step);
+
+      input.ddtree = cut.get();
+      df_prop.n_draft = n == 0 ? 15 : n;
+      axd::engine::TreeWindow remaining_cut_tree;
+      std::vector<JsonGrammarState> remaining_cut_states;
+      std::vector<int32_t> remaining_cut_stoch;
+      int remaining_cut_primary = 0;
+      int remaining_cut_leaf = -1;
+      int remaining_cut_step = -1;
+      build_dflash_verification_tree(
+          df_prop, input, [](int32_t) { return false; }, [](int rows) { return 10.0 + rows; },
+          remaining_cut_tree, remaining_cut_states, remaining_cut_stoch,
+          remaining_cut_primary, remaining_cut_leaf, remaining_cut_step);
+
+      AXD_EXPECT(remaining_full_tree.tokens == remaining_cut_tree.tokens &&
+                     remaining_full_tree.parent == remaining_cut_tree.parent &&
+                     remaining_full_stoch == remaining_cut_stoch &&
+                     remaining_full_primary == remaining_cut_primary,
+                 "DDTree depth cap leaves the remaining-token tree unchanged");
+    }
+  }
+
+  AXD_EXPECT(deep_count > 0, "DDTree test sees chains of the full window depth");
+  AXD_EXPECT(branched_count > 0, "DDTree test sees branched trees");
+  std::printf(" [PASS] DDTree draft depth cap (tree unchanged for windows 2..32)\n");
+}
+#endif
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("Running AmpereXceed-Dense Host Unit Tests...\n");
@@ -4862,6 +5081,7 @@ int main() {
     test_dense_multimodel_rope_and_presets();
     test_universal_ggml_kquant_dequant();
     test_universal_rope_templates_and_think_parser();
+    test_muse_gguf_rope();
     test_v070_commercial_features();
     test_v040_usability_suite();
     test_engram_adapter_vxeg_and_tree_gather();
@@ -4873,6 +5093,7 @@ int main() {
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
     test_v083_ddtree_pairwise_and_temp_unbiasedness();
+    test_ddtree_draft_depths();
 #endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[EXCEPTION] %s\n", e.what());
