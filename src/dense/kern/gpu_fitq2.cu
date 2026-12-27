@@ -18,6 +18,9 @@
 
 #include "core/error.h"
 #include "fitq/fitq2_codec.h"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_kernels.h"
+#endif
 
 namespace vx::dense_fitq2 {
 namespace {
@@ -3799,6 +3802,27 @@ void dispatch_packed_code(
   const bool tc_aligned = ((b_a8 & 31) == 0) && ((K & 31) == 0) &&
                           ((reinterpret_cast<uintptr_t>(x_i8) & 15u) == 0u) &&
                           (((Tr::kW & 3) != 0) || ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u));
+
+  // `sm_90a` Hopper WGMMA INT8 (`m64n64k32.s32.s8.s8` + TMA 2D + PDL) for `R >= 32`
+  // and HBM3 (3.35 TB/s) + PDL decode for `R == 1` when `rot_out <= 1`.
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (cc == 90 && !det_mode && b_a8 == 128 && (K & 127) == 0 && (N & 15) == 0 &&
+      segs.nseg == 1 && rot_out <= 1) {
+    if (R >= 32) {
+      if (vx::arch::hopper::hopper_launch_fitq2_prefill_wgmma(
+              CODE_U8, streams, s_row, unit, x_i8, x_scale, x_sum, x_wsum,
+              segs.y[0], R, N, K, segs.ldy[0], add_to_y, s)) {
+        return;
+      }
+    } else if (R == 1) {
+      if (vx::arch::hopper::hopper_launch_fitq2_decode_hbm3(
+              CODE_U8, streams, s_row, unit, x_i8, x_scale, x_sum, x_wsum,
+              segs.y[0], R, N, K, segs.ldy[0], add_to_y, s)) {
+        return;
+      }
+    }
+  }
+#endif
 
   // `sm_80+` Ampere/Ada/Blackwell INT8 Tensor Core (`BM=64, BN=128, BK=32`) for `R >= 9` (padded-M16 IMMA + fused inv_rot128!)
   if (cc >= 80 && !det_mode && tc_aligned && R >= 9) {

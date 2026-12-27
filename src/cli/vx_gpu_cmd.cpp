@@ -44,6 +44,9 @@
 #include "gpu/engine.h"
 #include "gpu/gpu_fitq2_moe.cuh"
 #include "gpu/qwen4_fitq2_engine.h"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_kernels.h"
+#endif
 #include "kern/registry.h"
 #include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
@@ -638,7 +641,12 @@ int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
 #endif
     const int f_fq2 = fitq2::gpu::run_fitq2_moe_synthetic_kcheck(dev);
     std::printf("fitq2_moe synthetic kernel check: %d failure(s)\n", f_fq2);
-    return (f_q == 0 && f_m5 == 0 && f_m5_col == 0 && f_g4 == 0 && f_hy4 == 0 && f_fq2 == 0) ? 0 : 2;
+    int f_hop = 0;
+#if defined(CX_ARCH_PACK_HOPPER)
+    f_hop = vx::arch::hopper::run_hopper_sm90_kcheck(dev);
+    std::printf("hopper sm_90a synthetic kernel check: %d failure(s)\n", f_hop);
+#endif
+    return (f_q == 0 && f_m5 == 0 && f_m5_col == 0 && f_g4 == 0 && f_hy4 == 0 && f_fq2 == 0 && f_hop == 0) ? 0 : 2;
   }
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);

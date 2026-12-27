@@ -4432,7 +4432,7 @@ __global__ void __launch_bounds__(128, 4) k_g4_flash_prefill_sm120(
     int slot, int pos0, int R, int n_head_q, int n_head_kv,
     float attn_scale, bool is_swa, int sliding_window, int kv_cap,
     float* __restrict__ attn_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if VX_ARCH_HAS_MMA_SM120_FP4
   static_assert(HD == 128 || HD == 256 || HD == 512, "HD must be 128, 256, or 512");
   constexpr int W_D = HD / 128;
   constexpr int W_M = 4 / W_D;
@@ -5591,7 +5591,7 @@ void launch_g4_attention(
       kv_mode == KvMode::F16 && contig_slot >= 0 && R >= 16) {
     const __half* k_f16 = static_cast<const __half*>(kv_k_pool);
     const __half* v_f16 = static_cast<const __half*>(kv_v_pool);
-    if (attn_cc >= 120) {
+    if (attn_cc >= 120 && vx::gpu::compiled_binary_has_sm120a_fp4(s)) {
       if (head_dim == 128) {
         const dim3 fgrid(static_cast<unsigned>(n_head_q), static_cast<unsigned>((R + 63) / 64));
         k_g4_flash_prefill_sm120<128><<<fgrid, 128, 0, s>>>(

@@ -13,6 +13,9 @@
 #include <vector>
 
 #include "arch/rank_route.h"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_kernels.h"
+#endif
 #include "core/ggml_types.h"
 #include "engine/hybrid_engine.h"
 #include "fitq/fitq_dense_model.h"
@@ -6623,6 +6626,9 @@ int run_gpu_kcheck(int device) {
 
   failures += axd::spec::run_dflash_svd_and_ddtree_kcheck(device);
   failures += vx::dense_fitq2::run_fitq2_synthetic_kcheck(device);
+#if defined(CX_ARCH_PACK_HOPPER)
+  failures += vx::arch::hopper::run_hopper_sm90_kcheck(device);
+#endif
 
   std::printf("================================================================================\n");
   std::printf(" kcheck summary: %d failure(s)\n", failures);
