@@ -7857,6 +7857,11 @@ int main(int argc, char** argv) {
         check(dsa_big.tile_rows == 128 && dsa_big.scores_bytes == (64ULL << 20) &&
                   dsa_big.topk_bytes == 1024ULL * 2048ULL * sizeof(int32_t),
               "PASS 58: mistral5_dsa_ws_shape caps scores_bytes at 64 MiB (tile_rows=128 at 128K ctx)");
+        check(vx::plan::mistral5_dsa_rows_for_stride(16, 1048576, 131072) == 128 &&
+                  vx::plan::mistral5_dsa_rows_for_stride(16, 1048576, 134656) == 112 &&
+                  vx::plan::mistral5_dsa_rows_for_stride(4, 4194304, 4194240) == 4 &&
+                  vx::plan::mistral5_dsa_rows_for_stride(16, 1048576, 0) == 16,
+              "PASS 58: mistral5_dsa_rows_for_stride fits 16-row tiles into the existing score buffer");
         const auto dsa_short = vx::plan::mistral5_dsa_ws_shape(2048, 1024, 2048);
         check(dsa_short.total_bytes() == 0ULL,
               "PASS 58: mistral5_dsa_ws_shape returns 0 bytes when max_context <= idx_topk");
@@ -8216,8 +8221,7 @@ int main(int argc, char** argv) {
         const auto sel_q4 = vx::serve::build_serve_selection({{"opt-in", "kv_q4"}});
         vx::plan::validate_mistral5_cli_opts({{"kv", "q4"}}, sel_q4);
         vx::plan::validate_mistral5_cli_opts({{"kv", "k32"}}, sel_def);
-        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"mmproj", "mm.gguf"}}, sel_def); },
-                      "PASS 59: validate_mistral5_cli_opts rejects active --mmproj");
+        vx::plan::validate_mistral5_cli_opts({{"mmproj", "mm.gguf"}}, sel_def);
         vx::plan::validate_mistral5_cli_opts(
             {{"lora", "off"}, {"lang-guard", "off"}, {"lang-profile", "none"}, {"ban-mask", "0"},
              {"ko-en-penalty", "0.0"}, {"kv", "f16"}, {"mmproj", "off"}},
@@ -8335,10 +8339,12 @@ int main(int argc, char** argv) {
                       "PASS 59: mistral5 --kv bogus is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "bogus"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 --mode bogus is rejected");
-        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mmproj", "mmproj-F16.gguf"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 rejects explicit --mmproj file cleanly");
+        const auto c_mmfile = vx::mistral5::parse_mistral5_config({{"mmproj", "mmproj-F16.gguf"}}, 4, 8192, 3, nullptr, false);
+        check(c_mmfile.max_requests == 4 && c_mmfile.vision_reserve_mb == 640,
+              "PASS 59: mistral5 accepts explicit --mmproj file and reserves vision VRAM");
         const auto c_mmoff = vx::mistral5::parse_mistral5_config({{"mmproj", "off"}}, 4, 8192, 3, nullptr, false);
-        check(c_mmoff.max_requests == 4, "PASS 59: mistral5 allows --mmproj off");
+        check(c_mmoff.max_requests == 4 && c_mmoff.vision_reserve_mb == 0,
+              "PASS 59: mistral5 allows --mmproj off without a vision reserve");
 
         const auto c_auto = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"kv", "auto"}}, 4, 8192, 3, &label, false);
         check(c_auto.draft_depth == 3 && c_auto.kv_mode == vx::KvMode::F16 && label == "default",
