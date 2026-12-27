@@ -14,6 +14,7 @@
 #include "core/error.h"
 #include "gpu/arch_policy.cuh"
 #include "gpu/cublas_loader.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/deq.cuh"
 #include "kern/kv_q4.cuh"
 #include "kern/kv_q8.cuh"
@@ -4420,9 +4421,10 @@ __global__ void __launch_bounds__(128) k_g4_flash_prefill_sm70(
 }
 
 // =================================================================================================
-// Blackwell sm_120a/sm_121a Full-Rate FP16 FlashPrefill (`HD in {128, 256, 512}`, KvMode::F16)
-//   - Uses FULL-RATE GeForce Blackwell `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` (2x rate!)
+// Consumer GeForce (sm_86/sm_89/sm_120a/sm_121a) Full-Rate FP16 FlashPrefill (`HD in {128, 256, 512}`, KvMode::F16)
+//   - Uses FULL-RATE `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` (2x rate on acc_f32_halved SKUs!)
 //     with safe 2^-3 Q pre-scale (prevents FP16 QK overflow) & per-tile FP32 O accumulation + cp.async.cg!
+//   - Compiled out on sm_70 & sm_90a so zero-stack ratchet remains strictly 0 B.
 // =================================================================================================
 template <int HD>
 __global__ void __launch_bounds__(128, 4) k_g4_flash_prefill_sm120(
@@ -4432,7 +4434,7 @@ __global__ void __launch_bounds__(128, 4) k_g4_flash_prefill_sm120(
     int slot, int pos0, int R, int n_head_q, int n_head_kv,
     float attn_scale, bool is_swa, int sliding_window, int kv_cap,
     float* __restrict__ attn_out) {
-#if VX_ARCH_HAS_MMA_SM120_FP4
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ == 890) || (__CUDA_ARCH__ >= 1200))
   static_assert(HD == 128 || HD == 256 || HD == 512, "HD must be 128, 256, or 512");
   constexpr int W_D = HD / 128;
   constexpr int W_M = 4 / W_D;
@@ -5586,12 +5588,16 @@ void launch_g4_attention(
     const int32_t* img_bidir_end_opt,
     int contig_slot, int contig_pos0) {
   if (R <= 0) return;
-  const int attn_cc = g4_device_cc();
+  const auto dinfo = vx::gpu::query_device_exec_info(-1, s);
+  const int attn_cc = dinfo.cc;
   if (!det_mode && !bidirectional_block && img_bidir_end_opt == nullptr &&
       kv_mode == KvMode::F16 && contig_slot >= 0 && R >= 16) {
     const __half* k_f16 = static_cast<const __half*>(kv_k_pool);
     const __half* v_f16 = static_cast<const __half*>(kv_v_pool);
-    if (attn_cc >= 120 && vx::gpu::compiled_binary_has_sm120a_fp4(s)) {
+    const bool use_fast_f16_prefill =
+        dinfo.acc_f32_halved &&
+        (attn_cc == 86 || attn_cc == 89 || attn_cc >= 120);
+    if (use_fast_f16_prefill) {
       if (head_dim == 128) {
         const dim3 fgrid(static_cast<unsigned>(n_head_q), static_cast<unsigned>((R + 63) / 64));
         k_g4_flash_prefill_sm120<128><<<fgrid, 128, 0, s>>>(

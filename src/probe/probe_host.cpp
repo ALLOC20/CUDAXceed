@@ -662,9 +662,17 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
     g.cc_major = attr(75);
     g.cc_minor = attr(76);
     g.sm_count = attr(16);
+    const int mclk_khz = attr(36);
+    const int bus_bits = attr(37);
+    const int l2_b = attr(38);
+    const int optin_b = attr(97);
+    g.mem_clock_khz = mclk_khz > 0 ? mclk_khz : 0;
+    g.mem_bus_width_bits = bus_bits > 0 ? bus_bits : 0;
+    g.l2_bytes = l2_b > 0 ? static_cast<size_t>(l2_b) : 0;
+    g.optin_smem_bytes = optin_b > 0 ? optin_b : 0;
     g.sm_clock_max_mhz = attr(13) / 1000;
     g.sm_clock_cur_mhz = g.sm_clock_max_mhz;
-    g.mem_clock_max_mhz = attr(36) / 1000;
+    g.mem_clock_max_mhz = mclk_khz / 1000;
     g.integrated = (attr(18) != 0);
 
     bool have_nvml_mem = false;
@@ -971,6 +979,11 @@ std::string to_json(const Result& r) {
     j.begin_object().key("index").value(g.index).key("name").value(g.name).key("uuid").value(g.uuid);
     j.key("pci").value(g.pci_bus_id).key("cc").value(std::to_string(g.cc_major) + "." + std::to_string(g.cc_minor));
     j.key("sm").value(g.sm_count).key("vram_total").value(g.vram_total).key("vram_free").value(g.vram_free);
+    j.key("l2_bytes").value(static_cast<uint64_t>(g.l2_bytes))
+        .key("optin_smem_bytes").value(g.optin_smem_bytes)
+        .key("mem_bus_width_bits").value(g.mem_bus_width_bits)
+        .key("mem_clock_khz").value(g.mem_clock_khz)
+        .key("acc_f32_halved").value(g.acc_f32_halved);
     j.key("sm_clock_max_mhz").value(g.sm_clock_max_mhz).key("sm_clock_cur_mhz").value(g.sm_clock_cur_mhz)
         .key("mem_clock_max_mhz").value(g.mem_clock_max_mhz);
     j.key("pcie_gen").value(g.pcie_gen).key("pcie_width").value(g.pcie_width);
@@ -1439,6 +1452,11 @@ bool from_json(std::string_view json, Result& out) {
       g.sm_count = gv.get_int("sm", 0);
       g.vram_total = gv.get_u64("vram_total", 0);
       g.vram_free = gv.get_u64("vram_free", 0);
+      g.l2_bytes = static_cast<size_t>(gv.get_u64("l2_bytes", 0));
+      g.optin_smem_bytes = gv.get_int("optin_smem_bytes", 0);
+      g.mem_bus_width_bits = gv.get_int("mem_bus_width_bits", 0);
+      g.mem_clock_khz = gv.get_int("mem_clock_khz", 0);
+      g.acc_f32_halved = gv.get_bool("acc_f32_halved", false);
       g.sm_clock_max_mhz = gv.get_int("sm_clock_max_mhz", 0);
       g.sm_clock_cur_mhz = gv.get_int("sm_clock_cur_mhz", g.sm_clock_max_mhz);
       g.mem_clock_max_mhz = gv.get_int("mem_clock_max_mhz", 0);

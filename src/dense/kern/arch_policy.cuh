@@ -54,6 +54,7 @@
 //      (`mean TF KL <= 0.001` + greedy match on the 4 check prompts for `Precision::Exact`, or be explicitly graded
 //      under `Precision::Lossy`).
 
+#include <cstddef>
 #include <cstdint>
 #if defined(__CUDACC__)
 #include <cuda_fp16.h>
@@ -119,26 +120,26 @@ struct ArchTraits {
 __host__ __device__ constexpr ArchTraits arch_traits_for(int cc_code) {
   const int cc = cc_code / 10;
   if (cc_code >= 1200) {
-    // Blackwell GeForce / Workstation (sm_120 / sm_120a: RTX 5050 ~ 5090, RTX PRO 6000 Blackwell): 99KB opt-in smem/SM
+    // Blackwell GeForce / Workstation (sm_120 / sm_120a: RTX 5050 ~ 5090, RTX PRO 6000 Blackwell): 99 KiB opt-in smem/SM
     return {cc_code, 101376, 49152, 3, false, true, true, true, false, true, false, true, true, true, true, true, cc, 16};
   } else if (cc_code >= 1000) {
-    // Blackwell Datacenter (sm_100: B100 / B200 / GB200): 228KB smem/SM, full datacenter FP16/BF16/FP8/FP4 TC + TMA
-    return {cc_code, 233472, 114688, 3, false, true, true, true, false, true, false, true, false, true, true, true, cc, 16};
+    // Blackwell Datacenter (sm_100a / sm_103a: B100 / B200 / B300 Ultra / GB200): 227 KiB opt-in smem/SM
+    return {cc_code, 232448, 114688, 3, false, true, true, true, false, true, false, true, false, true, true, true, cc, 16};
   } else if (cc_code >= 900) {
-    // Hopper Datacenter (sm_90 / sm_90a: H100 / H200 / GH200): 228KB smem/SM, full datacenter FP16/BF16/FP8 TC + TMA
-    return {cc_code, 233472, 114688, 3, false, true, true, true, false, true, false, true, false, true, true, false, cc, 16};
+    // Hopper Datacenter (sm_90 / sm_90a: H100 / H200 / GH200): 227 KiB opt-in smem/SM
+    return {cc_code, 232448, 114688, 3, false, true, true, true, false, true, false, true, false, true, true, false, cc, 16};
   } else if (cc_code >= 890) {
-    // Ada Lovelace (sm_89: RTX 4060 ~ 4090, L40S, RTX 6000 Ada): 100KB smem/SM, 2-stage cp.async, FP8 e4m3 + INT8/FP16 TC
-    return {cc_code, 102400, 49152, 2, false, true, true, true, false, true, false, true, true, true, false, false, cc, 16};
+    // Ada Lovelace (sm_89: RTX 4060 ~ 4090, L40S, RTX 6000 Ada): 99 KiB opt-in smem/SM, 2-stage cp.async, FP8 e4m3 + INT8/FP16 TC
+    return {cc_code, 101376, 49152, 2, false, true, true, true, false, true, false, true, true, true, false, false, cc, 16};
   } else if (cc_code == 870) {
-    // Ampere Jetson Orin (sm_87: GA10B AGX Orin): 164KB smem/SM, 3-stage cp.async, full-rate INT8/FP16 TC
-    return {cc_code, 167936, 81920, 3, false, true, true, true, false, true, false, true, true, false, false, false, cc, 16};
+    // Ampere Jetson Orin (sm_87: GA10B AGX Orin): 163 KiB opt-in smem/SM, 3-stage cp.async, full-rate INT8/FP16 TC
+    return {cc_code, 166912, 81920, 3, false, true, true, true, false, true, false, true, true, false, false, false, cc, 16};
   } else if (cc_code >= 860) {
-    // Ampere Consumer / Workstation (sm_86: RTX 3060 ~ 3090, RTX A6000): 100KB smem/SM, 2-stage cp.async, full-rate INT8 TC
-    return {cc_code, 102400, 49152, 2, false, true, true, true, false, true, false, true, true, false, false, false, cc, 16};
+    // Ampere Consumer / Workstation (sm_86: RTX 3060 ~ 3090, RTX A6000): 99 KiB opt-in smem/SM, 2-stage cp.async, full-rate INT8 TC
+    return {cc_code, 101376, 49152, 2, false, true, true, true, false, true, false, true, true, false, false, false, cc, 16};
   } else if (cc_code >= 800) {
-    // Ampere Datacenter (sm_80: A100 40GB/80GB, CMP 170HX 64GB): 164KB smem/SM, 3-stage cp.async, full-rate FP16/BF16/INT8 TC
-    return {cc_code, 167936, 81920, 3, false, true, true, true, false, true, false, true, false, false, false, false, cc, 16};
+    // Ampere Datacenter (sm_80: A100 40GB/80GB, CMP 170HX 64GB): 163 KiB opt-in smem/SM, 3-stage cp.async, full-rate FP16/BF16/INT8 TC
+    return {cc_code, 166912, 81920, 3, false, true, true, true, false, true, false, true, false, false, false, false, cc, 16};
   } else if (cc_code >= 750) {
     // Turing (sm_75: Tesla T4 16GB, RTX 2080 Ti): 64KB smem/SM (<=32KB CTA for >=2 CTAs/SM), ldmatrix (LDSM) + m16n8k8/m8n8k16 TC
     return {cc_code, 65536, 32768, 0, false, true, false, true, false, false, true, false, true, false, false, false, cc, 8};
@@ -163,6 +164,36 @@ __device__ __forceinline__ constexpr ArchTraits device_arch_traits() {
 // so small GPUs do not starve main-stream HBM kernels on non-tier RAM-only S3.
 inline constexpr int recommended_pull_ctas(int sm_count) {
   return sm_count <= 0 ? 8 : (sm_count / 8 < 2 ? 2 : (sm_count / 8 > 8 ? 8 : sm_count / 8));
+}
+
+// L2-aware 2D CTA swizzle group_m sized across 24..128 MiB L2 SKUs:
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int recommended_gemm_group_m(size_t l2_bytes) {
+  const size_t l2_mib = l2_bytes / (1024ull * 1024ull);
+  if (l2_mib >= 72ull) return 8;
+  if (l2_mib >= 40ull) return 6;
+  return 4;
+}
+
+inline constexpr uint8_t kMxfp8UnitScaleByte = 0x7Fu;
+inline constexpr uint32_t kMxfp8UnitScaleUe8m0 = 0x7F7F7F7Fu;
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr float decode_ue8m0_scale_byte(uint8_t u) {
+  if (u == 0xFFu) return 0.0f;
+  const int exp = static_cast<int>(u) - 127;
+  if (exp == 0) return 1.0f;
+  float v = 1.0f;
+  if (exp > 0) {
+    for (int i = 0; i < exp; ++i) v *= 2.0f;
+  } else {
+    for (int i = 0; i < -exp; ++i) v *= 0.5f;
+  }
+  return v;
 }
 
 #if defined(__CUDACC__)
@@ -571,11 +602,12 @@ __device__ __forceinline__ void mma_m16n8k32_f16_e4m3(
 #endif
 }
 
-// Blackwell architecture-accelerated FP4 feature guards (sm_100a, sm_120a, sm_121a):
-// - VX_ARCH_HAS_HW_FP4_CVT: hardware cvt.rn.f16x2.e2m1x2 & cvt.rn.satfinite.e2m1x2.f32 on sm_100a, sm_120a, sm_121a.
+// Blackwell architecture-accelerated FP4 feature guards (sm_100a, sm_103a, sm_120a, sm_121a):
+// - VX_ARCH_HAS_HW_FP4_CVT: hardware cvt.rn.f16x2.e2m1x2 & cvt.rn.satfinite.e2m1x2.f32 on sm_100a, sm_103a, sm_120a, sm_121a.
 // - VX_ARCH_HAS_MMA_SM120_FP4: warp-level mma.sync...kind::f8f6f4 / kind::mxf4nvf4.block_scale on sm_120a & sm_121a.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && ( \
     defined(__CUDA_ARCH_FEAT_SM100_ALL) || \
+    defined(__CUDA_ARCH_FEAT_SM103_ALL) || \
     defined(__CUDA_ARCH_FEAT_SM120_ALL) || \
     defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
     (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && ( \
@@ -743,6 +775,24 @@ __device__ __forceinline__ void mma_m16n8k32_mxfp8_ue8m0(
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb) {
   mma_m16n8k32_mxfp8_ue8m0_sel<0>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+}
+
+// Blackwell sm_120a GeForce Law 1 full-rate unit-scale MXFP8 MMA (2.00x over plain FP8->FP32 MMA!).
+__device__ __forceinline__ void mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if VX_ARCH_HAS_MMA_SM120_FP4
+  mma_m16n8k32_mxfp8_ue8m0_sel<0>(
+      d0, d1, d2, d3, a0, a1, a2, a3, b0, b1,
+      kMxfp8UnitScaleUe8m0, kMxfp8UnitScaleUe8m0);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  mma_m16n8k32_f32_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1;
+#endif
 }
 
 // Hardware 2x FP32 -> packed FP8 E4M3x2 (`lo` -> low byte [7:0], `hi` -> high byte [15:8]; 1-cycle HW PTX on sm_89+).

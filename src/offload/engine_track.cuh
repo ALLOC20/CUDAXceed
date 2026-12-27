@@ -2195,7 +2195,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     }
     const double est_unprobed_hbm = plan::estimate_unprobed_hbm_gbs(
         prop.major, prop.minor, total_vram, mem_clk_khz > 0 ? mem_clk_khz / 1000 : 0,
-        prop.integrated != 0);
+        prop.integrated != 0, prop.memoryBusWidth, mem_clk_khz);
     const double bw_hbm_peak = (mem_clk_khz > 0 && prop.memoryBusWidth > 0)
         ? (2.0 * static_cast<double>(mem_clk_khz) * (static_cast<double>(prop.memoryBusWidth) / 8.0) / 1e6)
         : (est_unprobed_hbm / 0.88);

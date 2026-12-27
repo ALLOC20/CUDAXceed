@@ -2081,6 +2081,8 @@ class GpuBackend final : public Backend {
       std::string best_driver_model;
       int best_link_score = -1;
       int best_mem_clk_mhz = 0;
+      int best_bus_width_bits = 0;
+      int best_mem_clk_khz = 0;
       for (const auto& g : pr_fb.gpus) {
         if (!g.error.empty()) continue;
         kern::CardKey ck;
@@ -2092,6 +2094,8 @@ class GpuBackend final : public Backend {
           best_driver_model = g.driver_model;
           best_link_score = link_score;
           best_mem_clk_mhz = g.mem_clock_max_mhz;
+          best_bus_width_bits = g.mem_bus_width_bits;
+          best_mem_clk_khz = g.mem_clock_khz;
           best_dev = g.index;
           c.card.name = g.name;
           c.card.vram = g.vram_total;
@@ -2122,7 +2126,8 @@ class GpuBackend final : public Backend {
       }
       if (c.cached_hbm_gbs <= 0.0 && c.card.vram > 0) {
         c.cached_hbm_gbs = plan::estimate_unprobed_hbm_gbs(c.card.cc_major, c.card.cc_minor, c.card.vram,
-                                                           best_mem_clk_mhz, c.card_integrated);
+                                                           best_mem_clk_mhz, c.card_integrated,
+                                                           best_bus_width_bits, best_mem_clk_khz);
       }
       c.card.hbm_gbs = c.cached_hbm_gbs;
       if (fb_tier_vram > 0 && plan::is_small_vram_card(fb_tier_vram)) {

@@ -41,7 +41,7 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
   const bool is_ampere_sm = (cc == 80 || cc == 86 || cc == 87);
   const bool is_ada_sm = (cc == 89);
   const bool is_hopper_sm = (cc == 90);
-  const bool is_blackwell_sm = (cc == 100 || cc == 120 || cc == 121);
+  const bool is_blackwell_sm = (cc == 100 || cc == 103 || cc == 120 || cc == 121);
   const bool is_blackwell_sm12x = (cc == 120 || cc == 121);
 
   const bool has_volta = is_volta_sm && is_pack_compiled("volta");
@@ -77,7 +77,7 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
       }
       if (has_blackwell) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
-                "Blackwell sm_100a/120a/121a 5th-gen NVFP4 (mxf4nvf4) & NVFP4+VTQ specialized"};
+                "Blackwell sm_100a/103a/120a/121a 5th-gen NVFP4 (mxf4nvf4) & NVFP4+VTQ specialized"};
       }
       return {ExecutionTier::PortableCompat, "portable_compat",
               "Portable CUDA Dense execution (SM-specific specialization pending)"};
@@ -202,7 +202,7 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
 #else
       if (has_blackwell_sm12x || has_blackwell) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
-                "Blackwell sm_100a/120a/121a native MXFP8/VTQ/FITQ Hybrid Gated-MLA + LatentMoE + DFly2.1"};
+                "Blackwell sm_100a/103a/120a/121a native MXFP8/VTQ/FITQ Hybrid Gated-MLA + LatentMoE + DFly2.1"};
       }
       if (has_hopper) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",

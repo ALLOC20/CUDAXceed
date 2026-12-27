@@ -16,6 +16,11 @@ struct GpuInfo {
   std::string name, uuid, pci_bus_id;
   int cc_major = 0, cc_minor = 0, sm_count = 0;
   uint64_t vram_total = 0, vram_free = 0;
+  size_t l2_bytes = 0;
+  int optin_smem_bytes = 0;
+  int mem_bus_width_bits = 0;
+  int mem_clock_khz = 0;
+  bool acc_f32_halved = false;
   int sm_clock_max_mhz = 0, mem_clock_max_mhz = 0;
   int sm_clock_cur_mhz = 0;
   int pcie_gen = 0, pcie_width = 0, pcie_gen_max = 0, pcie_width_max = 0;
