@@ -4992,6 +4992,9 @@ bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t
     return try_launch_bf16_f16<false>(a, s, D, pref_f16_acc);
   }
   if (type != static_cast<uint32_t>(vx::GgmlType::Q8_0)) return false;
+  // On Hopper sm_90 with cuBLAS available and large prefill (n_tok >= 256 && M >= 256),
+  // route Q8_0 to FP16 dequant + Hopper cuBLAS WGMMA rather than Ampere 128x128 HMMA.
+  if (cc == 90 && cublas_available && a.n_tok >= 256 && a.M >= 256) return false;
 
   const uint8_t* w_base = reinterpret_cast<const uint8_t*>(a.w) + a.w_off;
   if ((reinterpret_cast<uintptr_t>(w_base) & 1u) != 0 || (a.row_bytes & 1) != 0) return false;

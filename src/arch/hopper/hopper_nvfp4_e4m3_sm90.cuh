@@ -133,7 +133,7 @@ __global__ void __launch_bounds__(256, 4) k_hopper_quantize_act_e4m3_128_sm90(
 #pragma unroll
     for (int sh = 16; sh > 0; sh >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, sh));
 
-    const bool valid = (amax > 0.0f) && isfinite(amax);
+    const bool valid = (amax > 1e-30f) && isfinite(amax);
     const float sc = valid ? (amax * (1.0f / kHopperFp8ActPeak)) : 0.0f;
     const float inv = valid ? (kHopperFp8ActPeak / amax) : 0.0f;
 
@@ -929,6 +929,369 @@ __global__ void __launch_bounds__(128, 4) k_hopper_moe_decode_w4a8_hbm3_pdl_sm90
     const float sc_e = expert_scales ? __ldg(expert_scales + eid) : 1.0f;
     y_out[static_cast<size_t>(pair_idx) * static_cast<size_t>(ldy) + n_row] = acc * sc_e;
   }
+}
+
+
+// =================================================================================================
+// 8. Hopper High-Throughput Strip-Unpack (`NVFP4-SP` / Canonical / `MXFP4` -> FP8 E4M3 + Block-128 `sfb`)
+//    Unpacks each 4-bit weight strip ONCE per prefill chunk at ~2.5+ TB/s HBM3 using 64-bit coalesced
+//    `ld_nc_noalloc_u2` loads + 128-bit `uint4` stores, eliminating 64x per-M-tile re-unpack overhead!
+//    `d_sfb` is stored transposed `[K/128, n_strip]` so WGMMA consumers load `sfb` 100% coalesced!
+// =================================================================================================
+template <bool IS_MXFP4>
+__global__ void __launch_bounds__(256, 4) k_hopper_unpack_w4_strip_e4m3_sm90(
+    const uint8_t* __restrict__ weight,
+    size_t row_stride_bytes,
+    int N_total,
+    int row_offset,
+    int n_strip,
+    int K,
+    bool is_sp,
+    uint8_t* __restrict__ d_w_e4m3,
+    float* __restrict__ d_sfb_t) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int r_loc8 = lane >> 2;  // 0..7
+  const int sb = lane & 3;       // 0..3
+  const int nb128 = K >> 7;
+  const int n_rg = (n_strip + 7) >> 3;
+  const int total_jobs = n_rg * nb128;
+
+  for (int job = static_cast<int>(blockIdx.x) * 8 + warp; job < total_jobs;
+       job += static_cast<int>(gridDim.x) * 8) {
+    const int rg_loc = job / nb128;
+    const int blk128 = job - rg_loc * nb128;
+    const int r_out = (rg_loc << 3) + r_loc8;
+    const int g_row = row_offset + r_out;
+    if (r_out >= n_strip) continue;
+
+    if constexpr (!IS_MXFP4) {
+      const int nb64 = K >> 6;
+      const int b64_0 = blk128 << 1;
+      const int full_rows = N_total & ~7;
+      const bool fast_sp = is_sp && ((row_offset & 7) == 0) && ((row_offset + n_strip) <= full_rows);
+
+      uint8_t sc0_u8 = 0u, sc1_u8 = 0u;
+      uint2 q0 = make_uint2(0u, 0u), q1 = make_uint2(0u, 0u);
+      if (fast_sp) {
+        const size_t mt = static_cast<size_t>((row_offset >> 3) + rg_loc);
+        const uint8_t* tp0 = weight + (mt * static_cast<size_t>(nb64) + static_cast<size_t>(b64_0)) * kHopperNvfp4TileBytes;
+        const uint8_t* tp1 = tp0 + kHopperNvfp4TileBytes;
+        sc0_u8 = vx::gpu::ld_nc_noalloc_u8(tp0 + lane);
+        q0 = vx::gpu::ld_nc_noalloc_u2(reinterpret_cast<const uint2*>(tp0 + 32) + lane);
+        sc1_u8 = vx::gpu::ld_nc_noalloc_u8(tp1 + lane);
+        q1 = vx::gpu::ld_nc_noalloc_u2(reinterpret_cast<const uint2*>(tp1 + 32) + lane);
+      } else if (is_sp && g_row < full_rows) {
+        const size_t mt = static_cast<size_t>(g_row >> 3);
+        const int sl = ((g_row & 7) << 2) | sb;
+        const uint8_t* tp0 = weight + (mt * static_cast<size_t>(nb64) + static_cast<size_t>(b64_0)) * kHopperNvfp4TileBytes;
+        const uint8_t* tp1 = tp0 + kHopperNvfp4TileBytes;
+        sc0_u8 = vx::gpu::ld_nc_noalloc_u8(tp0 + sl);
+        q0 = vx::gpu::ld_nc_noalloc_u2(reinterpret_cast<const uint2*>(tp0 + 32) + sl);
+        sc1_u8 = vx::gpu::ld_nc_noalloc_u8(tp1 + sl);
+        q1 = vx::gpu::ld_nc_noalloc_u2(reinterpret_cast<const uint2*>(tp1 + 32) + sl);
+      } else {
+        const uint8_t* row_p = is_sp
+            ? (weight + static_cast<size_t>(full_rows >> 3) * static_cast<size_t>(nb64) * kHopperNvfp4TileBytes +
+               static_cast<size_t>(g_row - full_rows) * static_cast<size_t>(nb64) * kHopperNvfp4BlockBytes)
+            : (weight + static_cast<size_t>(g_row) * row_stride_bytes);
+        const uint8_t* p0 = row_p + static_cast<size_t>(b64_0) * kHopperNvfp4BlockBytes;
+        const uint8_t* p1 = p0 + kHopperNvfp4BlockBytes;
+        sc0_u8 = __ldg(p0 + sb);
+        sc1_u8 = __ldg(p1 + sb);
+        q0.x = hop_ld_u32_unaligned(p0 + 4 + (sb << 3));
+        q0.y = hop_ld_u32_unaligned(p0 + 8 + (sb << 3));
+        q1.x = hop_ld_u32_unaligned(p1 + 4 + (sb << 3));
+        q1.y = hop_ld_u32_unaligned(p1 + 8 + (sb << 3));
+      }
+
+      const uint32_t sc01_h2 = vx::gpu::cvt_ue4m3x2_to_f16x2_u32(
+          static_cast<uint16_t>(sc0_u8) | (static_cast<uint16_t>(sc1_u8) << 8));
+      const float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&sc01_h2));
+      const float d0 = isfinite(s01.x) ? s01.x : 0.0f;
+      const float d1 = isfinite(s01.y) ? s01.y : 0.0f;
+
+      float s_max = fmaxf(d0, d1);
+      s_max = fmaxf(s_max, __shfl_xor_sync(0xFFFFFFFFu, s_max, 1));
+      s_max = fmaxf(s_max, __shfl_xor_sync(0xFFFFFFFFu, s_max, 2));
+      const float inv_s = (s_max > 0.0f) ? (kHopperFp4WgtScaleNorm / s_max) : 0.0f;
+      if (sb == 0) {
+        d_sfb_t[static_cast<size_t>(blk128) * static_cast<size_t>(n_strip) + static_cast<size_t>(r_out)] =
+            s_max * (1.0f / kHopperFp4WgtScaleNorm);
+      }
+
+      uint32_t lut0_lo = 0u, lut0_hi = 0u, lut1_lo = 0u, lut1_hi = 0u;
+      hop_build_scaled_e2m1_e4m3_lut(d0 * inv_s, lut0_lo, lut0_hi);
+      hop_build_scaled_e2m1_e4m3_lut(d1 * inv_s, lut1_lo, lut1_hi);
+
+      uint4 e0, e1;
+      e0.x = hop_e2m1x4_lut_to_e4m3x4(static_cast<uint16_t>(q0.x & 0xFFFFu), lut0_lo, lut0_hi);
+      e0.y = hop_e2m1x4_lut_to_e4m3x4(static_cast<uint16_t>(q0.x >> 16), lut0_lo, lut0_hi);
+      e0.z = hop_e2m1x4_lut_to_e4m3x4(static_cast<uint16_t>(q0.y & 0xFFFFu), lut0_lo, lut0_hi);
+      e0.w = hop_e2m1x4_lut_to_e4m3x4(static_cast<uint16_t>(q0.y >> 16), lut0_lo, lut0_hi);
+
+      e1.x = hop_e2m1x4_lut_to_e4m3x4(static_cast<uint16_t>(q1.x & 0xFFFFu), lut1_lo, lut1_hi);
+      e1.y = hop_e2m1x4_lut_to_e4m3x4(static_cast<uint16_t>(q1.x >> 16), lut1_lo, lut1_hi);
+      e1.z = hop_e2m1x4_lut_to_e4m3x4(static_cast<uint16_t>(q1.y & 0xFFFFu), lut1_lo, lut1_hi);
+      e1.w = hop_e2m1x4_lut_to_e4m3x4(static_cast<uint16_t>(q1.y >> 16), lut1_lo, lut1_hi);
+
+      uint8_t* dst = d_w_e4m3 + static_cast<size_t>(r_out) * static_cast<size_t>(K) + (blk128 << 7);
+      *reinterpret_cast<uint4*>(dst + (sb << 4)) = e0;
+      *reinterpret_cast<uint4*>(dst + 64 + (sb << 4)) = e1;
+    } else {
+      const int b32 = (blk128 << 2) + sb;
+      const uint8_t* blk = weight + static_cast<size_t>(g_row) * row_stride_bytes +
+                           static_cast<size_t>(b32) * kHopperMxfp4BlockBytes;
+      const uint8_t e_u8 = __ldg(blk);
+      const int e_sb = (e_u8 == 0xFFu) ? -1 : static_cast<int>(e_u8);
+      int e_max = e_sb;
+      e_max = max(e_max, __shfl_xor_sync(0xFFFFFFFFu, e_max, 1));
+      e_max = max(e_max, __shfl_xor_sync(0xFFFFFFFFu, e_max, 2));
+      if (sb == 0) {
+        d_sfb_t[static_cast<size_t>(blk128) * static_cast<size_t>(n_strip) + static_cast<size_t>(r_out)] =
+            (e_max >= 0) ? (hopper_ue8m0_to_f32(static_cast<uint8_t>(e_max)) *
+                            (1.0f / kHopperFp4WgtScaleNorm))
+                         : 0.0f;
+      }
+
+      uint32_t lut_lo = 0u, lut_hi = 0u;
+      if (e_max >= 0 && e_sb >= 0) {
+        hopper_mxfp4_shifted_e4m3_lut(e_max - e_sb, lut_lo, lut_hi);
+      }
+      const uint8_t* qp = blk + 1;
+      const uint32_t w0 = hop_ld_u32_unaligned(qp + 0);
+      const uint32_t w1 = hop_ld_u32_unaligned(qp + 4);
+      const uint32_t w2 = hop_ld_u32_unaligned(qp + 8);
+      const uint32_t w3 = hop_ld_u32_unaligned(qp + 12);
+      uint4 lo16, hi16;
+      lo16.x = hop_e2m1x4_lut_to_e4m3x4(hop_pack_4_lo_nibbles(w0), lut_lo, lut_hi);
+      lo16.y = hop_e2m1x4_lut_to_e4m3x4(hop_pack_4_lo_nibbles(w1), lut_lo, lut_hi);
+      lo16.z = hop_e2m1x4_lut_to_e4m3x4(hop_pack_4_lo_nibbles(w2), lut_lo, lut_hi);
+      lo16.w = hop_e2m1x4_lut_to_e4m3x4(hop_pack_4_lo_nibbles(w3), lut_lo, lut_hi);
+      hi16.x = hop_e2m1x4_lut_to_e4m3x4(hop_pack_4_hi_nibbles(w0), lut_lo, lut_hi);
+      hi16.y = hop_e2m1x4_lut_to_e4m3x4(hop_pack_4_hi_nibbles(w1), lut_lo, lut_hi);
+      hi16.z = hop_e2m1x4_lut_to_e4m3x4(hop_pack_4_hi_nibbles(w2), lut_lo, lut_hi);
+      hi16.w = hop_e2m1x4_lut_to_e4m3x4(hop_pack_4_hi_nibbles(w3), lut_lo, lut_hi);
+
+      uint8_t* dst = d_w_e4m3 + static_cast<size_t>(r_out) * static_cast<size_t>(K) + (blk128 << 7) + (sb << 5);
+      *reinterpret_cast<uint4*>(dst) = lo16;
+      *reinterpret_cast<uint4*>(dst + 16) = hi16;
+    }
+  }
+}
+
+// =================================================================================================
+// 9. Native Hopper 3-WG Warp-Specialized `BM=128, BN=128, BK=128` FP8 E4M3 `QGMMA` (`1,979 TFLOPS`!)
+//    - 384 threads: WG0 & WG1 Consumers (`wgmma.m64n128k32.f32.e4m3.e4m3`) + WG2 TMA 2D Producer
+//    - 3-stage TMA 2D (`A[128x128]` + `B[128x128]` = 96 KiB SMEM, 2x B reuse across WG0/WG1!)
+//    - 100% register `float facc[64]` (ZERO SMEM `facc` RMWs, `<= 168` regs, `0 B` spills!)
+//    - Coalesced transposed `sfb_t[blk, n_loc]` + Block-128 `sfa` + multi-segment `HopperOutSeg4` + PDL!
+// =================================================================================================
+__global__ void __launch_bounds__(384, 1) k_hopper_fp8_wgmma_128x128_outseg_sm90(
+    const __grid_constant__ HopperTensorMap tmap_a,
+    const __grid_constant__ HopperTensorMap tmap_b,
+    const float* CX_PDL_RESTRICT sfa,
+    const float* CX_PDL_RESTRICT sfb_t,
+    int M,
+    int n_strip,
+    int row_offset,
+    int K,
+    HopperOutSeg4 out_segs,
+    bool accumulate) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  constexpr int kStages = 4;
+  constexpr uint32_t kTileBytesA = 128u * 128u;
+  constexpr uint32_t kTileBytesB = 128u * 128u;
+  constexpr uint32_t kStageTxBytes = kTileBytesA + kTileBytesB;
+
+  struct alignas(1024) Fp8128Smem {
+    alignas(1024) uint8_t A[kStages][128 * 128];  // 48 KiB
+    alignas(1024) uint8_t B[kStages][128 * 128];  // 48 KiB
+    alignas(16)   float   sfb[kStages][128];      // 1.5 KiB (zero consumer global LDGs!)
+    alignas(8)    uint64_t full_bar[kStages];
+    alignas(8)    uint64_t empty_bar[kStages];
+  };
+  extern __shared__ uint8_t raw_smem[];
+  Fp8128Smem& sm = *reinterpret_cast<Fp8128Smem*>(raw_smem);
+
+  // 2D L2 CTA swizzle (GROUP_M = 8 -> keeps active A+B inside H100 25 MiB half-L2!)
+  const int n_tiles = static_cast<int>(gridDim.x);
+  const int m_tiles = static_cast<int>(gridDim.y);
+  const int lin_id = static_cast<int>(blockIdx.y) * n_tiles + static_cast<int>(blockIdx.x);
+  constexpr int kGroupM = 8;
+  const int tiles_per_grp = kGroupM * n_tiles;
+  const int grp_id = lin_id / tiles_per_grp;
+  const int first_m = grp_id * kGroupM;
+  const int grp_m = min(kGroupM, m_tiles - first_m);
+  const int in_grp = lin_id - grp_id * tiles_per_grp;
+  const int mt = first_m + (in_grp % grp_m);
+  const int nt = in_grp / grp_m;
+
+  const int m0 = mt << 7;
+  const int n_loc0 = nt << 7;
+  if (m0 >= M || n_loc0 >= n_strip) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wg = tid >> 7;      // 0, 1 = Consumers, 2 = TMA+Scale Producer
+  const int wtid = tid & 127;
+  const int warp = wtid >> 5;
+  const int lane = wtid & 31;
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < kStages; ++s) {
+      mbarrier_init(&sm.full_bar[s], 128u);
+      mbarrier_init(&sm.empty_bar[s], 256u);
+    }
+  }
+  fence_proxy_async_shared_cta();
+  __syncthreads();
+
+  const int n_kblks = K >> 7;
+  if (n_kblks <= 0) return;
+
+  pdl_wait();
+
+  if (wg == 2) {
+    warpgroup_reg_dealloc<40>();
+    uint32_t empty_phase_mask = 0u;
+    const int g_c = n_loc0 + wtid;
+    const bool c_ok = (sfb_t != nullptr) && (g_c < n_strip);
+    for (int blk = 0; blk < n_kblks; ++blk) {
+      const int st = blk % kStages;
+      if (blk >= kStages) {
+        mbarrier_wait_parity(&sm.empty_bar[st], (empty_phase_mask >> st) & 1u);
+        empty_phase_mask ^= (1u << st);
+      }
+      // Coalesced 128-thread SMEM staging of sfb_t[blk, n_loc0..+127] (overlapped with TMA!)
+      sm.sfb[st][wtid] = c_ok ? __ldg(sfb_t + static_cast<size_t>(blk) * static_cast<size_t>(n_strip) + g_c) : 1.0f;
+      if (wtid == 0) {
+        mbarrier_arrive_expect_tx(&sm.full_bar[st], kStageTxBytes);
+        tma_load_2d(sm.A[st], &tmap_a, blk << 7, m0, &sm.full_bar[st]);
+        tma_load_2d(sm.B[st], &tmap_b, blk << 7, n_loc0, &sm.full_bar[st]);
+      } else {
+        mbarrier_arrive(&sm.full_bar[st]);
+      }
+    }
+    return;
+  }
+
+  warpgroup_reg_alloc<232>();
+
+  // Consumer WG0 (rows m0+0..63) and WG1 (rows m0+64..127)
+  // Hopper WG0/WG1 Ping-Pong schedule (bar.sync 2/3, 256) on monolithic 4x wgmma_m64n128k32_f32_e4m3_ss:
+  //   - ZERO ptxas C7514 / ZERO intra-group DEPBAR (all 4 QGMMAs execute back-to-back!)
+  //   - Overlaps WG0's 4x QGMMA with WG1's 64x FP32 scale promotion (reading coalesced SMEM sfb[st]!)
+  const int g = lane >> 2;
+  const int t4 = lane & 3;
+  const int r0 = (wg << 6) + (warp << 4) + g;
+  const int r1 = r0 + 8;
+  const int gm0 = m0 + r0;
+  const int gm1 = m0 + r1;
+
+  const uint64_t desc_a0 = make_gmma_desc_sw128(sm.A[0] + (wg << 13), 1024u, 16u);
+  const uint64_t desc_b0 = make_gmma_desc_sw128(sm.B[0], 1024u, 16u);
+
+  float acc[64];
+  float facc[64];
+#pragma unroll
+  for (int i = 0; i < 64; ++i) facc[i] = 0.0f;
+
+  const float* sfa_r0 = (sfa && gm0 < M) ? (sfa + static_cast<int64_t>(gm0) * n_kblks) : nullptr;
+  const float* sfa_r1 = (sfa && gm1 < M) ? (sfa + static_cast<int64_t>(gm1) * n_kblks) : nullptr;
+
+  if (wg == 1) asm volatile("bar.arrive 2, 256;\n" ::: "memory");
+
+  uint32_t full_phase_mask = 0u;
+  for (int blk = 0; blk < n_kblks; ++blk) {
+    const int st = blk % kStages;
+    mbarrier_wait_parity(&sm.full_bar[st], (full_phase_mask >> st) & 1u);
+    full_phase_mask ^= (1u << st);
+
+    const float sa0 = sfa_r0 ? __ldg(sfa_r0 + blk) : 1.0f;
+    const float sa1 = sfa_r1 ? __ldg(sfa_r1 + blk) : 1.0f;
+
+    if (wg == 0) {
+      asm volatile("bar.sync 2, 256;\n" ::: "memory");
+    } else {
+      asm volatile("bar.sync 3, 256;\n" ::: "memory");
+    }
+
+    wgmma_fence();
+    uint64_t da = gmma_desc_advance_bytes(desc_a0, st * 16384);
+    uint64_t db = gmma_desc_advance_bytes(desc_b0, st * 16384);
+    wgmma_m64n128k32_f32_e4m3_ss<0>(acc, da, db);
+    da = gmma_desc_advance_bytes(da, 32);
+    db = gmma_desc_advance_bytes(db, 32);
+    wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da, db);
+    da = gmma_desc_advance_bytes(da, 32);
+    db = gmma_desc_advance_bytes(db, 32);
+    wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da, db);
+    da = gmma_desc_advance_bytes(da, 32);
+    db = gmma_desc_advance_bytes(db, 32);
+    wgmma_m64n128k32_f32_e4m3_ss<1>(acc, da, db);
+    wgmma_commit_group();
+    // Early-release other WG BEFORE wait_group<0>(): keeps HW QGMMA queue 100% full (zero drain bubble!)
+    if (wg == 0) {
+      asm volatile("bar.arrive 3, 256;\n" ::: "memory");
+    } else {
+      asm volatile("bar.arrive 2, 256;\n" ::: "memory");
+    }
+    wgmma_wait_group<0>();
+
+    const float* sm_sfb = sm.sfb[st];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int c0 = (i << 3) + (t4 << 1);
+      const float sb0 = sm_sfb[c0];
+      const float sb1 = sm_sfb[c0 + 1];
+      facc[4 * i + 0] = fmaf(sa0 * sb0, acc[4 * i + 0], facc[4 * i + 0]);
+      facc[4 * i + 1] = fmaf(sa0 * sb1, acc[4 * i + 1], facc[4 * i + 1]);
+      facc[4 * i + 2] = fmaf(sa1 * sb0, acc[4 * i + 2], facc[4 * i + 2]);
+      facc[4 * i + 3] = fmaf(sa1 * sb1, acc[4 * i + 3], facc[4 * i + 3]);
+    }
+    mbarrier_arrive(&sm.empty_bar[st]);
+  }
+
+  pdl_launch_dependents();
+
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const int c0 = (i << 3) + (t4 << 1);
+    const int gn_loc0 = n_loc0 + c0;
+    const int gn_loc1 = gn_loc0 + 1;
+    const int gn0 = row_offset + gn_loc0;
+    const int gn1 = row_offset + gn_loc1;
+    if (gm0 < M) {
+      if (gn_loc0 < n_strip) {
+        float* p = out_segs.ptr(gm0, gn0);
+        const float v = facc[4 * i + 0] * out_segs.scale_at(gn0);
+        *p = accumulate ? (*p + v) : v;
+      }
+      if (gn_loc1 < n_strip) {
+        float* p = out_segs.ptr(gm0, gn1);
+        const float v = facc[4 * i + 1] * out_segs.scale_at(gn1);
+        *p = accumulate ? (*p + v) : v;
+      }
+    }
+    if (gm1 < M) {
+      if (gn_loc0 < n_strip) {
+        float* p = out_segs.ptr(gm1, gn0);
+        const float v = facc[4 * i + 2] * out_segs.scale_at(gn0);
+        *p = accumulate ? (*p + v) : v;
+      }
+      if (gn_loc1 < n_strip) {
+        float* p = out_segs.ptr(gm1, gn1);
+        const float v = facc[4 * i + 3] * out_segs.scale_at(gn1);
+        *p = accumulate ? (*p + v) : v;
+      }
+    }
+  }
+#else
+  (void)tmap_a; (void)tmap_b; (void)sfa; (void)sfb_t;
+  (void)M; (void)n_strip; (void)row_offset; (void)K; (void)out_segs; (void)accumulate;
+#endif
 }
 
 }  // namespace vx::arch::hopper

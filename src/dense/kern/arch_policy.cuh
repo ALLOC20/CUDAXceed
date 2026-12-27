@@ -663,7 +663,15 @@ __device__ __forceinline__ uint32_t cvt_e2m1x2_to_f16x2_u32(uint8_t packed_e2m1x
 // Exact 4x FP4 (packed in uint16_t) -> 2x packed __half2 (6.3x fewer ALU ops on Ada sm_89 via single 4-way PRMT!).
 __device__ __forceinline__ void cvt_e2m1x4_to_f16x4_u32x2(uint16_t packed_e2m1x4,
                                                            uint32_t& out_lo, uint32_t& out_hi) {
-#if !VX_ARCH_HAS_HW_FP4_CVT && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+#if !VX_ARCH_HAS_HW_FP4_CVT && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+  // Hopper sm_90: bit-exact direct E2M1 -> IEEE-754 FP16 via full-rate PRMT + fused post-shift LOP3 masks!
+  const uint32_t q = static_cast<uint32_t>(packed_e2m1x4);
+  const uint32_t hi4 = __byte_perm(0x3E3C3800u, 0x46444240u, q & 0x7777u);
+  const uint32_t m_lo = __byte_perm(0u, hi4, 0x5040u);
+  const uint32_t m_hi = __byte_perm(0u, hi4, 0x7060u);
+  out_lo = (m_lo | ((q << 12) & 0x00008000u)) | ((q << 24) & 0x80000000u);
+  out_hi = (m_hi | ((q <<  4) & 0x00008000u)) | ((q << 16) & 0x80000000u);
+#elif !VX_ARCH_HAS_HW_FP4_CVT && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   const uint32_t q = static_cast<uint32_t>(packed_e2m1x4);
   const uint32_t mag = __byte_perm(0x3C383000u, 0x4C484440u, q & 0x7777u);
   const uint32_t sgn = ((q & 0x0008u) << 4) | ((q & 0x0080u) << 8) |
@@ -912,7 +920,11 @@ __device__ __forceinline__ uint32_t cvt_ue4m3x2_to_f16x2_u32(uint16_t raw_pair) 
 
 // Streaming read-only loads (`ld.global.nc.L1::no_allocate` on sm_80+) for read-once weight streaming without L1 activation eviction.
 __device__ __forceinline__ uint8_t ld_nc_noalloc_u8(const uint8_t* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+  uint32_t v;
+  asm("ld.global.cs.u8 %0, [%1];" : "=r"(v) : "l"(p));
+  return static_cast<uint8_t>(v);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   uint32_t v;
   asm("ld.global.nc.L1::no_allocate.u8 %0, [%1];" : "=r"(v) : "l"(p));
   return static_cast<uint8_t>(v);
@@ -942,7 +954,11 @@ __device__ __forceinline__ uint32_t ld_nc_noalloc_u32(const uint32_t* p) {
 }
 
 __device__ __forceinline__ uint2 ld_nc_noalloc_u2(const uint2* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+  uint2 v;
+  asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  return v;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   uint2 v;
   asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
   return v;
@@ -952,7 +968,12 @@ __device__ __forceinline__ uint2 ld_nc_noalloc_u2(const uint2* p) {
 }
 
 __device__ __forceinline__ uint4 ld_nc_noalloc_u4(const uint4* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+  uint4 v;
+  asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  return v;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   uint4 v;
   asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));

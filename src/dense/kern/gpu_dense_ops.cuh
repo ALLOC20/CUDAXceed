@@ -30,6 +30,9 @@
 #include "multi/dcp_policy.h"
 #include "spec/paged_attn_policy.h"
 #include "spec/topk_lse_policy.h"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_kernels.h"
+#endif
 
 namespace axd::kern::gpu {
 
@@ -4149,8 +4152,8 @@ static __global__ void __launch_bounds__(128, 1) k_flash_prefill_m16n8k16_d512_s
 // 100% CUDA-Graph safe (`d_prefix_len_ptr`, `d_positions`, `d_kv_slots`, `d_tree_mask`, SWA ring wrap, INT8 & FP16 KV)!
 struct FlashSpecScratch {
   static constexpr int kMaxQ = 1024;
-  static constexpr int kMaxSplits = 16;
-  size_t max_elems = 0;                  // Total float capacity in d_part_o (8 MiB / 16 MiB on >=20GB GPUs)
+  static constexpr int kMaxSplits = 64;
+  size_t max_elems = 0;                  // Total float capacity in d_part_o
   size_t max_ml = 0;                     // Total (q_row * split) entries in d_part_m / d_part_l
   float* d_part_o = nullptr;             // [total_q_rows * n_splits * head_dim]
   float* d_part_m = nullptr;             // [total_q_rows * n_splits]
@@ -4163,14 +4166,21 @@ inline void get_flash_spec_caps(size_t& out_elems, size_t& out_ml) {
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) dev = 0;
   if (cached_big[dev] == 0) {
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.totalGlobalMem >= (20ull << 30)) {
-      cached_big[dev] = 2;
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+      if (prop.totalGlobalMem >= (40ull << 30)) {
+        cached_big[dev] = 4;
+      } else if (prop.totalGlobalMem >= (20ull << 30)) {
+        cached_big[dev] = 2;
+      } else {
+        cached_big[dev] = 1;
+      }
     } else {
+      (void)cudaGetLastError();
       cached_big[dev] = 1;
     }
   }
-  const size_t mult = (cached_big[dev] == 2) ? 2ull : 1ull;
-  out_ml = static_cast<size_t>(FlashSpecScratch::kMaxQ) * FlashSpecScratch::kMaxSplits * mult;
+  const size_t mult = static_cast<size_t>(cached_big[dev]);
+  out_ml = static_cast<size_t>(FlashSpecScratch::kMaxQ) * 16ull * mult;
   out_elems = out_ml * 128ull;
 }
 
@@ -4178,7 +4188,8 @@ inline int flash_spec_cap_splits(int total_q_rows, int head_dim, size_t max_elem
   if (total_q_rows <= 0 || head_dim <= 0) return 1;
   const size_t by_ml = max_ml / static_cast<size_t>(total_q_rows);
   const size_t by_el = max_elems / (static_cast<size_t>(total_q_rows) * static_cast<size_t>(head_dim));
-  const size_t cap = std::min<size_t>({static_cast<size_t>(FlashSpecScratch::kMaxSplits), by_ml, by_el});
+  const size_t dev_cap = (max_ml >= static_cast<size_t>(FlashSpecScratch::kMaxQ) * 64ull) ? 64ull : 16ull;
+  const size_t cap = std::min<size_t>({dev_cap, by_ml, by_el});
   return static_cast<int>(std::max<size_t>(1ull, cap));
 }
 
@@ -4220,7 +4231,7 @@ static __global__ void __launch_bounds__(256) k_flash_spec_combine_d128(
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int q_idx = static_cast<int>(blockIdx.x) * 8 + warp;
+  const int q_idx = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + warp;
   if (q_idx >= total_q_rows) return;
 
   const size_t ml_base = static_cast<size_t>(q_idx) * n_splits;
@@ -4263,7 +4274,7 @@ static __global__ void __launch_bounds__(256) k_flash_spec_combine_wide(
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int q_idx = static_cast<int>(blockIdx.x) * 8 + warp;
+  const int q_idx = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + warp;
   if (q_idx >= total_q_rows) return;
 
   const size_t ml_base = static_cast<size_t>(q_idx) * n_splits;
@@ -6972,6 +6983,8 @@ inline void launch_flash_attention(
     const int total_q = M * gqa;
     const dim3 grid(static_cast<unsigned>(n_head_kv),
                     static_cast<unsigned>((total_q + FlashPrefillWmmaSmem::kBQ - 1) / FlashPrefillWmmaSmem::kBQ));
+    // Note: On Hopper sm_90a, 2-CTA/SM mma.m16n8k16 (with full-rate FP32-acc via fast_f16==false)
+    // stays faster than 3-WG FA3 at 16K prefill due to higher CTA occupancy and lower barrier overhead.
     if (cached_cc_full >= 75 && head_dim == 128) {
       const unsigned n_qt = static_cast<unsigned>((total_q + 127) / 128);
       auto run_d128_sm86 = [&]<bool FAST_F16>() {

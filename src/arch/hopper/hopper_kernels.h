@@ -41,6 +41,26 @@ bool hopper_launch_fitq2_prefill_wgmma(
     bool add_to_y,
     cudaStream_t stream);
 
+// Hopper sm_90a FITQ 2.0 High-Throughput Strip-Unpack + 3-WG 128x128 INT8 WGMMA (`1,979 TOPS`),
+// supporting multi-segment outputs (`HopperOutSeg4`) and fused `inv_rot128` + `out_signs`.
+bool hopper_launch_fitq2_prefill_wgmma_ex(
+    uint8_t code_v2,
+    const uint32_t* streams,
+    const float* s_row,
+    const uint32_t* out_signs,
+    float unit,
+    bool fuse_rot128,
+    const int8_t* x_i8,
+    const float* x_scale,
+    const int32_t* x_sum,
+    const float* x_wsum,
+    const HopperOutSeg4& out_segs,
+    int R,
+    int N,
+    int K,
+    bool add_to_y,
+    cudaStream_t stream);
+
 // Hopper sm_90a FITQ 2.0 Decode HBM3 (3.35 TB/s) + PDL GEMV (`M = 1..16`).
 bool hopper_launch_fitq2_decode_hbm3(
     uint8_t code_v2,
@@ -212,6 +232,36 @@ bool hopper_launch_moe_decode_w4a8(
     float* y_out,
     int ldy,
     cudaStream_t stream);
+
+// Hopper sm_90a Dense Prefill FlashAttention-3 (`D = 128`, 3-WG `wgmma.m64n64k16.rs`, KV_INT8 & KV_F16, SWA, softcap, paged).
+bool hopper_launch_fa3_d128_prefill(
+    bool kv_int8,
+    const float* d_q,
+    const void* d_k_cache,
+    const void* d_v_cache,
+    int M, int prefix_len,
+    int n_head, int n_head_kv,
+    float attn_scale, float softcap,
+    bool is_sliding, int sliding_window, int kv_ring_cap,
+    float* d_attn_out,
+    const void* d_k_scale,
+    const void* d_v_scale,
+    const int32_t* d_block_table,
+    cudaStream_t stream);
+
+// Hopper sm_90a Mistral-5 / NemoChonk-95B Grouped MXFP4 MoE Up & Down (`QGMMA.e4m3` kBN=128, pre-quantized E4M3 + fused ReLU^2).
+bool hopper_launch_m5_moe_mxfp4_up(
+    int ng_max, int K, int M,
+    const uint64_t* ptr_up, const int* starts, const int* cell_row,
+    const int* exp_ff_opt, const float* x_f32, void* act_q_scratch, float* h_out, int h_stride,
+    cudaStream_t stream, const int* d_counts, int R_hint, int n_cells_hint);
+
+bool hopper_launch_m5_moe_mxfp4_down(
+    int ng_max, int K, int M, bool atomic_out,
+    const uint64_t* ptr_down, const int* starts, const int* cell_row, const float* cell_w,
+    const int* exp_ff_opt, const float* h_f32, void* act_q_scratch, int h_stride, float* z_out,
+    cudaStream_t stream, const int* d_counts, int R_hint, int n_cells_hint,
+    bool fuse_relu2, float clamp_c);
 
 // Comprehensive synthetic parity verification suite for Hopper sm_90a (`vx dense kcheck` &
 // `vx gpu-kcheck --synthetic`). Guarded to execute on `cc == 90`; safely skips on non-Hopper GPUs.

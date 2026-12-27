@@ -8395,7 +8395,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     }
   }
 #if defined(CX_ARCH_PACK_HOPPER)
-  if (!force_wmma_fp16 && current_device_cc() == 90) {
+  if (!force_wmma_fp16 && current_device_cc() == 90 && (!is_sp || M >= 65)) {
     vx::arch::hopper::HopperOutSeg4 hseg{};
     hseg.nseg = out_segs.nseg;
     for (int s = 0; s < 4; ++s) {
@@ -8487,10 +8487,12 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     float* d_ws = nullptr;
     unsigned int* d_cnt = nullptr;
     const int target_ctas_tc = (cc_maj >= 8)
-                                   ? ((sms >= 100) ? ((K >= 16384) ? (5 * sms) : (4 * sms))
-                                                   : ((K >= 16384) ? (8 * sms) : (6 * sms)))
+                                   ? ((current_device_cc() == 90)
+                                          ? ((K >= 16384) ? (6 * sms) : (5 * sms))
+                                          : ((sms >= 100) ? ((K >= 16384) ? (5 * sms) : (4 * sms))
+                                                          : ((K >= 16384) ? (8 * sms) : (6 * sms))))
                                    : (2 * sms);
-    const int max_s_tc = (sms >= 100) ? 8 : 16;
+    const int max_s_tc = (current_device_cc() == 90) ? 16 : ((sms >= 100) ? 8 : 16);
     if (nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
       const auto sc = get_volta_splitk_scratch(stream);
       if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_64 <= sc.max_tiles) {
@@ -8552,10 +8554,12 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
         }
 #endif
         int S1 = 1;
-        const int target_ctas_m1 = (sms >= 100)
-                                       ? ((K >= 16384) ? (4 * sms) : (3 * sms))
-                                       : ((K >= 16384) ? (6 * sms) : (4 * sms));
-        const int max_s_m1 = (sms >= 100) ? 8 : 8;
+        const int target_ctas_m1 = (current_device_cc() == 90)
+                                       ? ((K >= 16384) ? (6 * sms) : (5 * sms))
+                                       : ((sms >= 100)
+                                              ? ((K >= 16384) ? (4 * sms) : (3 * sms))
+                                              : ((K >= 16384) ? (6 * sms) : (4 * sms)));
+        const int max_s_m1 = (current_device_cc() == 90) ? 12 : 8;
         if (nb_split >= 2 && n_tiles_32 < target_ctas_m1) {
           const auto sc = get_volta_splitk_scratch(stream);
           if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_32 <= sc.max_tiles) {

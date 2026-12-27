@@ -202,7 +202,6 @@ __global__ void __launch_bounds__(256, 2) k_hopper_fp8_wgmma_gemm_sm90(
   struct alignas(1024) Fp8Smem {
     alignas(1024) uint8_t A[kStages][64 * 128];  // 32 KiB
     alignas(1024) uint8_t B[kStages][64 * 128];  // 32 KiB
-    alignas(16)   float facc[BLOCK_SCALE_128 ? 64 : 1][BLOCK_SCALE_128 ? 64 : 1];
     alignas(8)    uint64_t full_bar[kStages];
     alignas(8)    uint64_t empty_bar[kStages];
   };
@@ -218,12 +217,6 @@ __global__ void __launch_bounds__(256, 2) k_hopper_fp8_wgmma_gemm_sm90(
   const int wtid = tid & 127;
   const int warp = wtid >> 5;   // 0..3 within WG
   const int lane = wtid & 31;
-
-  if constexpr (BLOCK_SCALE_128) {
-    float4* fp4 = reinterpret_cast<float4*>(sm.facc);
-    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int i = tid; i < (64 * 64) / 4; i += 256) fp4[i] = z4;
-  }
 
   if (tid == 0) {
 #pragma unroll
@@ -269,6 +262,9 @@ __global__ void __launch_bounds__(256, 2) k_hopper_fp8_wgmma_gemm_sm90(
   const uint64_t desc_b0 = make_gmma_desc_sw128(sm.B[0], 1024u, 16u);
 
   float acc[32];
+  float facc[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i) facc[i] = 0.0f;
   uint32_t full_phase_mask = 0u;
 
   for (int blk = 0; blk < n_kblks; ++blk) {
@@ -279,8 +275,7 @@ __global__ void __launch_bounds__(256, 2) k_hopper_fp8_wgmma_gemm_sm90(
     wgmma_fence();
     uint64_t da = gmma_desc_advance_bytes(desc_a0, st * 8192);
     uint64_t db = gmma_desc_advance_bytes(desc_b0, st * 8192);
-    const int scale_d0 = BLOCK_SCALE_128 ? 0 : (blk != 0 ? 1 : 0);
-    wgmma_m64n64k32_f32_e4m3_ss_dyn(acc, da, db, scale_d0);
+    wgmma_m64n64k32_f32_e4m3_ss<0>(acc, da, db);
     da = gmma_desc_advance_bytes(da, 32);
     db = gmma_desc_advance_bytes(db, 32);
     wgmma_m64n64k32_f32_e4m3_ss<1>(acc, da, db);
@@ -296,23 +291,30 @@ __global__ void __launch_bounds__(256, 2) k_hopper_fp8_wgmma_gemm_sm90(
     // Release stage back to TMA producer immediately after WGMMA consumes SMEM.
     mbarrier_arrive(&sm.empty_bar[st]);
 
+    // Promote every K=128 (4x QGMMA) into true FP32 registers (eliminates Hopper 14-bit FP22 long-K drift!).
     if constexpr (BLOCK_SCALE_128) {
       const int gm0 = m0 + r0;
       const int gm1 = m0 + r1;
       const float sa0 = (sfa && gm0 < M) ? __ldg(sfa + static_cast<int64_t>(gm0) * n_kblks + blk) : 1.0f;
       const float sa1 = (sfa && gm1 < M) ? __ldg(sfa + static_cast<int64_t>(gm1) * n_kblks + blk) : 1.0f;
+      const int gn_base = n0 + (t4 << 1);
+      const float* sfb_p = sfb ? (sfb + static_cast<int64_t>(gn_base) * n_kblks + blk) : nullptr;
+      const int64_t sfb_s1 = static_cast<int64_t>(n_kblks);
+      const int64_t sfb_s8 = sfb_s1 << 3;
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const int c0 = (i << 3) + (t4 << 1);
-        const int gn0 = n0 + c0;
-        const int gn1 = gn0 + 1;
-        const float sb0 = (sfb && gn0 < N) ? __ldg(sfb + static_cast<int64_t>(gn0) * n_kblks + blk) : 1.0f;
-        const float sb1 = (sfb && gn1 < N) ? __ldg(sfb + static_cast<int64_t>(gn1) * n_kblks + blk) : 1.0f;
-        sm.facc[r0][c0 + 0] = fmaf(sa0 * sb0, acc[4 * i + 0], sm.facc[r0][c0 + 0]);
-        sm.facc[r0][c0 + 1] = fmaf(sa0 * sb1, acc[4 * i + 1], sm.facc[r0][c0 + 1]);
-        sm.facc[r1][c0 + 0] = fmaf(sa1 * sb0, acc[4 * i + 2], sm.facc[r1][c0 + 0]);
-        sm.facc[r1][c0 + 1] = fmaf(sa1 * sb1, acc[4 * i + 3], sm.facc[r1][c0 + 1]);
+        const int gn0 = gn_base + (i << 3);
+        const float sb0 = (sfb_p && gn0 < N) ? __ldg(sfb_p) : 1.0f;
+        const float sb1 = (sfb_p && (gn0 + 1) < N) ? __ldg(sfb_p + sfb_s1) : 1.0f;
+        facc[4 * i + 0] = fmaf(sa0 * sb0, acc[4 * i + 0], facc[4 * i + 0]);
+        facc[4 * i + 1] = fmaf(sa0 * sb1, acc[4 * i + 1], facc[4 * i + 1]);
+        facc[4 * i + 2] = fmaf(sa1 * sb0, acc[4 * i + 2], facc[4 * i + 2]);
+        facc[4 * i + 3] = fmaf(sa1 * sb1, acc[4 * i + 3], facc[4 * i + 3]);
+        if (sfb_p) sfb_p += sfb_s8;
       }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 32; ++i) facc[i] += acc[i];
     }
   }
 
@@ -325,17 +327,10 @@ __global__ void __launch_bounds__(256, 2) k_hopper_fp8_wgmma_gemm_sm90(
     const int c0 = (i << 3) + (t4 << 1);
     const int gn0 = n0 + c0;
     const int gn1 = gn0 + 1;
-    if constexpr (BLOCK_SCALE_128) {
-      if (gm0 < M && gn0 < N) c_out[static_cast<int64_t>(gm0) * ldc + gn0] = sm.facc[r0][c0 + 0] * scale_ab;
-      if (gm0 < M && gn1 < N) c_out[static_cast<int64_t>(gm0) * ldc + gn1] = sm.facc[r0][c0 + 1] * scale_ab;
-      if (gm1 < M && gn0 < N) c_out[static_cast<int64_t>(gm1) * ldc + gn0] = sm.facc[r1][c0 + 0] * scale_ab;
-      if (gm1 < M && gn1 < N) c_out[static_cast<int64_t>(gm1) * ldc + gn1] = sm.facc[r1][c0 + 1] * scale_ab;
-    } else {
-      if (gm0 < M && gn0 < N) c_out[static_cast<int64_t>(gm0) * ldc + gn0] = acc[4 * i + 0] * scale_ab;
-      if (gm0 < M && gn1 < N) c_out[static_cast<int64_t>(gm0) * ldc + gn1] = acc[4 * i + 1] * scale_ab;
-      if (gm1 < M && gn0 < N) c_out[static_cast<int64_t>(gm1) * ldc + gn0] = acc[4 * i + 2] * scale_ab;
-      if (gm1 < M && gn1 < N) c_out[static_cast<int64_t>(gm1) * ldc + gn1] = acc[4 * i + 3] * scale_ab;
-    }
+    if (gm0 < M && gn0 < N) c_out[static_cast<int64_t>(gm0) * ldc + gn0] = facc[4 * i + 0] * scale_ab;
+    if (gm0 < M && gn1 < N) c_out[static_cast<int64_t>(gm0) * ldc + gn1] = facc[4 * i + 1] * scale_ab;
+    if (gm1 < M && gn0 < N) c_out[static_cast<int64_t>(gm1) * ldc + gn0] = facc[4 * i + 2] * scale_ab;
+    if (gm1 < M && gn1 < N) c_out[static_cast<int64_t>(gm1) * ldc + gn1] = facc[4 * i + 3] * scale_ab;
   }
 #else
   (void)tmap_a; (void)tmap_b; (void)sfa; (void)sfb; (void)scale_ab;
@@ -1040,39 +1035,53 @@ __global__ void __launch_bounds__(256, 2) k_hopper_moe_grouped_fp8_wgmma_sm90(
     return;
   }
 
-  // Consumer WG0: runs FP8 WGMMA for Gate (and fused Up when FUSE_SWIGLU=true -> 64 accum regs, <=116 regs!).
+  // Consumer WG0: runs FP8 WGMMA for Gate (and fused Up when FUSE_SWIGLU=true) with K=128 FP32 promotion!
+  float acc_tmp[32];
   float acc_g[32];
   float acc_u[FUSE_SWIGLU ? 32 : 1];
-  if constexpr (!FUSE_SWIGLU) acc_u[0] = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) acc_g[i] = 0.0f;
+  if constexpr (FUSE_SWIGLU) {
+#pragma unroll
+    for (int i = 0; i < 32; ++i) acc_u[i] = 0.0f;
+  } else {
+    acc_u[0] = 0.0f;
+  }
 
   uint32_t full_phase_mask = 0u;
+  constexpr int kParts = FUSE_SWIGLU ? 2 : 1;
   for (int blk = 0; blk < n_kblks; ++blk) {
     const int st = blk % kStages;
     mbarrier_wait_parity(&sm.full_bar[st], (full_phase_mask >> st) & 1u);
     full_phase_mask ^= (1u << st);
 
-    wgmma_fence();
-    uint64_t dx = make_gmma_desc_sw128(sm.X[st], 1024u, 16u);
-    uint64_t dg = make_gmma_desc_sw128(sm.Wg[st], 1024u, 16u);
-    uint64_t du = 0ull;
-    if constexpr (FUSE_SWIGLU) {
-      du = make_gmma_desc_sw128(sm.Wu[st], 1024u, 16u);
-    }
-    const int scale_d0 = (blk != 0) ? 1 : 0;
-    wgmma_m64n64k32_f32_e4m3_ss_dyn(acc_g, dx, dg, scale_d0);
-    if constexpr (FUSE_SWIGLU) wgmma_m64n64k32_f32_e4m3_ss_dyn(acc_u, dx, du, scale_d0);
+    const uint64_t dx0 = make_gmma_desc_sw128(sm.X[st], 1024u, 16u);
+    const uint64_t dg0 = make_gmma_desc_sw128(sm.Wg[st], 1024u, 16u);
+    uint64_t du0 = 0ull;
+    if constexpr (FUSE_SWIGLU) du0 = make_gmma_desc_sw128(sm.Wu[st], 1024u, 16u);
+
+#pragma unroll 1
+    for (int part = 0; part < kParts; ++part) {
+      wgmma_fence();
+      uint64_t dx = dx0;
+      uint64_t dw = (part == 0) ? dg0 : du0;
+      wgmma_m64n64k32_f32_e4m3_ss<0>(acc_tmp, dx, dw);
 #pragma unroll
-    for (int ks = 1; ks < 4; ++ks) {
-      dx = gmma_desc_advance_bytes(dx, 32);
-      dg = gmma_desc_advance_bytes(dg, 32);
-      wgmma_m64n64k32_f32_e4m3_ss<1>(acc_g, dx, dg);
-      if constexpr (FUSE_SWIGLU) {
-        du = gmma_desc_advance_bytes(du, 32);
-        wgmma_m64n64k32_f32_e4m3_ss<1>(acc_u, dx, du);
+      for (int ks = 1; ks < 4; ++ks) {
+        dx = gmma_desc_advance_bytes(dx, 32);
+        dw = gmma_desc_advance_bytes(dw, 32);
+        wgmma_m64n64k32_f32_e4m3_ss<1>(acc_tmp, dx, dw);
+      }
+      wgmma_commit_group();
+      wgmma_wait_group<0>();
+      if (part == 0) {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) acc_g[i] += acc_tmp[i];
+      } else if constexpr (FUSE_SWIGLU) {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) acc_u[i] += acc_tmp[i];
       }
     }
-    wgmma_commit_group();
-    wgmma_wait_group<0>();
     mbarrier_arrive(&sm.empty_bar[st]);
   }
 
