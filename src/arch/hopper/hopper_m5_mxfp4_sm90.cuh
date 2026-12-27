@@ -36,6 +36,22 @@ __device__ __forceinline__ uint32_t hop_ld_cs_u32(const uint32_t* p) {
   return v;
 }
 
+// Smooth tanh-clamped ReLU^2 matching vx::mistral5::fitq::clamped_relu2 (clamp_c <= 0 disables clamp).
+__device__ __forceinline__ float hop_m5_clamped_relu2(float x, float clamp_c) {
+  if (x <= 0.0f) return 0.0f;
+  if (clamp_c > 0.0f) {
+    float t;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x / clamp_c));
+#else
+    t = tanhf(x / clamp_c);
+#endif
+    const float y = clamp_c * t;
+    return y * y;
+  }
+  return x * x;
+}
+
 template <bool FUSE_RELU2>
 __global__ void __launch_bounds__(128) k_hopper_m5_quant_act_e4m3(
     const float* __restrict__ src_f32,
@@ -62,10 +78,10 @@ __global__ void __launch_bounds__(128) k_hopper_m5_quant_act_e4m3(
     fv = make_float4(__ldg(xp + 0), __ldg(xp + 1), __ldg(xp + 2), __ldg(xp + 3));
   }
   if constexpr (FUSE_RELU2) {
-    fv.x = fminf(fmaxf(fv.x, 0.0f), clamp_c); fv.x *= fv.x;
-    fv.y = fminf(fmaxf(fv.y, 0.0f), clamp_c); fv.y *= fv.y;
-    fv.z = fminf(fmaxf(fv.z, 0.0f), clamp_c); fv.z *= fv.z;
-    fv.w = fminf(fmaxf(fv.w, 0.0f), clamp_c); fv.w *= fv.w;
+    fv.x = hop_m5_clamped_relu2(fv.x, clamp_c);
+    fv.y = hop_m5_clamped_relu2(fv.y, clamp_c);
+    fv.z = hop_m5_clamped_relu2(fv.z, clamp_c);
+    fv.w = hop_m5_clamped_relu2(fv.w, clamp_c);
   }
   float amax = fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)), fmaxf(fabsf(fv.z), fabsf(fv.w)));
 #pragma unroll

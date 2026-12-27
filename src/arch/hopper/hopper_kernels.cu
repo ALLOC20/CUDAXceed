@@ -179,13 +179,19 @@ HopperStripBuf get_hopper_strip_scratch(int dev, cudaStream_t stream) {
   struct Slot {
     std::mutex mu;
     HopperStripBuf buf{};
+    bool owner_bound = false;
+    cudaStream_t owner_stream = nullptr;
   };
   static Slot slots[vx::gpu::kMaxDeviceContexts]{};
   auto& sl = slots[dev];
   std::lock_guard<std::mutex> lk(sl.mu);
-  if (sl.buf.ptr) return sl.buf;
+  if (sl.buf.ptr) {
+    // Exclusively bind the per-device strip scratch to one owning stream so concurrent streams
+    // (e.g., text compute_stream_ + vision --mmproj stream) never race on the shared buffer.
+    return (sl.owner_bound && sl.owner_stream == stream) ? sl.buf : HopperStripBuf{};
+  }
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (stream && (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone)) {
+  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
     (void)cudaGetLastError();
     return {};
   }
@@ -204,6 +210,8 @@ HopperStripBuf get_hopper_strip_scratch(int dev, cudaStream_t stream) {
   }
   sl.buf.ptr = p;
   sl.buf.bytes = want;
+  sl.owner_bound = true;
+  sl.owner_stream = stream;
   return sl.buf;
 }
 
@@ -1156,7 +1164,11 @@ bool hopper_launch_m5_moe_mxfp4_up(
   const auto& env = cached_hopper_env_config();
   const auto tel = query_hopper_telemetry(dev);
   if (!tel.is_hopper_exact()) return false;
-  if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_wgmma, true)) return false;
+  if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_wgmma, true) ||
+      !hopper_feature_enabled(env.enable_hopper_pack, env.enable_moe_grouped, true) ||
+      !hopper_feature_enabled(env.enable_hopper_pack, env.enable_w4a8_fp8, true)) {
+    return false;
+  }
 
   constexpr size_t kM5Smem = 2u * (8192u + 16384u) + 4096u;  // 52 KiB (BM=64, BN=128, 2 stages)
   static vx::gpu::PerDeviceOnce s_m5_up_smem;
@@ -1195,12 +1207,18 @@ bool hopper_launch_m5_moe_mxfp4_down(
       !ptr_down || !starts || !cell_row || !h_f32 || !act_q_scratch || !z_out) {
     return false;
   }
+  // Fail closed for ragged experts: per-expert widths may be 64-aligned rather than 128-aligned.
+  if (exp_ff_opt != nullptr) return false;
   if (R_hint <= 0 || R_hint < 32 || n_cells_hint <= 0) return false;
   const int dev = vx::gpu::current_device_ordinal();
   const auto& env = cached_hopper_env_config();
   const auto tel = query_hopper_telemetry(dev);
   if (!tel.is_hopper_exact()) return false;
-  if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_wgmma, true)) return false;
+  if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_wgmma, true) ||
+      !hopper_feature_enabled(env.enable_hopper_pack, env.enable_moe_grouped, true) ||
+      !hopper_feature_enabled(env.enable_hopper_pack, env.enable_w4a8_fp8, true)) {
+    return false;
+  }
 
   constexpr size_t kM5Smem = 2u * (8192u + 16384u) + 4096u;  // 52 KiB (BM=64, BN=128, 2 stages)
   static vx::gpu::PerDeviceOnce s_m5_dn_at_smem, s_m5_dn_na_smem;
@@ -2115,8 +2133,18 @@ int run_hopper_sm90_kcheck(int device) {
       h_pdn[g] = reinterpret_cast<uint64_t>(dev_wdn[g]);
     }
 
+    auto cpu_clamped_relu2 = [](double x, double c) -> double {
+      if (x <= 0.0) return 0.0;
+      if (c > 0.0) {
+        const double y = c * std::tanh(x / c);
+        return y * y;
+      }
+      return x * x;
+    };
+
     std::vector<double> ref_h(static_cast<size_t>(R) * FF, 0.0);
     std::vector<double> ref_z(static_cast<size_t>(R) * K, 0.0);
+    std::vector<double> ref_z_unclamped(static_cast<size_t>(R) * K, 0.0);
     for (int g = 0; g < ng; ++g) {
       for (int c = h_starts[g]; c < h_starts[g + 1]; ++c) {
         const int sr = h_cell_row[c];
@@ -2126,12 +2154,16 @@ int run_hopper_sm90_kcheck(int device) {
           ref_h[c * FF + m] = acc;
         }
         for (int m = 0; m < K; ++m) {
-          double acc = 0.0;
+          double acc_cl = 0.0;
+          double acc_uc = 0.0;
           for (int k = 0; k < FF; ++k) {
-            double a = std::min(std::max(ref_h[c * FF + k], 0.0), static_cast<double>(clamp_c));
-            acc += (a * a) * ref_wdn[g][m * FF + k];
+            const double hv = ref_h[c * FF + k];
+            const double wv = ref_wdn[g][m * FF + k];
+            acc_cl += cpu_clamped_relu2(hv, static_cast<double>(clamp_c)) * wv;
+            acc_uc += cpu_clamped_relu2(hv, 0.0) * wv;
           }
-          ref_z[sr * K + m] += acc * static_cast<double>(h_cell_w[c]);
+          ref_z[sr * K + m] += acc_cl * static_cast<double>(h_cell_w[c]);
+          ref_z_unclamped[sr * K + m] += acc_uc * static_cast<double>(h_cell_w[c]);
         }
       }
     }
@@ -2158,7 +2190,7 @@ int run_hopper_sm90_kcheck(int device) {
     void *d_zq = nullptr, *d_hq = nullptr;
     (void)cudaMalloc(&d_zq, static_cast<size_t>(R) * (K >> 7) * sizeof(HopperE4m3Act128));
     (void)cudaMalloc(&d_hq, static_cast<size_t>(R) * (FF >> 7) * sizeof(HopperE4m3Act128));
-    double rel_u = 1.0, rel_d = 1.0;
+    double rel_u = 1.0, rel_d = 1.0, rel_d_uc = 1.0;
     if (hopper_launch_m5_moe_mxfp4_up(ng, K, FF, d_pup, d_st, d_cr, nullptr, d_x, d_zq, d_h, FF, nullptr, nullptr, R, R) &&
         hopper_launch_m5_moe_mxfp4_down(ng, FF, K, true, d_pdn, d_st, d_cr, d_cw, nullptr, d_h, d_hq, FF, d_z, nullptr, nullptr, R, R, true, clamp_c) &&
         cudaDeviceSynchronize() == cudaSuccess) {
@@ -2168,15 +2200,21 @@ int run_hopper_sm90_kcheck(int device) {
       (void)cudaMemcpy(got_z.data(), d_z, got_z.size() * sizeof(float), cudaMemcpyDeviceToHost);
       rel_u = eval_rel_l2(ref_h, got_h);
       rel_d = eval_rel_l2(ref_z, got_z);
+      (void)cudaMemset(d_z, 0, static_cast<size_t>(R) * K * sizeof(float));
+      if (hopper_launch_m5_moe_mxfp4_down(ng, FF, K, true, d_pdn, d_st, d_cr, d_cw, nullptr, d_h, d_hq, FF, d_z, nullptr, nullptr, R, R, true, 0.0f) &&
+          cudaDeviceSynchronize() == cudaSuccess) {
+        (void)cudaMemcpy(got_z.data(), d_z, got_z.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        rel_d_uc = eval_rel_l2(ref_z_unclamped, got_z);
+      }
     }
     for (int g = 0; g < ng; ++g) { (void)cudaFree(dev_wup[g]); (void)cudaFree(dev_wdn[g]); }
     (void)cudaFree(d_pup); (void)cudaFree(d_pdn); (void)cudaFree(d_st); (void)cudaFree(d_cr);
     (void)cudaFree(d_cw); (void)cudaFree(d_x); (void)cudaFree(d_h); (void)cudaFree(d_z);
     (void)cudaFree(d_zq); (void)cudaFree(d_hq);
-    const bool ok = (rel_u < 3.5e-2) && (rel_d < 7.5e-2);
+    const bool ok = (rel_u < 3.5e-2) && (rel_d < 7.5e-2) && (rel_d_uc < 7.5e-2);
     if (!ok) ++failures;
-    std::printf(" [%s] Hopper sm_90a M5 Grouped MXFP4 MoE QGMMA (kBN=128 E4M3 Up+FusedReLU2-Down): relL2_up=%.2e relL2_dn_chain=%.2e\n",
-                ok ? "PASS" : "FAIL", rel_u, rel_d);
+    std::printf(" [%s] Hopper sm_90a M5 Grouped MXFP4 MoE QGMMA (kBN=128 E4M3 Up+FusedReLU2-Down): relL2_up=%.2e relL2_dn_tanh=%.2e relL2_dn_unclamped=%.2e\n",
+                ok ? "PASS" : "FAIL", rel_u, rel_d, rel_d_uc);
   }
 
   // Test 14: Hopper sm_90a Dense Prefill FA3 D=128 RS WGMMA (KV_INT8 GQA=4 SWA+softcap+paged & KV_F16 causal)

@@ -18,6 +18,7 @@
 
 #include "core/error.h"
 #include "fitq/fitq2_codec.h"
+#include "gpu/device_ctx.cuh"
 #if defined(CX_ARCH_PACK_HOPPER)
 #include "arch/hopper/hopper_kernels.h"
 #endif
@@ -4136,6 +4137,31 @@ int current_device_cc() {
   return cc;
 }
 
+// Verify that both the active GPU and the compiled cubin/PTX for this TU actually contain sm_80+ code
+// (prevents dispatching __CUDA_ARCH__ >= 800 IMMA kernels as no-ops when JIT-running compute_75 PTX on sm_80+).
+template <typename KernelPtr>
+bool fitq2_kernel_sm80_ok(KernelPtr fn, std::atomic<int> (&cache)[vx::gpu::kMaxDeviceContexts]) {
+  if (current_device_cc() < 80) return false;
+  const int dev = vx::gpu::current_device_ordinal();
+  const int cached = cache[dev].load(std::memory_order_acquire);
+  if (cached != 0) return cached > 0;
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) {
+    (void)cudaGetLastError();
+    cache[dev].store(-1, std::memory_order_release);
+    return false;
+  }
+  const bool ok = (fa.binaryVersion >= 80) && (fa.ptxVersion == 0 || fa.ptxVersion >= 80);
+  cache[dev].store(ok ? 1 : -1, std::memory_order_release);
+  return ok;
+}
+
+bool fitq2_sm80_imma_available() {
+  static std::atomic<int> s_sm80_ok[vx::gpu::kMaxDeviceContexts]{};
+  return fitq2_kernel_sm80_ok(
+      fitq2_packed_gemm_imma_r16_splitk_kernel<static_cast<uint8_t>(Fitq2Code::FQ2)>, s_sm80_ok);
+}
+
 int current_device_sm_count() {
   static std::array<int, 16> cache{};
   int dev = 0;
@@ -4250,21 +4276,20 @@ void dispatch_packed_code(
 
   // `sm_80+` High-Occupancy Split-K `BM=16, BN=128` INT8 Tensor Core for `R = 3..32` (`C=4, 8, 16`!)
   // Saturates all 132 H100 SMs via Split-K + 8 CTAs/SM instead of falling off the unsplit BM=64 cliff!
-  if (cc >= 80 && !det_mode && tc_aligned && R >= 3 && R <= 32) {
+  const bool sm80_imma_ok = fitq2_sm80_imma_available();
+  if (sm80_imma_ok && !det_mode && tc_aligned && R >= 3 && R <= 32) {
     const int n_blk128 = (N + 127) >> 7;
     const int m_blks = (R + 15) >> 4;
     const int n_blks = K / b_a8;
     const bool fuse_rot = can_fuse_rot128_segs(rot_out, N, segs);
     const Fitq2SplitKScratch sk_buf = get_fitq2_scratch(s);
-    int dev_id = 0;
-    (void)cudaGetDevice(&dev_id);
-    const uint32_t dbit = (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
-    static std::atomic<uint32_t> carved_r16{0u};
-    if (dbit && (carved_r16.load(std::memory_order_relaxed) & dbit) == 0u) {
+    const int dev_id = vx::gpu::current_device_ordinal();
+    static vx::gpu::PerDeviceOnce carved_r16;
+    if (carved_r16.needs_init(dev_id, s)) {
       (void)cudaFuncSetAttribute(fitq2_packed_gemm_imma_r16_splitk_kernel<CODE_U8>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
-      carved_r16.fetch_or(dbit, std::memory_order_relaxed);
+      carved_r16.mark_done(dev_id);
     }
     const int sk_total = choose_fitq2_splitk(n_blk128, m_blks, n_blks, 16, /*ctas_per_sm=*/8, sk_buf);
     const dim3 grid(static_cast<unsigned>(n_blk128), static_cast<unsigned>(sk_total),
@@ -4277,17 +4302,15 @@ void dispatch_packed_code(
   }
 
   // `sm_80+` Ampere/Ada/Blackwell INT8 Tensor Core (`BM=64, BN=128, BK=32`) for `R >= 33` (padded-M16 IMMA + fused inv_rot128!)
-  if (cc >= 80 && !det_mode && tc_aligned && R >= 33) {
+  if (sm80_imma_ok && !det_mode && tc_aligned && R >= 33) {
     const bool fuse_rot = can_fuse_rot128_segs(rot_out, N, segs);
-    int dev_id = 0;
-    (void)cudaGetDevice(&dev_id);
-    const uint32_t dbit = (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
-    static std::atomic<uint32_t> carved_80{0u};
-    if (dbit && (carved_80.load(std::memory_order_relaxed) & dbit) == 0u) {
+    const int dev_id = vx::gpu::current_device_ordinal();
+    static vx::gpu::PerDeviceOnce carved_80;
+    if (carved_80.needs_init(dev_id, s)) {
       (void)cudaFuncSetAttribute(fitq2_packed_gemm_imma_sm80_kernel<CODE_U8>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
-      carved_80.fetch_or(dbit, std::memory_order_relaxed);
+      carved_80.mark_done(dev_id);
     }
     const dim3 grid(static_cast<unsigned>((N + 127) >> 7), static_cast<unsigned>((R + 63) >> 6));
     fitq2_packed_gemm_imma_sm80_kernel<CODE_U8><<<grid, 256, 0, s>>>(
@@ -4304,15 +4327,13 @@ void dispatch_packed_code(
     const bool fuse_rot = can_fuse_rot128_segs(rot_out, N, segs);
     const Fitq2SplitKScratch sk_buf = get_fitq2_scratch(s);
     if (R == 1) {
-      int dev_id = 0;
-      (void)cudaGetDevice(&dev_id);
-      const uint32_t dbit = (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
-      static std::atomic<uint32_t> carved_m1{0u};
-      if (dbit && (carved_m1.load(std::memory_order_relaxed) & dbit) == 0u) {
+      const int dev_id = vx::gpu::current_device_ordinal();
+      static vx::gpu::PerDeviceOnce carved_m1;
+      if (carved_m1.needs_init(dev_id, s)) {
         (void)cudaFuncSetAttribute(fitq2_packed_gemv_m1_roofl_kernel<CODE_U8, true>,
                                    cudaFuncAttributePreferredSharedMemoryCarveout,
                                    cudaSharedmemCarveoutMaxShared);
-        carved_m1.fetch_or(dbit, std::memory_order_relaxed);
+        carved_m1.mark_done(dev_id);
       }
       const int sk_total = choose_fitq2_splitk(n_blk128, 1, n_blks, 1, /*ctas_per_sm=*/8, sk_buf);
       const dim3 grid(static_cast<unsigned>(n_blk128), static_cast<unsigned>(sk_total), 1u);
@@ -4838,8 +4859,9 @@ void launch_fitq2_packed_linear_segs(
     cudaStream_t s) {
   if (R <= 0 || N <= 0 || K <= 0 || segs.nseg <= 0) return;
   const int cc = current_device_cc();
+  const bool sm80_ok = fitq2_sm80_imma_available();
   const int b_a8 = resolve_fitq2_a8_block_size(K, a8_block_size);
-  const bool tc_fusable = !det_mode && ((cc == 70 && R >= 16) || (cc >= 80 && R >= 9)) &&
+  const bool tc_fusable = !det_mode && ((cc == 70 && R >= 16) || (sm80_ok && R >= 3)) &&
                           ((b_a8 & 31) == 0) && ((K & 31) == 0);
   const bool can_fuse = !exact_mode && ((R <= 15) || tc_fusable) && can_fuse_rot128_segs(rot_out, N, segs) &&
                         ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u) &&
@@ -4884,8 +4906,9 @@ void launch_fitq2_packed_linear(
   // Fused `inv_rot128` handles `add_to_y == true` directly in-place with zero `y_tmp` DRAM traffic!
   if (rot_out > 1 && add_to_y) {
     const int cc = current_device_cc();
+    const bool sm80_ok = fitq2_sm80_imma_available();
     const int b_a8 = resolve_fitq2_a8_block_size(K, a8_block_size);
-    const bool tc_fusable = !det_mode && ((cc == 70 && R >= 16) || (cc >= 80 && R >= 9)) &&
+    const bool tc_fusable = !det_mode && ((cc == 70 && R >= 16) || (sm80_ok && R >= 3)) &&
                             ((b_a8 & 31) == 0) && ((K & 31) == 0);
     if (!exact_mode && ((R <= 15) || tc_fusable) && can_fuse_rot128_segs(rot_out, N, seg) &&
         ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u) &&

@@ -31,9 +31,6 @@
 #if defined(CX_ARCH_PACK_BLACKWELL)
 #include "arch/blackwell/bw_mistral5_sm120.h"
 #endif
-#if defined(CX_ARCH_PACK_HOPPER)
-#include "arch/hopper/hopper_kernels.h"
-#endif
 
 namespace vx::mistral5::kern {
 
@@ -9489,14 +9486,8 @@ void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_
     return;
   }
 #endif
-#if defined(CX_ARCH_PACK_HOPPER)
-  if (!exact_mode && w_type == static_cast<uint32_t>(GgmlType::MXFP4) && x_q8 != nullptr &&
-      vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
-          ng_max, K, M, ptr_up, starts, cell_row, exp_ff_opt,
-          x_f32, const_cast<void*>(x_q8), h_out, h_stride > 0 ? h_stride : M, s, d_counts, R_hint, n_cells_hint)) {
-    return;
-  }
-#endif
+  // NOTE: Hopper E4M3 QGMMA MXFP4 Up/Down are dispatched directly in mistral5_engine.cu
+  // (gated by m5_moe_tc_enabled()) before Q8 activation quantization.
   (void)R_hint;
   dispatch_m5_std_moe<false, false>(w_type, ng_max, K, M, exact_mode, ptr_up, starts, cell_row, nullptr,
                                     x_f32, x_q8, h_out, s, d_counts, exp_ff_opt, h_stride, n_cells_hint, ptrs_aligned4);

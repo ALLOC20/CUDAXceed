@@ -7367,7 +7367,8 @@ struct Mistral5Engine::Impl {
     } else {
       bool hop_up_done = false;
 #if defined(CX_ARCH_PACK_HOPPER)
-      if (!cfg.exact_mode && m.ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) && rb >= 32 && Rk.d_z_xq != nullptr) {
+      if (!use_det && kern::m5_moe_tc_enabled() &&
+          m.ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) && rb >= 32 && Rk.d_z_xq != nullptr) {
         hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
             ng_max, D_lat, layer_eff,
             Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
@@ -7405,7 +7406,8 @@ struct Mistral5Engine::Impl {
     } else {
       bool hop_dn_done = false;
 #if defined(CX_ARCH_PACK_HOPPER)
-      if (!cfg.exact_mode && m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && rb >= 32 && Rk.d_exp_hq != nullptr) {
+      if (!use_det && kern::m5_moe_tc_enabled() &&
+          m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && rb >= 32 && Rk.d_exp_hq != nullptr) {
         hop_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
             ng_max, layer_eff, D_lat, atomic_out,
             Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
@@ -8178,14 +8180,27 @@ struct Mistral5Engine::Impl {
                                     Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
                                     z_act, Rk.d_exp_h, Rk.stream, nullptr, dfast);
       } else {
-        const void* z_q8 = (std_moe_uses_q8_act(eff_ftype_up) && !cfg.exact_mode)
-                               ? static_cast<const void*>(Rk.d_z_xq)
-                               : nullptr;
-        kern::launch_m5_moe_std_up(eff_ftype_up, sub_ng, D_lat, layer_eff, cfg.exact_mode,
-                                   Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
-                                   Rk.d_z_in, z_q8, Rk.d_exp_h, Rk.stream, nullptr,
-                                   m.is_ragged ? Rk.d_exp_ff_active : nullptr, layer_eff, R, sub_cells,
-                                   !det_reduce && Rk.exp_ptrs_aligned4);
+        bool hop_up_done = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+        if (!det_reduce && kern::m5_moe_tc_enabled() &&
+            eff_ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) && R >= 32 && Rk.d_z_xq != nullptr) {
+          hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+              sub_ng, D_lat, layer_eff,
+              Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+              m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_z_in, Rk.d_z_xq, Rk.d_exp_h, layer_eff,
+              Rk.stream, nullptr, R, sub_cells);
+        }
+#endif
+        if (!hop_up_done) {
+          const void* z_q8 = (std_moe_uses_q8_act(eff_ftype_up) && !cfg.exact_mode)
+                                 ? static_cast<const void*>(Rk.d_z_xq)
+                                 : nullptr;
+          kern::launch_m5_moe_std_up(eff_ftype_up, sub_ng, D_lat, layer_eff, cfg.exact_mode,
+                                     Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+                                     Rk.d_z_in, z_q8, Rk.d_exp_h, Rk.stream, nullptr,
+                                     m.is_ragged ? Rk.d_exp_ff_active : nullptr, layer_eff, R, sub_cells,
+                                     !det_reduce && Rk.exp_ptrs_aligned4);
+        }
       }
 
       if (dn_fitq) {
@@ -8222,7 +8237,8 @@ struct Mistral5Engine::Impl {
         (void)dn_is_nm;
 #endif
 #if defined(CX_ARCH_PACK_HOPPER)
-        if (!fused_dn_done && !cfg.exact_mode && m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && R >= 32 && Rk.d_exp_hq != nullptr) {
+        if (!fused_dn_done && !det_reduce && kern::m5_moe_tc_enabled() &&
+            m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && R >= 32 && Rk.d_exp_hq != nullptr) {
           fused_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
               sub_ng, layer_eff, D_lat, atomic_out,
               Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
@@ -10592,12 +10608,25 @@ struct Mistral5Engine::Impl {
           ++dbg_sub_calls;
           prof_begin();
         }
-        kern::launch_m5_moe_std_up(eff_ftype_up, sub_ng, D_lat, lay_ff, false,
-                                   Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
-                                   Rk.d_super_z_in, std_moe_uses_q8_act(eff_ftype_up) ? Rk.d_super_z_xq : nullptr,
-                                   Rk.d_exp_h, Rk.stream, nullptr,
-                                   m.is_ragged ? Rk.d_exp_ff_active : nullptr, lay_ff, S, sub_cells,
-                                   Rk.exp_ptrs_aligned4);
+        bool hop_up_done = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+        if (kern::m5_moe_tc_enabled() &&
+            eff_ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) && S >= 32 && Rk.d_super_z_xq != nullptr) {
+          hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+              sub_ng, D_lat, lay_ff,
+              Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+              m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_super_z_in, Rk.d_super_z_xq, Rk.d_exp_h, lay_ff,
+              Rk.stream, nullptr, S, sub_cells);
+        }
+#endif
+        if (!hop_up_done) {
+          kern::launch_m5_moe_std_up(eff_ftype_up, sub_ng, D_lat, lay_ff, false,
+                                     Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+                                     Rk.d_super_z_in, std_moe_uses_q8_act(eff_ftype_up) ? Rk.d_super_z_xq : nullptr,
+                                     Rk.d_exp_h, Rk.stream, nullptr,
+                                     m.is_ragged ? Rk.d_exp_ff_active : nullptr, lay_ff, S, sub_cells,
+                                     Rk.exp_ptrs_aligned4);
+        }
         if (prof_on && Rk.rank == 0) {
           prof_end(dbg_up_ms);
           prof_begin();
@@ -10611,7 +10640,8 @@ struct Mistral5Engine::Impl {
             Rk.stream, nullptr, S, sub_cells, /*fuse_relu2=*/true, clamp_c);
 #endif
 #if defined(CX_ARCH_PACK_HOPPER)
-        if (!fused_dn_done && m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && S >= 32 && Rk.d_exp_hq != nullptr) {
+        if (!fused_dn_done && kern::m5_moe_tc_enabled() &&
+            m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && S >= 32 && Rk.d_exp_hq != nullptr) {
           fused_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
               sub_ng, lay_ff, D_lat, true,
               Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
