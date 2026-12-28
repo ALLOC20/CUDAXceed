@@ -1,0 +1,281 @@
+name: Publish GHCR Container
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Container image tag (e.g. v1.1.0)'
+        required: true
+        default: 'v1.1.0'
+        type: string
+      push_latest:
+        description: 'Also update the :latest tag'
+        required: false
+        default: true
+        type: boolean
+      cuda_archs:
+        description: 'CMake VX_CUDA_ARCH semicolon-separated list'
+        required: false
+        default: '70-real;75-real;80-real;86-real;89-real;90a-real;120a-real'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghcr-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build-cuda-objs:
+    name: Compile CUDA 12.9 Objects (Shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl software-properties-common gpg-agent ninja-build python3 python3-pip binutils
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          apt-get update
+          apt-get install -y --no-install-recommends g++-13
+          pip3 install --no-cache-dir "cmake>=3.28,<4.0"
+
+      - name: Configure & Compile CUDA Objects (Shard ${{ matrix.shard }}/4)
+        shell: bash
+        env:
+          CUDA_ARCHS: ${{ inputs.cuda_archs }}
+        run: |
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          cmake -S . -B build-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DVX_CUDA=ON \
+            -DVX_CUDA_ARCH="${CUDA_ARCHS}" \
+            -DVX_CUDA_FATBIN_COMPRESS=ON \
+            -DVX_MULTICALL=ON \
+            -DVX_NVCC_THREADS=2 \
+            -DVX_WERROR=ON \
+            -DVX_GIT_SHA="${SHORT_SHA}"
+          mapfile -t SHARD_OBJS < <(python3 scripts/ci_cuda_shard.py select --build-dir build-cuda --shard "${{ matrix.shard }}" --total 4)
+          echo "Compiling ${#SHARD_OBJS[@]} .cu.o targets in shard ${{ matrix.shard }}/4"
+          ninja -C build-cuda -j 2 "${SHARD_OBJS[@]}"
+          python3 scripts/ci_cuda_shard.py pack \
+            --build-dir build-cuda \
+            --shard "${{ matrix.shard }}" \
+            --total 4 \
+            --out "cuda-shard-${{ matrix.shard }}.tar"
+          rm -rf build-cuda
+
+      - name: Upload CUDA Object Shard ${{ matrix.shard }}/4
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghcr-cuda-objs-shard-${{ matrix.shard }}
+          retention-days: 1
+          path: cuda-shard-${{ matrix.shard }}.tar
+
+  link-cuda:
+    name: Link, Test & Install CUDA 12.9 Prefix
+    needs: [build-cuda-objs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl software-properties-common gpg-agent ninja-build python3 python3-pip binutils
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          apt-get update
+          apt-get install -y --no-install-recommends g++-13
+          pip3 install --no-cache-dir "cmake>=3.28,<4.0"
+
+      - name: Download Compiled CUDA Object Shards (1..4)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ghcr-cuda-objs-shard-*
+          path: cuda-shards
+          merge-multiple: true
+
+      - name: Configure, Merge Shards, Link & Test
+        env:
+          CUDA_ARCHS: ${{ inputs.cuda_archs }}
+        run: |
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          cmake -S . -B build-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DVX_CUDA=ON \
+            -DVX_CUDA_ARCH="${CUDA_ARCHS}" \
+            -DVX_CUDA_FATBIN_COMPRESS=ON \
+            -DVX_MULTICALL=ON \
+            -DVX_NVCC_THREADS=2 \
+            -DVX_WERROR=ON \
+            -DVX_GIT_SHA="${SHORT_SHA}"
+          python3 scripts/ci_cuda_shard.py merge \
+            --build-dir build-cuda \
+            --shards-dir cuda-shards \
+            --expected-total 4
+          rm -rf cuda-shards
+          cmake --build build-cuda -j 4
+          ctest --test-dir build-cuda --output-on-failure
+
+      - name: Verify GLIBC <= 2.35, Static libstdc++, Embedded SASS & Symlinks
+        shell: bash
+        env:
+          CUDA_ARCHS: ${{ inputs.cuda_archs }}
+        run: |
+          ldd build-cuda/vx
+          if ldd build-cuda/vx | grep -q 'libstdc++\.so'; then
+            echo "ERROR: build-cuda/vx dynamically links libstdc++.so" >&2
+            exit 1
+          fi
+          BAD_GLIBC="$(readelf --version-info -W build-cuda/vx | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
+          if [ -n "$BAD_GLIBC" ]; then
+            echo "ERROR: build-cuda/vx requires glibc > 2.35: $BAD_GLIBC" >&2
+            exit 1
+          fi
+          EMBEDDED_SMS="$(cuobjdump --list-elf build-cuda/vx | grep -oE 'sm_[0-9]+a?' | sort -u | tr '\n' ' ')"
+          echo "Embedded SASS SMs in vx: ${EMBEDDED_SMS}"
+          IFS=';' read -ra ARCH_LIST <<< "${CUDA_ARCHS}"
+          for raw in "${ARCH_LIST[@]}"; do
+            case "$raw" in
+              *-virtual) continue ;;
+            esac
+            sm="sm_${raw%-real}"
+            printf '%s\n' "${EMBEDDED_SMS}" | grep -qw "${sm}" || {
+              echo "ERROR: missing required SASS ${sm} in build-cuda/vx" >&2
+              exit 1
+            }
+          done
+          for link in vx-serve vx-spec vx-tier vx-prefill; do
+            test -L "build-cuda/$link" || { echo "ERROR: build-cuda/$link is not a symlink" >&2; exit 1; }
+            test "$(readlink "build-cuda/$link")" = "vx" || { echo "ERROR: build-cuda/$link != vx" >&2; exit 1; }
+          done
+
+      - name: Install & Pack Prefix Tarball
+        run: |
+          cmake --install build-cuda --prefix "${PWD}/dist/cudaxceed"
+          rm -rf build-cuda
+          tar -C "${PWD}/dist" -czf cudaxceed-opt.tar.gz cudaxceed
+          rm -rf "${PWD}/dist"
+
+      - name: Upload Installed Prefix
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghcr-cudaxceed-opt
+          retention-days: 1
+          path: cudaxceed-opt.tar.gz
+
+  publish-ghcr:
+    name: Build, Smoke-Test & Push GHCR Container
+    needs: [link-cuda]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download Installed Prefix
+        uses: actions/download-artifact@v4
+        with:
+          name: ghcr-cudaxceed-opt
+          path: stage
+
+      - name: Build, Smoke-Test & Push Image to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          GH_REPO: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+          RAW_TAG: ${{ inputs.tag }}
+          PUSH_LATEST: ${{ inputs.push_latest }}
+        run: |
+          set -euo pipefail
+          cd stage
+          tar -xzf cudaxceed-opt.tar.gz
+          rm -f cudaxceed-opt.tar.gz
+
+          IMAGE="ghcr.io/$(printf '%s' "${GH_REPO}" | tr '[:upper:]' '[:lower:]')"
+          SAFE_TAG="$(printf '%s' "${RAW_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+          SHORT_SHA="$(printf '%s' "${GH_SHA}" | cut -c1-12)"
+
+          cat > Dockerfile.ghcr <<'EOF'
+          FROM nvidia/cuda:12.9.1-runtime-ubuntu22.04
+
+          ENV DEBIAN_FRONTEND=noninteractive \
+              PATH="/opt/cudaxceed/bin:${PATH}" \
+              NVIDIA_VISIBLE_DEVICES=all \
+              NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                ca-certificates curl python3 libcublas-12-9 \
+              && rm -rf /var/lib/apt/lists/*
+
+          COPY cudaxceed /opt/cudaxceed
+
+          WORKDIR /models
+          EXPOSE 8080
+
+          ENTRYPOINT ["vx"]
+          CMD ["--help"]
+          EOF
+
+          docker build \
+            -f Dockerfile.ghcr \
+            --label "org.opencontainers.image.source=https://github.com/${GH_REPO}" \
+            --label "org.opencontainers.image.revision=${GH_SHA}" \
+            --label "org.opencontainers.image.version=${SAFE_TAG}" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            --label "org.opencontainers.image.title=CUDAXceed" \
+            --label "org.opencontainers.image.description=CUDAXceed CUDA 12.9 inference engine (vx serve)" \
+            -t "${IMAGE}:${SAFE_TAG}" \
+            -t "${IMAGE}:sha-${SHORT_SHA}" \
+            .
+
+          echo "=== Container CPU Smoke Tests ==="
+          docker run --rm "${IMAGE}:${SAFE_TAG}" --version
+          docker run --rm "${IMAGE}:${SAFE_TAG}" arch-matrix
+          docker run --rm "${IMAGE}:${SAFE_TAG}" bench --backend mock --n 1 --max-tokens 4
+
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+          docker push "${IMAGE}:${SAFE_TAG}"
+          docker push "${IMAGE}:sha-${SHORT_SHA}"
+          if [ "${PUSH_LATEST}" = "true" ]; then
+            docker tag "${IMAGE}:${SAFE_TAG}" "${IMAGE}:latest"
+            docker push "${IMAGE}:latest"
+          fi
+
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:${SAFE_TAG}")"
+          echo "Published digest: ${DIGEST}"
+          {
+            echo "### Published GHCR Container"
+            echo ""
+            echo "- Tag: \`${IMAGE}:${SAFE_TAG}\`"
+            echo "- Commit Tag: \`${IMAGE}:sha-${SHORT_SHA}\`"
+            echo "- Immutable Digest: \`${DIGEST}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
