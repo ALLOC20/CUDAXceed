@@ -319,14 +319,20 @@ class Router {
   bool is_muse_dialect() const { return muse_dialect_; }
   bool in_reasoning() const { return state_ == State::Reasoning || state_ == State::MuseSelf; }
 
+  void flush_pend_to_route() {
+    if (pend_.empty()) return;
+    routed_bytes_ += pend_.size();
+    route(pend_);
+    pend_.clear();
+  }
+
   // Invoked when the exact reasoning-end control token (</think> or [/THINK]) arrives under a lazy strict tool grammar.
   bool feed_think_end_trigger() {
     if (stopped_) return false;
-    if (!pend_.empty()) {
-      route(pend_);
-      pend_.clear();
-    }
+    flush_pend_to_route();
     if (state_ == State::Reasoning) {
+      ++fed_bytes_;
+      ++routed_bytes_;
       emit(Part::Reasoning, rb_);
       rb_.clear();
       state_ = State::ContentStart;
@@ -339,12 +345,11 @@ class Router {
   // Invoked when the single Mistral [TOOL_CALLS] control token ID arrives (matches lazy GBNF trigger token).
   bool feed_tool_trigger() {
     if (stopped_) return false;
-    if (!pend_.empty()) {
-      route(pend_);
-      pend_.clear();
-    }
+    flush_pend_to_route();
     if (!tool_triggered_) {
       if (state_ == State::ThinkProbe || state_ == State::Content || state_ == State::ContentStart) {
+        ++fed_bytes_;
+        ++routed_bytes_;
         std::string before = (state_ == State::ThinkProbe) ? (think_ws_ + rb_) : rb_;
         think_ws_.clear();
         rb_.clear();
@@ -411,9 +416,7 @@ class Router {
   const std::string& matched_stop() const { return matched_stop_; }
 
   void flush() {
-    routed_bytes_ += pend_.size();
-    route(pend_);
-    pend_.clear();
+    flush_pend_to_route();
     switch (state_) {
       case State::ThinkProbe:
         emit(Part::Content, think_ws_ + rb_);
@@ -2185,7 +2188,9 @@ struct ApiSink final : Sink {
     if (!return_token_ids) return nullptr;
     json out = json::array();
     const size_t rb = router.routed_bytes();
-    while (!pending_token_offsets.empty() && pending_token_offsets.front().byte_offset < rb) {
+    while (!pending_token_offsets.empty() &&
+           (pending_token_offsets.front().byte_offset < rb ||
+            (include_unrouted_tail && !router.stopped()))) {
       out.push_back(pending_token_offsets.front().id);
       pending_token_offsets.pop_front();
     }

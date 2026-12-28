@@ -9054,6 +9054,96 @@ void test_v110_benchmark_arena_compliance() {
     check(ov_st_text == "E", "arena stop-overlap streaming text == 'E'");
     check(ov_st_ids == ov_keep, "arena stop-overlap streaming delta_token_ids == [E] (no stop-prefix leak)");
 
+    // 2e) Control triggers ([/THINK] + [TOOL_CALLS]) with held stop-prefix ('\n' vs stop='\n\n')
+    // must keep routed_bytes in lockstep with fed_bytes so the final token ID is never dropped in SSE.
+    {
+      static constexpr const char* kPrefillThinkTmpl =
+          "{{- bos_token }}"
+          "{% for message in messages %}"
+          "{% if message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]"
+          "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
+          "{% endif %}"
+          "{% endfor %}"
+          "{% if add_generation_prompt %}[THINK]{% endif %}";
+      vx::serve::Tokenizer mtok(make_mistral_test_vocab("tekken-num3", kPrefillThinkTmpl, true));
+      vx::serve::ChatTemplate mtmpl(kPrefillThinkTmpl, "<s>", "</s>");
+      auto mtrie = make_trie(mtok);
+      ScriptedBackend mbackend(mtok.n_vocab(), mtok.data().eos);
+      vx::serve::SchedConfig msc;
+      msc.park_slots = 0;
+      msc.max_snapshots = 0;
+      vx::serve::Scheduler msched(mbackend, msc);
+      vx::serve::ApiConfig mac;
+      mac.model_id = "arena-mistral-trigger";
+      mac.thinking_default = true;
+      mac.reuse = false;
+      mac.share_system_prompt = false;
+      mac.temperature = 0.f;
+      vx::serve::Api mapi(msched, mtok, &mtmpl, mtrie, mac);
+
+      std::vector<int32_t> mseq = mtok.encode("thought\n[/THINK][TOOL_CALLS]fn[ARGS]{\"x\":42}", /*parse_special=*/true);
+      const std::vector<int32_t> mexpected = mseq;
+      mseq.push_back(mtok.data().eos);
+
+      const json req_base = json::parse(R"({
+        "model": "arena-mistral-trigger",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tools": [{
+          "type": "function",
+          "function": {
+            "name": "fn",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "properties": {"x": {"type": "integer"}},
+              "required": ["x"],
+              "additionalProperties": false
+            }
+          }
+        }],
+        "tool_choice": "required",
+        "stop": ["\n\n"],
+        "max_tokens": 64,
+        "temperature": 0,
+        "vx_return_token_ids": true
+      })");
+
+      json req_ns = req_base;
+      req_ns["stream"] = false;
+      mbackend.set_script(mseq);
+      auto r_m_ns = mapi.chat(req_ns.dump());
+      check(r_m_ns.reply.status == 200, "arena trigger+stop non-stream status 200");
+      const json j_m_ns = json::parse(r_m_ns.reply.body);
+      check(j_m_ns["choices"][0]["message"]["reasoning_content"] == "thought\n" &&
+                j_m_ns["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == "{\"x\":42}" &&
+                j_m_ns["choices"][0]["finish_reason"] == "tool_calls",
+            "arena trigger+stop non-stream parses reasoning + tool_calls");
+      check(j_m_ns["choices"][0]["token_ids"].get<std::vector<int32_t>>() == mexpected,
+            "arena trigger+stop non-stream token_ids exact (incl. trailing '}')");
+
+      json req_st = req_base;
+      req_st["stream"] = true;
+      mbackend.set_script(mseq);
+      auto r_m_st = mapi.chat(req_st.dump());
+      check(r_m_st.stream != nullptr, "arena trigger+stop streaming queue created");
+      std::vector<int32_t> mst_ids;
+      for (;;) {
+        std::string ev;
+        bool timed_out = false;
+        if (!r_m_st.stream->pop(ev, 5000, timed_out) || timed_out) break;
+        if (ev == "[DONE]") break;
+        const json cj = json::parse(ev);
+        if (!cj.contains("choices") || cj["choices"].empty()) continue;
+        const json& ch = cj["choices"][0];
+        if (ch.contains("delta_token_ids") && ch["delta_token_ids"].is_array()) {
+          for (const auto& tid : ch["delta_token_ids"]) mst_ids.push_back(tid.get<int32_t>());
+        }
+      }
+      check(mst_ids == mexpected,
+            "arena trigger+stop streaming delta_token_ids matches non-stream exact (no dropped final token)");
+      msched.stop();
+    }
+
     sched.stop();
   }
 
