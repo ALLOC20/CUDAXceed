@@ -4369,6 +4369,84 @@ __global__ void __launch_bounds__(256) m5_dsa_radix_select_kernel(
                            sh_b1, sh_b2, sh_b3, sh_thresh, sh_rem, sh_out_cnt, sh_eq_cnt, out);
 }
 
+constexpr int kSelSplits = 64;
+constexpr int kSelRow = 2048 + 2048 + 1024 + 2 * kSelSplits;   // u32 per row: 3 histograms, {gt, eq} count per split
+
+// Split decode DSA selection: the passes of m5_dsa_radix_select_body, one launch per pass, each row spread over
+// kSelSplits blocks. STAGE 0..2 fill histogram STAGE, 3 counts per split, 4 emits in the same order as the single block.
+template <int STAGE>
+__global__ void __launch_bounds__(256) m5_dsa_select_split_kernel(
+    const int32_t* __restrict__ pos_ids, int R, int stride, int topk,
+    const uint32_t* __restrict__ keys_all, uint32_t* __restrict__ ws, int32_t* __restrict__ idx_out) {
+  __shared__ uint32_t hist[2048], sh_warp_sum[8], sh_bin;
+  __shared__ int sh_rem, sh_warp_cnt[8], sh_gt, sh_eq;
+  const int r = static_cast<int>(blockIdx.y), sp = static_cast<int>(blockIdx.x);
+  const int kv_len = pos_ids[r] + 1;
+  if (r >= R || kv_len <= topk || kv_len > stride) return;
+  const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const uint32_t* keys = keys_all + static_cast<int64_t>(r) * stride;
+  uint32_t* W = ws + static_cast<int64_t>(r) * kSelRow;
+  uint32_t* cnt = W + 5120;
+  const int per = ((kv_len + kSelSplits - 1) / kSelSplits + 7) & ~7;
+  const int s0 = sp * per, s1 = min(kv_len, s0 + per);
+
+  // Prefix (and remaining rank) fixed by the finished histograms; every block derives the same values.
+  uint32_t pre = 0u;
+  int rem = topk;
+  for (int j = 0; j < min(STAGE, 3); ++j) {
+    const int nb = j < 2 ? 2048 : 1024;
+    for (int i = tid; i < nb; i += 256) hist[i] = W[2048 * j + i];
+    __syncthreads();
+    m5_hist_find_bin_desc(hist, nb, rem, tid, warp, lane, sh_warp_sum, sh_bin, sh_rem);
+    pre = (pre << (j < 2 ? 11 : 10)) | sh_bin;
+    rem = sh_rem;
+    __syncthreads();
+  }
+  if constexpr (STAGE < 3) {
+    constexpr int kShift = STAGE == 0 ? 21 : (STAGE == 1 ? 10 : 0), kBins = STAGE < 2 ? 2048 : 1024;
+    for (int i = tid; i < kBins; i += 256) hist[i] = 0u;
+    __syncthreads();
+    for (int s = s0 + tid; s < s1; s += 256) {
+      const uint32_t k = keys[s];
+      if (STAGE == 0 || (k >> (STAGE == 1 ? 21 : 10)) == pre) atomicAdd(&hist[(k >> kShift) & (kBins - 1)], 1u);
+    }
+    __syncthreads();
+    for (int i = tid; i < kBins; i += 256) if (hist[i]) atomicAdd(&W[2048 * STAGE + i], hist[i]);
+  } else if constexpr (STAGE == 3) {
+    int gt = 0, eq = 0;
+    for (int s = s0 + tid; s < s1; s += 256) { gt += keys[s] > pre; eq += keys[s] == pre; }
+    if (gt) atomicAdd(&cnt[2 * sp], static_cast<uint32_t>(gt));
+    if (eq) atomicAdd(&cnt[2 * sp + 1], static_cast<uint32_t>(eq));
+  } else {
+    if (tid == 0) {
+      int g = 0, e = 0;
+      for (int i = 0; i < sp; ++i) { g += cnt[2 * i]; e += cnt[2 * i + 1]; }
+      sh_gt = g;
+      sh_eq = topk - rem + e;   // topk - rem = keys above the threshold in the whole row; ties follow them
+    }
+    __syncthreads();
+    int32_t* out = idx_out + static_cast<int64_t>(r) * topk;
+    auto emit = [&](bool hit, int s, int& sh_base) {   // ascending index order inside the split
+      const uint32_t m = __ballot_sync(0xffffffffu, hit);
+      if (lane == 0) sh_warp_cnt[warp] = __popc(m);
+      __syncthreads();
+      int off = sh_base;
+      for (int w = 0; w < warp; ++w) off += sh_warp_cnt[w];
+      const int dst = off + __popc(m & ((1u << lane) - 1u));
+      if (hit && dst < topk) out[dst] = s;
+      __syncthreads();
+      if (tid == 0) for (int w = 0; w < 8; ++w) sh_base += sh_warp_cnt[w];
+      __syncthreads();
+    };
+    for (int b = s0; b < s1; b += 256) {
+      const int s = b + tid;
+      const uint32_t k = s < s1 ? keys[s] : 0u;
+      emit(s < s1 && k > pre, s, sh_gt);
+      emit(s < s1 && k == pre, s, sh_eq);
+    }
+  }
+}
+
 // Split decode DSA scorer: same per-position arithmetic as m5_dsa_topk_kernel (bit-identical keys), but the
 // positions of one row are spread over n_splits blocks instead of one block (= one SM) scanning the whole context.
 // Grid (n_splits, R) is fixed at launch, the range comes from pos_ids on the device -> CUDA-graph safe.
@@ -9022,6 +9100,17 @@ static bool m5_dsa_split_enabled() {
   return on;
 }
 
+// VX_M5_DSA_SELECT_SPLIT=0 keeps the single-block decode selection; unset, empty or 1 spreads it over kSelSplits blocks.
+bool m5_dsa_select_split_enabled() {
+  static const bool on = []() {
+    const char* e = std::getenv("VX_M5_DSA_SELECT_SPLIT");
+    if (!e || !*e || std::strcmp(e, "1") == 0) return true;
+    if (std::strcmp(e, "0") != 0) fail("mistral5: VX_M5_DSA_SELECT_SPLIT='{}' (expected 0 or 1)", e);
+    return false;
+  }();
+  return on;
+}
+
 static bool m5_dsa_uses_tc_prefill(int R, int idx_H, int idx_D, bool idx_is_f32,
                                    bool det_mode, bool single_slot_prefill, int max_kv_len) {
   return !det_mode && single_slot_prefill && !idx_is_f32 && (idx_H == 4 || idx_H == 8) && idx_D == 128 &&
@@ -9042,7 +9131,8 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
                         int R, int max_ctx, int n_kv_layers, int kv_l,
                         int idx_H, int idx_D, int topk, bool idx_is_f32,
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s,
-                        bool det_mode, bool single_slot_prefill, int max_kv_len, int score_stride) {
+                        bool det_mode, bool single_slot_prefill, int max_kv_len, int score_stride,
+                        size_t scores_floats) {
   if (idx_H < 1 || idx_H > 8 || idx_D != 128) {
     fail("mistral5: unsupported DSA indexer shape idx_H={} idx_D={} (supported: idx_H in [1..8], idx_D == 128)",
          idx_H, idx_D);
@@ -9086,6 +9176,28 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
     m5_dsa_score_split_kernel<<<grid, 256, 0, s>>>(
         q_idx, w_idx, idx_k_pool, slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l, idx_H, idx_D, topk, kSplits,
         idx_is_f32, scores_scratch);
+    // Decode only. The workspace is the part of the score buffer behind the R rows scored above.
+    constexpr int kSelMinLen = 16384;
+    const size_t ws_off = static_cast<size_t>(R) * static_cast<size_t>(max_ctx);
+    const size_t ws_n = static_cast<size_t>(R) * kSelRow;
+    if (!single_slot_prefill && max_ctx >= kSelMinLen && (max_kv_len == 0 || max_kv_len >= kSelMinLen) &&
+        ws_off + ws_n <= scores_floats && m5_dsa_select_split_enabled()) {
+      static const bool logged = []() {
+        std::fprintf(stderr, "mistral5: DSA select on 64 blocks\n");
+        return true;
+      }();
+      (void)logged;
+      const uint32_t* keys = reinterpret_cast<const uint32_t*>(scores_scratch);
+      uint32_t* ws = reinterpret_cast<uint32_t*>(scores_scratch) + ws_off;
+      const dim3 sel(static_cast<unsigned>(kSelSplits), static_cast<unsigned>(R));
+      VX_CK(cudaMemsetAsync(ws, 0, ws_n * sizeof(uint32_t), s));
+      m5_dsa_select_split_kernel<0><<<sel, 256, 0, s>>>(pos_ids, R, max_ctx, topk, keys, ws, idx_out);
+      m5_dsa_select_split_kernel<1><<<sel, 256, 0, s>>>(pos_ids, R, max_ctx, topk, keys, ws, idx_out);
+      m5_dsa_select_split_kernel<2><<<sel, 256, 0, s>>>(pos_ids, R, max_ctx, topk, keys, ws, idx_out);
+      m5_dsa_select_split_kernel<3><<<sel, 256, 0, s>>>(pos_ids, R, max_ctx, topk, keys, ws, idx_out);
+      m5_dsa_select_split_kernel<4><<<sel, 256, 0, s>>>(pos_ids, R, max_ctx, topk, keys, ws, idx_out);
+      return;
+    }
     m5_dsa_radix_select_kernel<<<R, 256, 0, s>>>(pos_ids, R, max_ctx, topk, scores_scratch, idx_out);
     return;
   }
@@ -11106,6 +11218,114 @@ int run_synthetic_kcheck(int dev) {
     int diff = 0;
     for (size_t i = 0; i < out_n; ++i) diff += (o_new[i] != o_ref[i]) ? 1 : 0;
     check_report("DSA stride 4096 vs max_ctx 65536 R=48", stride == kv_len && diff == 0, static_cast<double>(diff), 0.0);
+    cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_sc);
+    cudaFree(d_sid); cudaFree(d_pid); cudaFree(d_new); cudaFree(d_ref);
+  }
+
+  // 6d. Split decode DSA selection vs the single-block kernel (det_mode), with the production 1M row stride.
+  if (!m5_dsa_split_enabled() || !m5_dsa_select_split_enabled()) {
+    std::printf("skip  mistral5-ampere DSA select checks (split switched off)\n");
+  } else {
+    constexpr int idx_H = 4, idx_D = 128, topk = 2048, kBase = 131072, kCap = 1048576, kRows = 4;
+    constexpr size_t sc_n = static_cast<size_t>(kRows) * (static_cast<size_t>(kCap) + kSelRow);
+    constexpr size_t out_n = static_cast<size_t>(kRows) * topk;
+    uint32_t rng = 0x3C6EF372u;
+    std::vector<float> h_q(kRows * idx_H * idx_D), h_w(kRows * idx_H);
+    std::vector<__half> h_k(static_cast<size_t>(kBase) * idx_D);
+    for (auto& v : h_q) v = lcg(rng);
+    for (auto& v : h_w) v = 0.5f + 0.4f * lcg(rng);
+    for (auto& v : h_k) v = __float2half_rn(lcg(rng));
+    for (int p = 3; p < kBase; p += 3) {  // ties, as in 6b
+      std::copy_n(h_k.begin() + static_cast<ptrdiff_t>(p / 6) * idx_D, idx_D, h_k.begin() + static_cast<ptrdiff_t>(p) * idx_D);
+    }
+    float *d_q = nullptr, *d_w = nullptr, *d_sc = nullptr;
+    __half* d_k = nullptr;
+    int32_t *d_sid = nullptr, *d_pid = nullptr, *d_new = nullptr, *d_ref = nullptr;
+    VX_CK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_k, static_cast<size_t>(kCap) * idx_D * sizeof(__half)));
+    VX_CK(cudaMalloc(&d_sc, sc_n * sizeof(float)));
+    VX_CK(cudaMalloc(&d_sid, kRows * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_pid, kRows * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_new, out_n * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_ref, out_n * sizeof(int32_t)));
+    VX_CK(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    for (size_t i = 0; i < kCap / kBase; ++i) {  // the 128K keys repeated 8 times fill the 1M pool
+      VX_CK(cudaMemcpyAsync(d_k + i * h_k.size(), h_k.data(), h_k.size() * sizeof(__half), cudaMemcpyHostToDevice, s));
+    }
+    VX_CK(cudaMemsetAsync(d_sid, 0, kRows * sizeof(int32_t), s));
+
+    auto set_lens = [&](const std::vector<int>& lens) {
+      std::vector<int32_t> pid;
+      for (int n : lens) pid.push_back(n - 1);
+      VX_CK(cudaMemcpyAsync(d_pid, pid.data(), pid.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaStreamSynchronize(s));
+    };
+    auto launch = [&](int R, int32_t* out, bool det, bool prefill, int max_len, size_t floats) {
+      launch_m5_dsa_topk(d_q, d_w, d_k, d_sid, d_pid, R, kCap, 1, 0, idx_H, idx_D, topk, false, d_sc, out, s,
+                         det, prefill, max_len, 0, floats);
+    };
+    // Also checks which path ran: only the split selection writes behind the R score rows.
+    auto check = [&](const std::string& name, const std::vector<int>& lens, int max_len, bool prefill = false) {
+      const int R = static_cast<int>(lens.size());
+      set_lens(lens);
+      VX_CK(cudaMemsetAsync(d_new, 0xFF, out_n * sizeof(int32_t), s));
+      VX_CK(cudaMemsetAsync(d_ref, 0xFE, out_n * sizeof(int32_t), s));
+      VX_CK(cudaMemsetAsync(d_sc, 0, sc_n * sizeof(float), s));
+      launch(R, d_new, false, prefill, max_len, sc_n);
+      std::vector<uint32_t> ws(static_cast<size_t>(R) * kSelRow);
+      VX_CK(cudaMemcpyAsync(ws.data(), d_sc + static_cast<size_t>(R) * kCap, ws.size() * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaStreamSynchronize(s));
+      launch(R, d_ref, true, false, max_len, 0);
+      std::vector<int32_t> o_new(out_n), o_ref(out_n);
+      VX_CK(cudaMemcpyAsync(o_new.data(), d_new, out_n * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaMemcpyAsync(o_ref.data(), d_ref, out_n * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaStreamSynchronize(s));
+      int diff = 0;
+      for (size_t i = 0; i < static_cast<size_t>(R) * topk; ++i) {  // a row of at most topk positions stays untouched
+        diff += o_new[i] != (lens[i / topk] > topk ? o_ref[i] : -1);
+      }
+      const bool split_ran = std::any_of(ws.begin(), ws.end(), [](uint32_t v) { return v != 0u; });
+      check_report(name.c_str(), diff == 0 && split_ran != prefill, static_cast<double>(diff), 0.0);
+      return o_new;
+    };
+    const int lens[] = {16384, 33593, kBase, kCap};
+    for (int n : lens) check("DSA select n=" + std::to_string(n), {n}, n);
+    check("DSA select rows", {kBase - 3, kBase - 2, kBase - 1, kBase}, 0);  // max_kv_len 0 = CUDA graph path
+    check("DSA select short", {topk, kBase}, kBase);
+    check("DSA select prefill", {kBase}, kBase, true);
+
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    VX_CK(cudaEventCreate(&e0));
+    VX_CK(cudaEventCreate(&e1));
+    for (int n : lens) {
+      set_lens({n - 2, n - 1, n});
+      float med[2] = {};
+      for (int split = 0; split < 2; ++split) {
+        std::vector<float> ms;
+        for (int i = 0; i < 25; ++i) {
+          float t = 0.0f;
+          VX_CK(cudaEventRecord(e0, s));
+          launch(3, d_new, false, false, n, split ? sc_n : 0);
+          VX_CK(cudaEventRecord(e1, s));
+          VX_CK(cudaEventSynchronize(e1));
+          VX_CK(cudaEventElapsedTime(&t, e0, e1));
+          if (i >= 5) ms.push_back(t);
+        }
+        std::sort(ms.begin(), ms.end());
+        med[split] = 500.0f * (ms[9] + ms[10]);  // median of 20, ms -> us
+      }
+      std::printf("time  mistral5-ampere DSA select n=%d R=3 single=%.1f split=%.1f\n", n, med[0], med[1]);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+
+    VX_CK(cudaMemsetAsync(d_w, 0, h_w.size() * sizeof(float), s));  // every score 0: the first topk positions win
+    const std::vector<int32_t> tie = check("DSA select ties", {kBase}, kBase);
+    int off = 0;
+    for (int i = 0; i < topk; ++i) off += tie[static_cast<size_t>(i)] != i;
+    check_report("DSA select ties order", off == 0, static_cast<double>(off), 0.0);
     cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_sc);
     cudaFree(d_sid); cudaFree(d_pid); cudaFree(d_new); cudaFree(d_ref);
   }

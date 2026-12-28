@@ -159,7 +159,8 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
                         int idx_H, int idx_D, int topk, bool idx_is_f32,
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s,
                         bool det_mode = false, bool single_slot_prefill = false, int max_kv_len = 0,
-                        int score_stride = 0);
+                        int score_stride = 0, size_t scores_floats = 0);  // 0: allocation unknown, single-block selection
+bool m5_dsa_select_split_enabled();  // VX_M5_DSA_SELECT_SPLIT, default on
 
 // Compact row stride (elements) of `scores_scratch` for this launch: max_kv_len rounded up to 64, or 0 when the launch
 // keeps the max_ctx stride (general kernel, graph path with max_kv_len == 0, or VX_M5_DSA_SPLIT=0).

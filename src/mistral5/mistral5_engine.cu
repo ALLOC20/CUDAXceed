@@ -1505,6 +1505,7 @@ struct Mistral5Engine::Impl {
       }
     }
     if (!kern::m5_moe_tc_enabled()) std::fprintf(stderr, "mistral5: MoE tensor cores off\n");
+    if (!kern::m5_dsa_select_split_enabled()) std::fprintf(stderr, "mistral5: DSA select single block\n");
     if (cfg.devices.empty()) cfg.devices = {0};
     W = static_cast<int>(cfg.devices.size());
     if (W < 1 || W > kMaxWorld) fail("mistral5: device count {} out of supported range [1..{}]", W, kMaxWorld);
@@ -7138,7 +7139,8 @@ struct Mistral5Engine::Impl {
           idx_H, idx_D, idx_topk, kv_is_f32,
           Rk.d_idx_scores,
           Rk.d_idx_topk + static_cast<size_t>(r0) * idx_topk,
-          Rk.stream, det, single_slot_prefill, max_kv_len, stride);
+          Rk.stream, det, single_slot_prefill, max_kv_len, stride,
+          static_cast<size_t>(Rk.dsa_scores_rows_cap) * static_cast<size_t>(cfg.max_context));
     }
   }
 
