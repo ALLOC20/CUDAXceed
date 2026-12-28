@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <format>
 #include <functional>
 #include <limits>
@@ -370,6 +371,7 @@ class Router {
   // false = a stop string was reached (the text before it has been routed)
   bool feed(const std::string& s) {
     if (stopped_) return false;
+    fed_bytes_ += s.size();
     pend_ += s;
     size_t cut = std::string::npos;
     const std::string* hit_st = nullptr;
@@ -385,6 +387,7 @@ class Router {
     if (cut != std::string::npos) {
       if (hit_st) matched_stop_ = *hit_st;
       stop_cut_bytes_ = pend_.size() - cut;
+      routed_bytes_ += cut;
       route(pend_.substr(0, cut));
       pend_.clear();
       stopped_ = true;
@@ -393,17 +396,22 @@ class Router {
     size_t hold = 0;
     for (const auto& st : stops_)
       if (!st.empty()) hold = std::max(hold, held_prefix(pend_, st));
-    route(pend_.substr(0, pend_.size() - hold));
-    pend_.erase(0, pend_.size() - hold);
+    const size_t safe = pend_.size() - hold;
+    routed_bytes_ += safe;
+    route(pend_.substr(0, safe));
+    pend_.erase(0, safe);
     return true;
   }
 
   bool stopped() const { return stopped_; }
   bool has_stops() const { return !stops_.empty(); }
+  size_t fed_bytes() const { return fed_bytes_; }
+  size_t routed_bytes() const { return routed_bytes_; }
   size_t stop_cut_bytes() const { return stop_cut_bytes_; }
   const std::string& matched_stop() const { return matched_stop_; }
 
   void flush() {
+    routed_bytes_ += pend_.size();
     route(pend_);
     pend_.clear();
     switch (state_) {
@@ -2026,6 +2034,8 @@ class Router {
   std::string dsml_open_raw_;
   int n_tools_ = 0;
   bool stopped_ = false;
+  size_t fed_bytes_ = 0;
+  size_t routed_bytes_ = 0;
   size_t stop_cut_bytes_ = 0;
   std::string matched_stop_;
 };
@@ -2071,10 +2081,14 @@ struct ApiSink final : Sink {
   // optional OpenAI logprobs, completions echo & exact output token IDs (vx_return_token_ids)
   bool emit_logprobs = false;
   int top_logprobs = 0;
+  struct TokenOffset {
+    int32_t id = -1;
+    size_t byte_offset = 0;
+  };
   bool return_token_ids = false;
   std::vector<int32_t> generated_token_ids;
-  std::vector<size_t> tok_id_byte_lens;
-  std::vector<int32_t> pending_stream_token_ids;
+  std::deque<TokenOffset> pending_token_offsets;
+  std::vector<int32_t> pending_utf8_ids;
   std::string echo_prefix;
   std::vector<TokenLogprob> lp_buf;
   size_t lp_cursor = 0;
@@ -2167,11 +2181,49 @@ struct ApiSink final : Sink {
   json chunk_base() const {
     return json{{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created}, {"model", model}};
   }
-  json drain_stream_token_ids() {
-    if (!return_token_ids || pending_stream_token_ids.empty()) return nullptr;
-    json out = json(pending_stream_token_ids);
-    pending_stream_token_ids.clear();
-    return out;
+  json drain_stream_token_ids(bool include_unrouted_tail = false) {
+    if (!return_token_ids) return nullptr;
+    json out = json::array();
+    const size_t rb = router.routed_bytes();
+    while (!pending_token_offsets.empty() && pending_token_offsets.front().byte_offset < rb) {
+      out.push_back(pending_token_offsets.front().id);
+      pending_token_offsets.pop_front();
+    }
+    if (include_unrouted_tail && !router.stopped()) {
+      for (int32_t pid : pending_utf8_ids) out.push_back(pid);
+      pending_utf8_ids.clear();
+    }
+    return out.empty() ? json(nullptr) : out;
+  }
+  void record_token_for_fed_bytes(int32_t tid, size_t byte_off) {
+    if (!return_token_ids) return;
+    for (int32_t pid : pending_utf8_ids) {
+      pending_token_offsets.push_back(TokenOffset{pid, byte_off});
+    }
+    pending_utf8_ids.clear();
+    pending_token_offsets.push_back(TokenOffset{tid, byte_off});
+  }
+  void flush_pending_utf8_for_fed_bytes(size_t byte_off) {
+    if (!return_token_ids || pending_utf8_ids.empty()) return;
+    for (int32_t pid : pending_utf8_ids) {
+      pending_token_offsets.push_back(TokenOffset{pid, byte_off});
+    }
+    pending_utf8_ids.clear();
+  }
+  void finalize_non_stream_token_ids() {
+    if (!return_token_ids || stream) return;
+    const size_t rb = router.routed_bytes();
+    generated_token_ids.clear();
+    for (const auto& to : pending_token_offsets) {
+      if (!router.stopped() || to.byte_offset < rb) {
+        generated_token_ids.push_back(to.id);
+      }
+    }
+    if (!router.stopped()) {
+      for (int32_t pid : pending_utf8_ids) generated_token_ids.push_back(pid);
+    }
+    pending_token_offsets.clear();
+    pending_utf8_ids.clear();
   }
   void push_delta(const json& delta, const json& finish, const json& lp_field = nullptr,
                   const json& delta_tok_ids = nullptr) {
@@ -2245,19 +2297,12 @@ struct ApiSink final : Sink {
 
   void trim_stop_logprobs() {
     if (!router.stopped()) return;
-    if (return_token_ids) {
-      if (stream) {
-        pending_stream_token_ids.clear();
-      } else {
-        size_t cut = router.stop_cut_bytes();
-        while (cut > 0 && !tok_id_byte_lens.empty()) {
-          const size_t tlen = tok_id_byte_lens.back();
-          if (tlen > cut) break;
-          cut -= tlen;
-          tok_id_byte_lens.pop_back();
-          if (!generated_token_ids.empty()) generated_token_ids.pop_back();
-        }
+    if (return_token_ids && stream) {
+      const size_t rb = router.routed_bytes();
+      while (!pending_token_offsets.empty() && pending_token_offsets.back().byte_offset >= rb) {
+        pending_token_offsets.pop_back();
       }
+      pending_utf8_ids.clear();
     }
     if (!emit_logprobs || stream) return;
     size_t cut = router.stop_cut_bytes();
@@ -2281,14 +2326,6 @@ struct ApiSink final : Sink {
 
   bool on_tokens(const int32_t* t, size_t n) override {
     for (size_t i = 0; i < n; ++i) {
-      if (return_token_ids) {
-        if (stream) {
-          pending_stream_token_ids.push_back(t[i]);
-        } else {
-          generated_token_ids.push_back(t[i]);
-          tok_id_byte_lens.push_back(tok.token_bytes(t[i]).size());
-        }
-      }
       if (emit_logprobs && lp_cursor < lp_buf.size()) {
         const TokenLogprob& lp = lp_buf[lp_cursor++];
         const std::string tstr = tok.token_bytes(lp.token);
@@ -2318,21 +2355,38 @@ struct ApiSink final : Sink {
       const int32_t tc_trig = router.require_tool_token_id();
       if (te_trig >= 0 && t[i] == te_trig) {
         const std::string pre = dec.flush();
-        if (!pre.empty() && !router.feed(pre)) { trim_stop_logprobs(); return false; }
+        if (!pre.empty()) {
+          flush_pending_utf8_for_fed_bytes(router.fed_bytes());
+          if (!router.feed(pre)) { trim_stop_logprobs(); return false; }
+        }
+        record_token_for_fed_bytes(t[i], router.fed_bytes());
         if (!router.feed_think_end_trigger()) { trim_stop_logprobs(); return false; }
       } else if (tc_trig >= 0 && t[i] == tc_trig) {
         const std::string pre = dec.flush();
-        if (!pre.empty() && !router.feed(pre)) { trim_stop_logprobs(); return false; }
+        if (!pre.empty()) {
+          flush_pending_utf8_for_fed_bytes(router.fed_bytes());
+          if (!router.feed(pre)) { trim_stop_logprobs(); return false; }
+        }
+        record_token_for_fed_bytes(t[i], router.fed_bytes());
         if (!router.feed_tool_trigger()) { trim_stop_logprobs(); return false; }
       } else {
         const bool was_muse_r = router.is_muse_dialect() && router.in_reasoning();
         const std::string chunk = dec.push(t[i]);
-        if (!chunk.empty() && !router.feed(chunk)) { trim_stop_logprobs(); return false; }
+        if (!chunk.empty()) {
+          record_token_for_fed_bytes(t[i], router.fed_bytes());
+          if (!router.feed(chunk)) { trim_stop_logprobs(); return false; }
+        } else if (return_token_ids) {
+          pending_utf8_ids.push_back(t[i]);
+        }
         if (was_muse_r && router.in_reasoning()) ++muse_reasoning_tokens;
       }
     }
-    if (stream && return_token_ids && !chat && !router.has_stops() && !pending_stream_token_ids.empty()) {
-      push_delta(json(""), nullptr, drain_stream_lp(), drain_stream_token_ids());
+    if (stream && return_token_ids && !chat && !router.has_stops() &&
+        (!pending_token_offsets.empty() || !pending_utf8_ids.empty())) {
+      const json dtids = drain_stream_token_ids(/*include_unrouted_tail=*/true);
+      if (dtids.is_array() && !dtids.empty()) {
+        push_delta(json(""), nullptr, drain_stream_lp(), dtids);
+      }
     }
     return !router.stopped();
   }
@@ -2365,9 +2419,13 @@ struct ApiSink final : Sink {
         // limit any bytes still buffered in dec are an incomplete trailing UTF-8 sequence.
         if (!router.stopped() && !truncated) {
           const std::string tail = dec.flush();
-          if (!tail.empty()) router.feed(tail);
+          if (!tail.empty()) {
+            flush_pending_utf8_for_fed_bytes(router.fed_bytes());
+            router.feed(tail);
+          }
         }
         router.flush();
+        finalize_non_stream_token_ids();
       } catch (...) {
       }
       if (router.stopped() && !router.matched_stop().empty() && matched_stop_shared) {
@@ -2411,7 +2469,8 @@ struct ApiSink final : Sink {
           multi->any_cancelled = true;
           q->mark_cancelled();
         } else {
-          push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp(), drain_stream_token_ids());
+          push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp(),
+                     drain_stream_token_ids(/*include_unrouted_tail=*/true));
         }
         if (--multi->remaining <= 0 && !multi->finished_stream) {
           multi->finished_stream = true;
@@ -2446,7 +2505,8 @@ struct ApiSink final : Sink {
         } else if (f == Finish::Cancel) {
           q->mark_cancelled();
         } else {
-          push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp(), drain_stream_token_ids());
+          push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp(),
+                     drain_stream_token_ids(/*include_unrouted_tail=*/true));
           if (include_usage) {
             json c = chunk_base();
             c["choices"] = json::array();

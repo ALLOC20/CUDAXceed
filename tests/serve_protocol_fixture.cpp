@@ -8836,13 +8836,15 @@ void test_v110_benchmark_arena_compliance() {
     check(j_ig_chat["choices"][0]["finish_reason"] == "length", "arena chat ignore_eos=true finishes with length");
     check(j_ig_chat["usage"]["completion_tokens"].get<int>() == 9, "arena chat ignore_eos=true hits max_tokens=9");
 
-    // 1d) min_tokens=6 masks EOS through token 6, then allows EOS stop immediately after (visible tokens == 6)
+    // 1d) min_tokens=6 masks EOS through token 6, then allows EOS stop immediately after (visible tokens == 6),
+    // and top_logprobs reflects the post-mask distribution (EOS must not appear as top_logprob while masked).
     auto r_min = api.completions(json{
         {"model", "arena-test-model"},
         {"prompt", "Benchmark control prompt"},
         {"min_tokens", 6},
         {"max_tokens", 10},
         {"temperature", 0},
+        {"logprobs", 1},
         {"vx_return_token_ids", true},
         {"stream", false},
     }.dump());
@@ -8852,6 +8854,12 @@ void test_v110_benchmark_arena_compliance() {
     check(j_min["choices"][0]["token_ids"].size() == 6, "arena min_tokens=6 emits exactly 6 non-EOS tokens");
     for (const auto& tid : j_min["choices"][0]["token_ids"]) {
       check(tid.get<int32_t>() != tok.data().eos, "arena min_tokens=6 masks EOS from first 6 emitted tokens");
+    }
+    const std::string eos_str = tok.token_bytes(tok.data().eos);
+    const auto& min_top_lps = j_min["choices"][0]["logprobs"]["top_logprobs"];
+    check(min_top_lps.is_array() && min_top_lps.size() == 6, "arena min_tokens=6 returns 6 logprob entries");
+    for (size_t li = 0; li < min_top_lps.size(); ++li) {
+      check(!min_top_lps[li].contains(eos_str), "arena min_tokens=6 masked EOS excluded from top_logprobs");
     }
 
     // 1e) min_tokens validation errors (HTTP 400)
@@ -8864,7 +8872,7 @@ void test_v110_benchmark_arena_compliance() {
     check(api.completions(json{{"prompt", "hi"}, {"ignore_eos", "yes"}, {"max_tokens", 8}}.dump()).reply.status == 400,
           "arena non-bool ignore_eos rejected with 400");
 
-    // 1f) min_tokens + grammar where grammar only allows EOS after 1 char must NOT fail ("every token is masked")
+    // 1f) min_tokens + grammar where grammar only allows EOS after 1 char must stop cleanly without leaking EOS
     auto r_mg = api.completions(json{
         {"model", "arena-test-model"},
         {"prompt", "hi"},
@@ -8872,9 +8880,15 @@ void test_v110_benchmark_arena_compliance() {
         {"max_tokens", 6},
         {"temperature", 0},
         {"grammar", R"(root ::= "A")"},
+        {"vx_return_token_ids", true},
         {"stream", false},
     }.dump());
     check(r_mg.reply.status == 200, "arena min_tokens + tight grammar succeeds without mask exhaustion");
+    const json j_mg = json::parse(r_mg.reply.body);
+    check(j_mg["choices"][0]["text"] == "A", "arena min_tokens + tight grammar does not leak EOS into body");
+    check(j_mg["choices"][0]["finish_reason"] == "stop", "arena min_tokens + tight grammar stops cleanly");
+    check(j_mg["choices"][0]["token_ids"].get<std::vector<int32_t>>() == tok.encode("A", false),
+          "arena min_tokens + tight grammar token_ids excludes EOS");
 
     // 1g) HTTP GET /version works without API key (even when api_key is configured)
     vx::serve::HttpConfig hc;
@@ -8973,7 +8987,7 @@ void test_v110_benchmark_arena_compliance() {
     check(streamed_text == "Hi \xED\x95\x9C!", "arena streaming UTF-8 text exact");
     check(streamed_ids == expected, "arena streaming delta_token_ids exact 1:1 match");
 
-    // 2c) Stop string trimming strips stopped tokens from token_ids cleanly
+    // 2c) Stop string trimming strips stopped tokens from token_ids cleanly (both non-stream & streaming)
     const std::vector<int32_t> stop_full = tok.encode("abcSTOPxyz", false);
     const std::vector<int32_t> stop_keep = tok.encode("abc", false);
     backend.set_script(stop_full);
@@ -8992,6 +9006,156 @@ void test_v110_benchmark_arena_compliance() {
     check(j_stop["choices"][0]["token_ids"].get<std::vector<int32_t>>() == stop_keep,
           "arena stop trim token_ids exact");
 
+    // 2d) Overlapping stop-prefix ('EEND' with stop='END') must never leak held stop-prefix IDs in streaming or non-stream
+    const std::vector<int32_t> ov_full = tok.encode("EEND", false);
+    const std::vector<int32_t> ov_keep = tok.encode("E", false);
+    backend.set_script(ov_full);
+    auto r_ov_ns = api.completions(json{
+        {"model", "arena-scripted"},
+        {"prompt", "test"},
+        {"max_tokens", 16},
+        {"temperature", 0},
+        {"stop", json::array({"END"})},
+        {"vx_return_token_ids", true},
+        {"stream", false},
+    }.dump());
+    check(r_ov_ns.reply.status == 200, "arena stop-overlap non-stream status 200");
+    const json j_ov_ns = json::parse(r_ov_ns.reply.body);
+    check(j_ov_ns["choices"][0]["text"] == "E", "arena stop-overlap non-stream text == 'E'");
+    check(j_ov_ns["choices"][0]["token_ids"].get<std::vector<int32_t>>() == ov_keep,
+          "arena stop-overlap non-stream token_ids == [E]");
+
+    backend.set_script(ov_full);
+    auto r_ov_st = api.completions(json{
+        {"model", "arena-scripted"},
+        {"prompt", "test"},
+        {"max_tokens", 16},
+        {"temperature", 0},
+        {"stop", json::array({"END"})},
+        {"vx_return_token_ids", true},
+        {"stream", true},
+    }.dump());
+    check(r_ov_st.stream != nullptr, "arena stop-overlap streaming queue created");
+    std::vector<int32_t> ov_st_ids;
+    std::string ov_st_text;
+    for (;;) {
+      std::string ev;
+      bool timed_out = false;
+      if (!r_ov_st.stream->pop(ev, 5000, timed_out) || timed_out) break;
+      if (ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (!cj.contains("choices") || cj["choices"].empty()) continue;
+      const json& ch = cj["choices"][0];
+      if (ch.contains("text") && ch["text"].is_string()) ov_st_text += ch["text"].get<std::string>();
+      if (ch.contains("delta_token_ids") && ch["delta_token_ids"].is_array()) {
+        for (const auto& tid : ch["delta_token_ids"]) ov_st_ids.push_back(tid.get<int32_t>());
+      }
+    }
+    check(ov_st_text == "E", "arena stop-overlap streaming text == 'E'");
+    check(ov_st_ids == ov_keep, "arena stop-overlap streaming delta_token_ids == [E] (no stop-prefix leak)");
+
+    sched.stop();
+  }
+
+  // 3) Speculative decoding window caps under min_tokens: max_nodes/max_depth/max_tokens_rem must not cross min_tokens
+  {
+    struct MinTokSpecProbeBackend final : vx::serve::Backend {
+      vx::serve::BackendInfo bi;
+      int n_vocab = 0;
+      int32_t eos_id = 0;
+      int step = 0;
+      bool slot_open = false;
+      int pos = 0;
+      std::vector<int> seen_max_nodes;
+      std::vector<int> seen_max_depth;
+      std::vector<int> seen_max_tokens_rem;
+      std::vector<bool> seen_eos_masked;
+
+      MinTokSpecProbeBackend(int nv, int32_t eos) : n_vocab(nv), eos_id(eos) {
+        bi.name = "min-tok-spec-probe";
+        bi.n_vocab = nv;
+        bi.eos = {eos};
+        bi.max_slots = 2;
+        bi.max_context = 512;
+        bi.max_rows = 8;
+        bi.drafter = true;
+      }
+      const vx::serve::BackendInfo& info() const override { return bi; }
+      int open() override { slot_open = true; pos = 0; step = 0; return 0; }
+      void close(int) override { slot_open = false; }
+      int position(int) const override { return pos; }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+        for (auto& it : items) {
+          pos += static_cast<int>(it.tokens.size());
+          if (it.want_logits) {
+            it.logits.assign(static_cast<size_t>(n_vocab), -10.f);
+            it.logits[static_cast<size_t>('1')] = 10.f;  // first token = '1'
+          }
+        }
+      }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override {
+        for (auto& it : items) {
+          seen_max_nodes.push_back(it.policy.max_nodes);
+          seen_max_depth.push_back(it.policy.max_depth);
+          seen_max_tokens_rem.push_back(it.max_tokens_rem);
+          bool eos_banned = false;
+          if (it.cfg) {
+            for (const auto& kv : it.cfg->logit_bias) {
+              if (kv.first == eos_id && std::isinf(kv.second) && kv.second < 0.f) eos_banned = true;
+            }
+          }
+          seen_eos_masked.push_back(eos_banned);
+          // Emit up to 1 + min(max_nodes, max_depth) tokens in this window, respecting active sampler mask
+          const int win_emit = 1 + std::min(it.policy.max_nodes, it.policy.max_depth);
+          const int32_t seq_toks[] = {static_cast<int32_t>('A'), static_cast<int32_t>('2'), eos_id, static_cast<int32_t>('!')};
+          it.out.clear();
+          for (int k = 0; k < win_emit && step < 4; ++k) {
+            int32_t cand = seq_toks[step++];
+            if (cand == eos_id && eos_banned) cand = static_cast<int32_t>('!');
+            it.out.push_back(cand);
+            ++pos;
+          }
+        }
+      }
+      vx::serve::BackendStats stats() const override { return {}; }
+    };
+
+    MinTokSpecProbeBackend probe_backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    sc.policy.max_nodes = 4;
+    sc.policy.max_depth = 4;
+    vx::serve::Scheduler sched(probe_backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "arena-spec-probe";
+    ac.thinking_default = false;
+    ac.reuse = false;
+    ac.share_system_prompt = false;
+    ac.temperature = 0.f;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    auto r_sp = api.completions(json{
+        {"model", "arena-spec-probe"},
+        {"prompt", "hi"},
+        {"min_tokens", 3},
+        {"max_tokens", 4},
+        {"temperature", 0},
+        {"vx_return_token_ids", true},
+        {"stream", false},
+    }.dump());
+    check(r_sp.reply.status == 200, "arena min_tokens spec probe status 200");
+    const json j_sp = json::parse(r_sp.reply.body);
+    check(j_sp["choices"][0]["text"] == "1A2", "arena min_tokens spec stops cleanly at token 4 EOS -> '1A2'");
+    check(j_sp["choices"][0]["finish_reason"] == "stop", "arena min_tokens spec finish_reason == stop");
+    check(probe_backend.seen_max_nodes.size() >= 2, "arena min_tokens spec ran separate boundary window");
+    // Window 0 (generated=1, min_tokens=3): draft cap MUST be min_tokens - generated - 1 == 1
+    check(probe_backend.seen_max_nodes[0] <= 1, "arena min_tokens spec clamps max_nodes <= min_tokens - generated - 1");
+    check(probe_backend.seen_max_depth[0] <= 1, "arena min_tokens spec clamps max_depth <= min_tokens - generated - 1");
+    check(probe_backend.seen_max_tokens_rem[0] <= 2, "arena min_tokens spec clamps max_tokens_rem <= min_tokens - generated");
+    check(probe_backend.seen_eos_masked[0] == true, "arena min_tokens spec masks EOS before min_tokens");
+    // Window 1 (generated=3 == min_tokens): EOS mask MUST be cleared
+    check(probe_backend.seen_eos_masked[1] == false, "arena min_tokens spec clears EOS mask at min_tokens boundary");
     sched.stop();
   }
 }
