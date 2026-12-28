@@ -5495,6 +5495,10 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       const double link_s_per_pass = non_vram_bytes / (eff_link_gbs * 1e9);
       if (!e.tp_dense_active && e.cfg.ep_world <= 1 && e.cfg.max_context >= 524288 && reserve_budget_b < 2.4e9) {
         cfg.sel_rows = std::min(cfg.sel_rows, 64);
+      } else if (e.cfg.card.cc_major == 9 && e.cfg.card.cc_minor == 0 && reserve_budget_b >= 1.5e9) {
+        const char* env_hsel = std::getenv("VX_HOPPER_SEL_ROWS");
+        const int hop_sel = (env_hsel && *env_hsel) ? std::atoi(env_hsel) : 1024;
+        if (hop_sel > cfg.sel_rows) cfg.sel_rows = std::min(hop_sel, std::min(e.cfg.max_context, 2048));
       }
       const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
       auto ws_fn_idx = [&](int c, int s, bool idx_tc_on) {
@@ -5725,9 +5729,14 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       }
     }
     const char* env_sel = std::getenv("VX_PF_TPEP_SEL_ROWS");
+    const char* env_hsel = std::getenv("VX_HOPPER_SEL_ROWS");
+    const bool is_h100 = (e.cfg.card.cc_major == 9 && e.cfg.card.cc_minor == 0);
+    const int hop_sel = (env_hsel && *env_hsel) ? std::atoi(env_hsel) : 1024;
     const int ideal_sel = (env_sel && std::atoi(env_sel) > 0)
                               ? std::atoi(env_sel)
-                              : ((e.cfg.card.cc_major == 7 && e.cfg.card.cc_minor == 0) ? 240 : 256);
+                              : ((e.cfg.card.cc_major == 7 && e.cfg.card.cc_minor == 0)
+                                     ? 240
+                                     : ((is_h100 && free_b >= (1ULL << 30) && hop_sel > 256) ? hop_sel : 256));
     cfg.sel_rows = std::min(free_b >= (340ULL << 20) ? ideal_sel : 128, cfg.sub);
     if (e.D.max_blocks <= e.D.ix_top_blocks || free_b < (300ULL << 20)) cfg.idx_tc = false;
   }

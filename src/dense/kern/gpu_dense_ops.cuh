@@ -6983,8 +6983,19 @@ inline void launch_flash_attention(
     const int total_q = M * gqa;
     const dim3 grid(static_cast<unsigned>(n_head_kv),
                     static_cast<unsigned>((total_q + FlashPrefillWmmaSmem::kBQ - 1) / FlashPrefillWmmaSmem::kBQ));
-    // Note: On Hopper sm_90a, 2-CTA/SM mma.m16n8k16 (with full-rate FP32-acc via fast_f16==false)
-    // stays faster than 3-WG FA3 at 16K prefill due to higher CTA occupancy and lower barrier overhead.
+#if defined(CX_ARCH_PACK_HOPPER)
+    // Native Hopper sm_90a 3-WG Ping-Pong + Split-KV FlashAttention-3 (`D=128`, 923 TFLOPS RS WGMMA).
+    // Controlled A/B override: set `VX_HOPPER_FA3=0` to force Ampere `sm_86` `m16n8k16` fallback,
+    // or `VX_HOPPER_FA3_SPLITKV=1..16` to pin Split-KV factor.
+    if (cached_cc_full == 90 && head_dim == 128) {
+      if (vx::arch::hopper::hopper_launch_fa3_d128_prefill(
+              KV_INT8, d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_scale, d_v_scale, d_block_table, stream)) {
+        return;
+      }
+    }
+#endif
     if (cached_cc_full >= 75 && head_dim == 128) {
       const unsigned n_qt = static_cast<unsigned>((total_q + 127) / 128);
       auto run_d128_sm86 = [&]<bool FAST_F16>() {

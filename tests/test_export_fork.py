@@ -110,6 +110,8 @@ def main() -> int:
 
         dst_hxd = out_root / "HopperXceed-Dense"
         assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_kernels.cu").is_file()
+        assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_decode_sm90.cuh").is_file()
+        assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_fa3_d128_sm90.cuh").is_file()
         assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_wgmma.cuh").is_file()
         assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_tma.cuh").is_file()
         assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_pdl.cuh").is_file()
@@ -122,7 +124,8 @@ def main() -> int:
         ci_bxd = (dst_bxd / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         cm_bxd = (dst_bxd / "CMakeLists.txt").read_text(encoding="utf-8")
         assert "build-linux-arm64-sm121a" in ci_bxd
-        assert "fitq_encoder vtq_encoder" in ci_bxd
+        assert "cmake --build build-cuda -j 2" in ci_bxd
+        assert "cmake --build build-arm64 -j 1" in ci_bxd
         assert (dst_bxd / "tools" / "blackwell" / "convert_hf_dense_blackwell.py").is_file()
         assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_datacenter_policy.h").is_file()
         assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_tma_reduce.cuh").is_file()

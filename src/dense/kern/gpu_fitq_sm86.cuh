@@ -40,6 +40,12 @@
 #if defined(CX_ARCH_PACK_HOPPER)
 #include "arch/hopper/hopper_kernels.h"
 #endif
+#if defined(__has_include)
+#if __has_include("arch/hopper/hopper_decode_sm90.cuh")
+#include "arch/hopper/hopper_decode_sm90.cuh"
+#define VX_HAVE_HOPPER_DECODE_SM90_CUH 1
+#endif
+#endif
 #include "kern/gpu_ggml_dequant_sm86.cuh"
 #include "kern/gpu_ggml_q4k_mmq_sm70.cuh"
 #include "kern/gpu_ggml_q4k_tc_sm70.cuh"
@@ -8484,6 +8490,32 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       nvfp4_attrs_done.mark_done(dev);
     }
+#if defined(VX_HAVE_HOPPER_DECODE_SM90_CUH)
+    if (current_device_cc() == 90) {
+      static vx::gpu::PerDeviceOnce hopper_nvfp4_attrs_done;
+      if (hopper_nvfp4_attrs_done.needs_init(dev, stream)) {
+        (void)cudaFuncSetAttribute(vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 0, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        (void)cudaFuncSetAttribute(vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 1, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        (void)cudaFuncSetAttribute(vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 2, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        (void)cudaFuncSetAttribute(vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 1, false, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 1, true, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 2, false, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 2, true, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 4, false, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 4, true, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        hopper_nvfp4_attrs_done.mark_done(dev);
+      }
+    }
+#endif
     const int sms = current_device_sms();
     const int n_tiles_64 = (N + 63) / 64;
     const int n_tiles_32 = (N + 31) / 32;
@@ -8533,6 +8565,56 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
         if (sub_segs.y[sg]) sub_segs.y[sg] += static_cast<size_t>(m0) * sub_segs.ldy[sg];
       }
       if (mn == 1) {
+#if defined(VX_HAVE_HOPPER_DECODE_SM90_CUH)
+        if (current_device_cc() == 90 && vx::arch::hopper::hopper_nvfp4_m1_v2_enabled()) {
+          const auto sc_hop = get_volta_splitk_scratch(stream);
+          const int nb_pairs = (nb + 1) >> 1;
+          const int S1_hop = (sc_hop.d_ws && sc_hop.d_cnt)
+                                 ? vx::arch::hopper::plan_hopper_nvfp4_splitk(
+                                       n_tiles_32, nb_pairs, sms, /*ctas_per_sm=*/10,
+                                       /*min_units_per_split=*/4, /*max_splits_cap=*/12,
+                                       static_cast<size_t>(N), sc_hop.ws_elems, sc_hop.max_tiles)
+                                 : 1;
+          if (S1_hop <= 1) {
+            if (aligned8) {
+              vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 0, true><<<n_tiles_32, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, sub_segs, accumulate, 1, nullptr, nullptr);
+            } else {
+              vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 0, false><<<n_tiles_32, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, sub_segs, accumulate, 1, nullptr, nullptr);
+            }
+          } else {
+            const dim3 grid_h(static_cast<unsigned>(n_tiles_32), static_cast<unsigned>(S1_hop));
+            const auto tma_p = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+                90, vx::arch::blackwell::compiled_binary_has_tma_reduce_add(), /*det_mode=*/false, S1_hop,
+                sub_segs.nseg, static_cast<int>(sizeof(float)),
+                reinterpret_cast<uintptr_t>(sub_segs.y[0]), 1, N, static_cast<int64_t>(sub_segs.ldy[0]),
+                accumulate, /*linear_epilogue=*/true,
+                vx::arch::hopper::hopper_nvfp4_tma_reduce_enabled());
+            bool launched_tma = false;
+            if (tma_p.use_tma_reduce && aligned8) {
+              if (!tma_p.need_zero_dst ||
+                  cudaMemsetAsync(sub_segs.y[0], 0, static_cast<size_t>(N) * sizeof(float), stream) == cudaSuccess) {
+                vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 2, true><<<grid_h, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, sub_segs, accumulate, S1_hop, nullptr, nullptr);
+                launched_tma = true;
+              } else {
+                (void)cudaGetLastError();
+              }
+            }
+            if (!launched_tma) {
+              if (aligned8) {
+                vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 1, true><<<grid_h, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, sub_segs, accumulate, S1_hop, sc_hop.d_ws, sc_hop.d_cnt);
+              } else {
+                vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 1, false><<<grid_h, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, sub_segs, accumulate, S1_hop, sc_hop.d_ws, sc_hop.d_cnt);
+              }
+            }
+          }
+          continue;
+        }
+#endif
 #if defined(CX_ARCH_PACK_ADA)
         const auto& ada_env = vx::arch::ada::cached_ada_env_config();
         const auto ada_tel = vx::arch::ada::query_ada_telemetry(dev, stream);
@@ -8605,62 +8687,149 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
                 d_w, N, K, x_sub, sub_segs, accumulate, S1, d_ws, d_cnt);
           }
         }
-      } else if (mn <= 8) {
-        if (S <= 1) {
-          if (aligned8) {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, false, true><<<n_tiles_64, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
-          } else {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, false, false><<<n_tiles_64, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
-          }
-        } else {
-          const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S));
-          if (aligned8) {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, true, true><<<grid, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
-          } else {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, true, false><<<grid, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
-          }
-        }
-      } else if (mn <= 16) {
-        if (S <= 1) {
-          if (aligned8) {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, false, true><<<n_tiles_64, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
-          } else {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, false, false><<<n_tiles_64, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
-          }
-        } else {
-          const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S));
-          if (aligned8) {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, true, true><<<grid, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
-          } else {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, true, false><<<grid, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
-          }
-        }
       } else {
-        const int S4 = (sc_max_toks >= 32) ? S : 1;
-        if (S4 <= 1) {
-          if (aligned8) {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, false, true><<<n_tiles_64, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+#if defined(VX_HAVE_HOPPER_DECODE_SM90_CUH)
+        if (current_device_cc() == 90 && vx::arch::hopper::hopper_nvfp4_tc_v2_enabled()) {
+          const auto sc_hop = get_volta_splitk_scratch(stream);
+          if (mn <= 8) {
+            const int n_chunks = (nb + 7) >> 3;
+            const int S_hop = (sc_hop.d_ws && sc_hop.d_cnt)
+                                  ? vx::arch::hopper::plan_hopper_nvfp4_splitk(
+                                        n_tiles_64, n_chunks, sms, 8, 1, 16,
+                                        static_cast<size_t>(8) * static_cast<size_t>(N),
+                                        sc_hop.ws_elems, sc_hop.max_tiles)
+                                  : 1;
+            if (S_hop <= 1) {
+              if (aligned8) {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 1, false, true><<<n_tiles_64, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+              } else {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 1, false, false><<<n_tiles_64, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+              }
+            } else {
+              const dim3 grid_h(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S_hop));
+              if (aligned8) {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 1, true, true><<<grid_h, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, S_hop, sc_hop.d_ws, sc_hop.d_cnt);
+              } else {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 1, true, false><<<grid_h, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, S_hop, sc_hop.d_ws, sc_hop.d_cnt);
+              }
+            }
+          } else if (mn <= 16) {
+            const int n_chunks = (nb + 7) >> 3;
+            const int S_hop = (sc_hop.d_ws && sc_hop.d_cnt)
+                                  ? vx::arch::hopper::plan_hopper_nvfp4_splitk(
+                                        n_tiles_64, n_chunks, sms, 8, 1, 16,
+                                        static_cast<size_t>(16) * static_cast<size_t>(N),
+                                        sc_hop.ws_elems, sc_hop.max_tiles)
+                                  : 1;
+            if (S_hop <= 1) {
+              if (aligned8) {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 2, false, true><<<n_tiles_64, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+              } else {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 2, false, false><<<n_tiles_64, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+              }
+            } else {
+              const dim3 grid_h(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S_hop));
+              if (aligned8) {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 2, true, true><<<grid_h, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, S_hop, sc_hop.d_ws, sc_hop.d_cnt);
+              } else {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 2, true, false><<<grid_h, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, S_hop, sc_hop.d_ws, sc_hop.d_cnt);
+              }
+            }
           } else {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, false, false><<<n_tiles_64, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+            const int n_chunks = (nb + 3) >> 2;
+            const int S_hop = (sc_hop.d_ws && sc_hop.d_cnt)
+                                  ? vx::arch::hopper::plan_hopper_nvfp4_splitk(
+                                        n_tiles_64, n_chunks, sms, 5, 1, 16,
+                                        static_cast<size_t>(32) * static_cast<size_t>(N),
+                                        sc_hop.ws_elems, sc_hop.max_tiles)
+                                  : 1;
+            if (S_hop <= 1) {
+              if (aligned8) {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 4, false, true><<<n_tiles_64, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+              } else {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 4, false, false><<<n_tiles_64, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+              }
+            } else {
+              const dim3 grid_h(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S_hop));
+              if (aligned8) {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 4, true, true><<<grid_h, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, S_hop, sc_hop.d_ws, sc_hop.d_cnt);
+              } else {
+                vx::arch::hopper::k_hopper_nvfp4_sp_tc_sm90<OutSeg4, 4, true, false><<<grid_h, 128, 0, stream>>>(
+                    d_w, N, K, x_sub, mn, sub_segs, accumulate, S_hop, sc_hop.d_ws, sc_hop.d_cnt);
+              }
+            }
+          }
+          continue;
+        }
+#endif
+        if (mn <= 8) {
+          if (S <= 1) {
+            if (aligned8) {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, false, true><<<n_tiles_64, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+            } else {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, false, false><<<n_tiles_64, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+            }
+          } else {
+            const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S));
+            if (aligned8) {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, true, true><<<grid, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+            } else {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, true, false><<<grid, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+            }
+          }
+        } else if (mn <= 16) {
+          if (S <= 1) {
+            if (aligned8) {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, false, true><<<n_tiles_64, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+            } else {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, false, false><<<n_tiles_64, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+            }
+          } else {
+            const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S));
+            if (aligned8) {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, true, true><<<grid, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+            } else {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, true, false><<<grid, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+            }
           }
         } else {
-          const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S4));
-          if (aligned8) {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, true, true><<<grid, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, S4, d_ws, d_cnt);
+          const int S4 = (sc_max_toks >= 32) ? S : 1;
+          if (S4 <= 1) {
+            if (aligned8) {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, false, true><<<n_tiles_64, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+            } else {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, false, false><<<n_tiles_64, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+            }
           } else {
-            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, true, false><<<grid, 128, 0, stream>>>(
-                d_w, N, K, x_sub, mn, sub_segs, accumulate, S4, d_ws, d_cnt);
+            const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S4));
+            if (aligned8) {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, true, true><<<grid, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, S4, d_ws, d_cnt);
+            } else {
+              nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, true, false><<<grid, 128, 0, stream>>>(
+                  d_w, N, K, x_sub, mn, sub_segs, accumulate, S4, d_ws, d_cnt);
+            }
           }
         }
       }
