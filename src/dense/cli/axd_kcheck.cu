@@ -213,6 +213,58 @@ SpecNearTieAudit audit_spec_tree_neartie(
 
 namespace {
 
+// Paged KV on one GPU: a prompt must give the same logits on any physical pages, in sliding and in global layers. A long
+// prompt runs the prefill attention, a short one the decode attention.
+int check_paged_kv_page_placement(int device) {
+  const auto rw = ref::make_synthetic_muse_glimmer_fitq(
+      4, 512, 1024, 256, static_cast<uint32_t>(vx::GgmlType::VTQ_T4), 16, true);
+  const auto V = static_cast<size_t>(rw.spec.n_vocab);
+  const plan::HardwareEnvelope hw = plan::make_preset_card("v100-16g");
+  int failures = 0;
+  for (const bool q8 : {false, true}) {
+    plan::PlanOptions po;
+    po.max_context = 128;
+    po.kv_fp8_or_q8 = q8;
+    engine::EngineConfig cfg;
+    cfg.device = device;
+    cfg.max_context = 128;
+    cfg.exact_fp32_fitq = true;
+    cfg.kv_int8_override = q8;
+    engine::HybridDenseEngine plain(rw, plan::build_split_plan(rw.spec, hw, po), cfg);
+    po.paged_kv_pool_tokens = 256;
+    cfg.paged_kv_pool_tokens = 256;
+    cfg.max_slots = 2;
+    engine::HybridDenseEngine paged(rw, plan::build_split_plan(rw.spec, hw, po), cfg);
+
+    bool finite = true;
+    double max_kl[2] = {0.0, 0.0};
+    const int lengths[2] = {40, 8};
+    for (int k = 0; k < 2; ++k) {
+      // The two slots hold different pages, so at most one of them can match the unpaged row order.
+      for (const int slot : {1, 0}) {
+        std::vector<int32_t> prompt;
+        for (int i = 0; i < lengths[k]; ++i) prompt.push_back((3 + 7 * i + 90 * slot) % 256);
+        std::vector<float> want(V), got(V);
+        plain.reset_kv();
+        (void)plain.prefill(prompt, want.data());
+        (void)paged.prepare_slot_prefix(slot, prompt, /*allow_prefix_share=*/false);
+        (void)paged.prefill_slot(slot, prompt, got.data());
+        for (size_t i = 0; i < V; ++i) {
+          if (!std::isfinite(want[i]) || !std::isfinite(got[i])) finite = false;
+        }
+        max_kl[k] = std::max(max_kl[k], kl_divergence_logits(want.data(), got.data(), static_cast<int>(V)));
+      }
+    }
+    const bool ok = finite && !plain.uses_paged_kv() && paged.uses_paged_kv() &&
+                    plain.uses_int8_kv() == q8 && paged.uses_int8_kv() == q8 &&
+                    max_kl[0] < 1e-5 && max_kl[1] < 1e-5;
+    if (!ok) ++failures;
+    std::printf(" [%s] Paged KV page placement (%s KV) vs unpaged: max_KL %d tokens=%.1e | %d tokens=%.1e\n",
+                ok ? "PASS" : "FAIL", q8 ? "INT8" : "FP16", lengths[0], max_kl[0], lengths[1], max_kl[1]);
+  }
+  return failures;
+}
+
 // Q4_K tensor-core product (Volta): accuracy against FP64, and bits that depend on neither the number of rows, the
 // segments nor the scratch left by an earlier launch.
 int check_q4k_tc_volta() {
@@ -3170,6 +3222,8 @@ int run_gpu_kcheck(int device) {
 
   // ---- Suite 8: v0.7.0 Commercial Engine (Batched/Paged FlashAttn, FP4-KV+FWHT32, GPU LoRA, Gemma4 PLE, Multi-GPU Pipeline, ContinuousBatchScheduler + Logprobs + Embeddings) ----
   {
+    if (kern::gpu::current_device_cc() == 70) failures += check_paged_kv_page_placement(device);
+
     // 8a) Batched FlashAttention (`k_flash_batch_m16n8k16_d128_sm86`) — Contiguous vs Paged KV (`block_tables`) bit-exact & FP32 CPU parity
     {
       constexpr int C_b = 4;
