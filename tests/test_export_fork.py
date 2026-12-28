@@ -122,7 +122,9 @@ def main() -> int:
         ci_bxd = (dst_bxd / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         cm_bxd = (dst_bxd / "CMakeLists.txt").read_text(encoding="utf-8")
         assert "build-linux-arm64-sm121a" in ci_bxd
-        assert "fitq_encoder vtq_encoder" in ci_bxd
+        assert "cmake --build build-cuda -j 2" in ci_bxd
+        assert "cmake --build build-arm64 -j 1" in ci_bxd
+        assert "fitq_encoder" in cm_bxd and "vtq_encoder" in cm_bxd
         assert (dst_bxd / "tools" / "blackwell" / "convert_hf_dense_blackwell.py").is_file()
         assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_datacenter_policy.h").is_file()
         assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_tma_reduce.cuh").is_file()

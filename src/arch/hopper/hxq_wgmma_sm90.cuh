@@ -313,6 +313,7 @@ __global__ void __launch_bounds__(128, 3) k_hxq_atxq_wgmma_fp16_rs_sm90(
           : make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(&sm_x[sl][dst_h]) = v;
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncthreads();
 
     uint32_t qw0[8], qw1[8];

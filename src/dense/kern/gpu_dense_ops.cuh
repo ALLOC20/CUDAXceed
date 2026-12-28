@@ -7045,8 +7045,13 @@ inline void launch_flash_attention(
   }
   // 4-sm70) Unified Volta sm_70 Tensor-Core GQA Decode/SpecDecode/Tree FlashAttention (`1 <= M <= 32`, `D=128`):
   // 16x-64x GQA+M KV reuse + FP32 Tensor Core accum + Split-KV (up to 64 splits within FlashSpecScratch) + Paged KV!
+  static const int sm70_m1_tree = []() {
+    const char* s = std::getenv("VXD_SM70_M1_TREE");
+    return (s && s[0]) ? std::atoi(s) : 2;
+  }();
   if (d_vision_block_id == nullptr && cached_cc_full == 70 && head_dim == 128 &&
-      M >= 1 && M <= 32 && d_positions != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
+      M >= 1 && M <= 32 && d_positions != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0) &&
+      !(((sm70_m1_tree == 1 && !KV_INT8) || sm70_m1_tree >= 2) && !is_sliding && softcap == 0.0f && M == 1 && (n_head / n_head_kv) <= 8 && d_tree_mask == nullptr)) {
     const int gqa = n_head / n_head_kv;
     const int total_q = M * gqa;
     constexpr int kBQ = 64;
