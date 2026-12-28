@@ -2153,6 +2153,11 @@
         ep.max_nodes = std::min<int32_t>(ep.max_nodes, ctx_room);
         if (ep.burst_max_nodes > ctx_room) ep.burst_max_nodes = ctx_room <= 3 ? 0 : ctx_room;
       }
+      if (ep.hard_max_draft >= 0) {
+        ep.max_depth = std::min<int32_t>(ep.max_depth, ep.hard_max_draft);
+        ep.max_nodes = std::min<int32_t>(ep.max_nodes, ep.hard_max_draft);
+        if (ep.burst_max_nodes > ep.hard_max_draft) ep.burst_max_nodes = ep.hard_max_draft;
+      }
     }
     if (pw_overlap()) {  // L1: the accepted successor's chain is already in flight
       if (N != 1) pw_require_idle();

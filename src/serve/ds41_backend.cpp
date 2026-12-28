@@ -1660,7 +1660,7 @@ class Ds41Backend final : public Backend {
           sl.suffix.push_accepted(it.root);
 
           auto is_stop_or_eos = [&](int32_t tk) -> bool {
-            if (is_eos_token(tk)) return true;
+            if (!it.ignore_eos && is_eos_token(tk)) return true;
             return it.stop_tokens != nullptr &&
                    std::find(it.stop_tokens->begin(), it.stop_tokens->end(), tk) != it.stop_tokens->end();
           };
