@@ -4683,6 +4683,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
     if (!gbnf.empty()) g.sampler.grammar = grammar(gbnf, "root", reasoning, gbnf_allow_ws, gbnf_param, gbnf_trigger);
     if (g.sampler.grammar != nullptr) {
+      if (g.ignore_eos) {
+        throw ApiError(400, "ignore_eos=true cannot be combined with grammar or structured output constraints",
+                       "invalid_request_error", "ignore_eos");
+      }
       if (explicit_pos_relax) {
         throw ApiError(400, "vx_relax requires unshaped greedy sampling (temperature 0, no grammar/penalties)",
                        "invalid_request_error", "vx_relax");
@@ -4900,6 +4904,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       g.sampler.grammar = grammar(g_src, "root", false, false, "grammar");
     }
     if (g.sampler.grammar != nullptr) {
+      if (g.ignore_eos) {
+        throw ApiError(400, "ignore_eos=true cannot be combined with grammar or structured output constraints",
+                       "invalid_request_error", "ignore_eos");
+      }
       if (explicit_pos_relax) {
         throw ApiError(400, "vx_relax requires unshaped greedy sampling (temperature 0, no grammar/penalties)",
                        "invalid_request_error", "vx_relax");

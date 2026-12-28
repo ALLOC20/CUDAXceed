@@ -2759,7 +2759,7 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
     // While generated < min_tokens, EOS and stop_tokens are already masked with -INF in min_tok_sampler.
     // If an EOS or stop token is still sampled (e.g. a tight grammar permits only EOS after finishing),
     // honor the stop cleanly so control tokens are never leaked into response text or token_ids.
-    if ((!no_eos_stop && !r.g.ignore_eos &&
+    if ((!no_eos_stop && (!r.g.ignore_eos || r.g.sampler.grammar != nullptr) &&
          std::find(eos.begin(), eos.end(), t) != eos.end()) ||
         std::find(r.g.stop_tokens.begin(), r.g.stop_tokens.end(), t) != r.g.stop_tokens.end()) {
       f = Finish::Stop;
@@ -3351,6 +3351,11 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
     }
   }
   const int min_tok_draft_cap = active_min_tok ? std::max(0, r.g.min_tokens - r.generated - 1) : std::numeric_limits<int>::max();
+  if (active_min_tok) {
+    it.policy.hard_max_draft = (it.policy.hard_max_draft >= 0)
+                                   ? std::min<int32_t>(it.policy.hard_max_draft, static_cast<int32_t>(min_tok_draft_cap))
+                                   : static_cast<int32_t>(min_tok_draft_cap);
+  }
   it.policy.max_nodes = std::min(std::max(0, need - 1), min_tok_draft_cap);
   if (it.policy.max_nodes > 0 &&
       (it.policy.max_depth == 0 || (it.policy.branch <= 1 && r.g.draft_nodes > c_.policy.max_nodes))) {

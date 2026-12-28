@@ -8890,6 +8890,24 @@ void test_v110_benchmark_arena_compliance() {
     check(j_mg["choices"][0]["token_ids"].get<std::vector<int32_t>>() == tok.encode("A", false),
           "arena min_tokens + tight grammar token_ids excludes EOS");
 
+    // 1f2) ignore_eos=true + grammar / structured output is rejected with HTTP 400 (fail-closed)
+    check(api.completions(json{
+              {"model", "arena-test-model"},
+              {"prompt", "hi"},
+              {"ignore_eos", true},
+              {"grammar", R"(root ::= "A")"},
+              {"max_tokens", 6},
+          }.dump()).reply.status == 400,
+          "arena completions ignore_eos=true + grammar rejected with 400");
+    check(api.chat(json{
+              {"model", "arena-test-model"},
+              {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
+              {"ignore_eos", true},
+              {"response_format", {{"type", "json_object"}}},
+              {"max_tokens", 6},
+          }.dump()).reply.status == 400,
+          "arena chat ignore_eos=true + response_format rejected with 400");
+
     // 1g) HTTP GET /version works without API key (even when api_key is configured)
     vx::serve::HttpConfig hc;
     hc.host = "127.0.0.1";
@@ -9158,6 +9176,7 @@ void test_v110_benchmark_arena_compliance() {
       int pos = 0;
       std::vector<int> seen_max_nodes;
       std::vector<int> seen_max_depth;
+      std::vector<int> seen_hard_max_draft;
       std::vector<int> seen_max_tokens_rem;
       std::vector<bool> seen_eos_masked;
 
@@ -9187,6 +9206,7 @@ void test_v110_benchmark_arena_compliance() {
         for (auto& it : items) {
           seen_max_nodes.push_back(it.policy.max_nodes);
           seen_max_depth.push_back(it.policy.max_depth);
+          seen_hard_max_draft.push_back(it.policy.hard_max_draft);
           seen_max_tokens_rem.push_back(it.max_tokens_rem);
           bool eos_banned = false;
           if (it.cfg) {
@@ -9239,13 +9259,15 @@ void test_v110_benchmark_arena_compliance() {
     check(j_sp["choices"][0]["text"] == "1A2", "arena min_tokens spec stops cleanly at token 4 EOS -> '1A2'");
     check(j_sp["choices"][0]["finish_reason"] == "stop", "arena min_tokens spec finish_reason == stop");
     check(probe_backend.seen_max_nodes.size() >= 2, "arena min_tokens spec ran separate boundary window");
-    // Window 0 (generated=1, min_tokens=3): draft cap MUST be min_tokens - generated - 1 == 1
+    // Window 0 (generated=1, min_tokens=3): draft cap & hard_max_draft MUST be min_tokens - generated - 1 == 1
     check(probe_backend.seen_max_nodes[0] <= 1, "arena min_tokens spec clamps max_nodes <= min_tokens - generated - 1");
     check(probe_backend.seen_max_depth[0] <= 1, "arena min_tokens spec clamps max_depth <= min_tokens - generated - 1");
+    check(probe_backend.seen_hard_max_draft[0] == 1, "arena min_tokens spec sets hard_max_draft == min_tokens - generated - 1");
     check(probe_backend.seen_max_tokens_rem[0] <= 2, "arena min_tokens spec clamps max_tokens_rem <= min_tokens - generated");
     check(probe_backend.seen_eos_masked[0] == true, "arena min_tokens spec masks EOS before min_tokens");
-    // Window 1 (generated=3 == min_tokens): EOS mask MUST be cleared
+    // Window 1 (generated=3 == min_tokens): EOS mask & hard_max_draft MUST be cleared
     check(probe_backend.seen_eos_masked[1] == false, "arena min_tokens spec clears EOS mask at min_tokens boundary");
+    check(probe_backend.seen_hard_max_draft[1] < 0, "arena min_tokens spec clears hard_max_draft at min_tokens boundary");
     sched.stop();
   }
 }
