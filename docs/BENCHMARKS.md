@@ -221,5 +221,48 @@ Verified `0 B` spills/stack across `296` Dense + `119` MoE FITQ 2.0 kernels on `
 | 1× V100 Serve `C=2` (agg / pure decode) | `7.34 / 8.40` | **`55.90 / 75.60`** | **agg `7.62×` / pure `9.00×`** (`C=4`: `66.48` `5.13×`; `C=8`: `78.65` `3.75×`) |
 | 1× V100 + 64-core EPYC 7452 CPU AVX2 Offload (`65.1%` FFN) | `0.42` | **`9.60`** | **E2E `22.9×`** (CPU kernel `1,580.3 → 47.3 ms/tok`, `33.4×`, PCIe H2D roofline saturated) |
 
+### 5.6 XQ v2.2 (`VXQ v2.1` / `ATXQ v2` / `TXQ v1` + `XQ-Forge v2.2`): `Qwen3-8B` Quality & Real-Silicon Speed
+
+All `Qwen3-8B` (36 layers / 252 linear projections, `Q8_0` LM head) checkpoints were quantized with `XQ-Forge v2.2` (Block-ActOrder Schur-Complement LDLQ + Asymmetric GPTAQ `asym_alpha=0.25` + `+0 B` Dimensionless Multiplicative-Gain E2E Forward-KL Healing on strictly disjoint `wiki.train.raw`, `64 × 2048 = 131,072` tokens) and evaluated on `wiki.test.raw` (`299,078` total BPE tokens → `146` non-overlapping `2048`-token chunks = `299,008` input tokens with trailing `70` tokens dropped; `146 × 2047 = 298,862` scored next-token targets for both PPL and full-vocab Top-64+tail Forward-KL). All 270 `M=1` instantiations of the `TXQ v1` Roofline decode kernel (`k_txq_dp4a_gemv<KS, 1, NWARPS, ..., SK>` in `src/dense/kern/gpu_xq_v22.cuh`, `KS=3..8`, `(NWARPS, SK) ∈ {(1,1),(2,1),(4,1),(8,1),(8,3)}`) across all 9 GPU architectures (`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`) compile with `0 B` register spills (`39–66 regs`, `<= 8,704 B` SMEM).
+
+#### 5.6.1 `Qwen3-8B` WikiText-2 Test Quality (`seq = 2048`, `146` Chunks = `299,008` Input / `298,862` Scored Tokens)
+
+| Configuration | Eff. `bpw` | GGUF Size | Scale Mode | Pre-Heal PPL | Pre-Heal Test KL | Post `+0 B` Heal PPL | Post-Heal Test KL |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
+| `Q8_0` Teacher Reference | `8.500` | `8.11 GiB` | `Blk32` | `9.7397` | `0.0000` | — | — |
+| **`VXQ_T4.0-Fast`** (`Q2` 1-IMAD) | `4.125` | `4.574 GiB` | `Blk128F16` | **`9.8598`** | **`0.0162`** | **`9.6218`**\* | **`0.0170`** |
+| **`VXQ_T3.5`** | `3.625` | `4.169 GiB` | `Blk128F16` | **`9.9761`** | **`0.0325`** | **`9.6068`**\* | **`0.0307`** |
+| **`VXQ_T3.0`** | `3.125` | `3.765 GiB` | `Blk128F16` | **`10.1784`** | **`0.0625`** | **`9.7137`**\* | **`0.0546`** |
+| **`TXQ_T3.0` (`1D-0OutHad`)** | **`3.008`** | **`3.669 GiB`** | `RowF32` | **`10.1843`** | **`0.0703`** | **`9.8376`** (`+1.00%`) | **`0.0602`** (`-14.4%`) |
+| **`TXQ_T2.5` (`1D-0OutHad`)** | **`2.508`** | **`3.265 GiB`** | `RowF32` | **`10.7298`** | **`0.1344`** | **`10.0698`** (`+3.39%`) | **`0.1050`** (`-21.9%`) |
+| **`VXQ_T2.0`** | **`2.125`** | **`2.957 GiB`** | `Blk128F16` | **`11.7020`** | **`0.2716`** | **`10.4818`** (`+7.62%`) | **`0.1904`** (`-29.9%`) |
+| **`TXQ_T2.0` (`1D-0OutHad`)** | **`2.008`** | **`2.861 GiB`** | `RowF32` | **`11.9490`** | **`0.2886`** | **`10.6359`** (`+9.20%`) | **`0.1956`** (`-32.2%`) |
+| `TXQ-2D` (2D Double-Had A/B) | `2.008` | — | `RowF32` | `11.8066` | `0.2646` | `10.6517` (`+9.36%`) | `0.1939` |
+| `TXQ_T2.0` RTN (Ablation) | `2.008` | — | `RowF32` | `45.9511` | `1.7604` | `45.9511` | `1.7604` |
+
+> *\*`VXQ` (`Blk128F16`, `54.26M` FP16 block scales) lowers Teacher Forward-KL while gaining mild in-domain calibration on `wiki.test.raw`, so Pre-Heal PPL, Post-Heal PPL, and Teacher Forward-KL are all reported side by side.*
+
+#### 5.6.2 Real-Silicon Runtime Speed (`Qwen3-8B`, 100% Full-VRAM, `sparkDash` / `sparkDash-KO` `code_c1` & `code_c16`, Pure-AR `T=0.0`, `--no-drafter`, Best-of-3)
+
+**Volta `sm_70` (`Tesla V100-SXM2-16GB`, 80 SMs, `815 GB/s` HBM2, `Q8_0` LM head)**:
+
+| Configuration | Size | `1×` Decode (EN / KO) | `2× NVLink TP=2` | `4K / 16K / 32K` Pure Prefill (`tok/s`) | `C=16` Pure Decode (`agg`, `TTFT`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `Q8_0` Reference | `8.11 GiB` | `80.26` | `119.63` | `3,473.1 / 2,428.4 / 1,780.6` | `249.82` (`167.50`, `255.8 ms`) |
+| **`VXQ_T4.0-Fast`** | `4.57 GiB` | **`127.20`** / `126.65` | **`166.22`** | `3,591.0 / 2,485.9 / 1,804.7` | **`881.45`** (`774.65`, `21.1 ms`, `4.62×`) |
+| **`VXQ_T3.5`** | `4.17 GiB` | **`117.09`** / `116.88` | **`153.44`** | `3,571.8 / 2,487.7 / 1,810.2` | **`853.74`** (`753.69`, `21.1 ms`, `4.50×`) |
+| **`VXQ_T3.0`** | `3.77 GiB` | **`120.42`** / `120.33` | **`175.86`** | `3,571.4 / 2,486.1 / 1,809.4` | **`851.18`** (`751.71`, `21.1 ms`, `4.49×`) |
+| **`VXQ_T2.0`** | `2.96 GiB` | **`150.50`** / `150.64` (`1.88×`) | **`207.66`** (`1.74×`) | `3,593.4 / 2,487.9 / 1,803.9` | **`932.66`** (`814.31`, `21.0 ms`, **`4.86×`**) |
+| **`TXQ_T3.0`** (`PRMT` `W=8/SK=3`) | `3.67 GiB` | **`132.14`** (`+19.3%`) | **`169.20`** | **`3,619.0 / 2,504.0 / 1,807.7`** | `576.77` (`462.79`, `56.4 ms`, `2.76×`) |
+| **`TXQ_T2.5`** (`PRMT` `W=8/SK=3`) | `3.27 GiB` | **`135.78`** / `135.30` | **`170.94`** | — | — |
+| **`TXQ_T2.0`** (`PRMT` `W=8/SK=3`) | `2.86 GiB` | **`141.96`** / `141.76` (`1.77×`) | **`191.36`** (`1.60×`) | `3,610.2 / 2,495.2 / 1,812.1` | `535.92` (`429.64`, `54.9 ms`, `2.56×`) |
+
+**Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, 28 SMs, `335 GB/s` GDDR6, Windows 11 WDDM, MSVC 19.44 `/W4 /WX` + CUDA 12.9, `Q8_0` LM head)**:
+
+| Configuration | Size | `1×` Decode (EN / KO) | `4K / 16K / 32K` Pure Prefill (`tok/s`) | `C=16` Pure Decode (`agg`, `kv=int8 ctx=1024`) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`TXQ_T3.0`** (`PRMT` `W=8/SK=3`) | `3.67 GiB` | **`69.16`** / **`69.38`** (`+10.8%`) | **`2,067.6 / 1,472.9 / 1,051.5`** | **`564.30`** (`496.09`, `TTFT 32.9 ms`) |
+| **`TXQ_T2.0`** (`PRMT` `W=8/SK=3`) | `2.86 GiB` | **`75.03`** / **`75.24`** (`+16.4%`) | **`2,126.0 / 1,592.1 / 1,065.5`** | **`546.38`** (`481.12`, `TTFT 32.0 ms`) |
+
 > [!NOTE]
-> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final and V100 FITQ 2.0 roofline).
+> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final, V100 FITQ 2.0 roofline, and verified XQ v2.2 real-silicon verification logs).

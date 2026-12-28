@@ -906,27 +906,51 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     }
   }
 
-  // 4. Hybrid FFN split across VRAM, Async PCIe DMA (GPU), and Dual-NUMA INT8-AVX2 (CPU, FITQ-128 & FITQ 1.0).
-  // Non-FITQ types (e.g. VTQ, K-quants) lack pre-unpacked INT8 AVX2 CPU kernels and fall back to scalar dequant on CPU,
-  // so route 100% of spilled non-FITQ blocks through fast GPU PCIe DMA slabs instead of scalar CPU offload!
+  // 4. Hybrid FFN split across VRAM, Async PCIe DMA (GPU), and Dual-NUMA INT8-AVX2 (CPU, FITQ-128, XQ v2.2 & FITQ 1.0).
+  // Non-FITQ/non-XQ types (e.g. VTQ, K-quants) lack pre-unpacked INT8 AVX2 CPU kernels and fall back to scalar dequant on CPU,
+  // so route 100% of spilled non-FITQ/non-XQ blocks through fast GPU PCIe DMA slabs instead of scalar CPU offload!
   bool all_layers_gated = true;
   bool all_fitq1_packed = true;
+  bool all_layers_fitq_gguf = true;
+  bool all_layers_cpu_avx2_gguf = true;
+  std::vector<bool> layer_has_xq(static_cast<size_t>(m.n_layer), false);
+  std::vector<bool> layer_has_txq(static_cast<size_t>(m.n_layer), false);
+  auto is_fitq128_t = [](uint32_t t) {
+    return t >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
+           t <= static_cast<uint32_t>(vx::GgmlType::FITQ_T5);
+  };
+  auto is_cpu_avx2_t = [&](uint32_t t) {
+    return is_fitq128_t(t) || vx::ggml_is_xq_v22(t);
+  };
   for (int l = 0; l < m.n_layer; ++l) {
-    if (!m.layers[l].has_ffn_gate) all_layers_gated = false;
-    const uint32_t ft = m.layers[l].eff_ffn_down_type();
-    if (!(ft >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
-          ft <= static_cast<uint32_t>(vx::GgmlType::FITQ_T5))) {
+    const auto& ls = m.layers[l];
+    if (!ls.has_ffn_gate) all_layers_gated = false;
+    const uint32_t gt = ls.has_ffn_gate ? ls.eff_ffn_gate_type() : ls.eff_ffn_up_type();
+    const uint32_t ut = ls.eff_ffn_up_type();
+    const uint32_t dt = ls.eff_ffn_down_type();
+    if (!is_fitq128_t(dt)) {
       all_fitq1_packed = false;
+    }
+    if (!is_fitq128_t(gt) || !is_fitq128_t(ut) || !is_fitq128_t(dt)) {
+      all_layers_fitq_gguf = false;
+    }
+    if (!is_cpu_avx2_t(gt) || !is_cpu_avx2_t(ut) || !is_cpu_avx2_t(dt) ||
+        gt != ut || ut != dt) {
+      all_layers_cpu_avx2_gguf = false;
+    }
+    if (vx::ggml_is_xq_v22(gt) || vx::ggml_is_xq_v22(ut) || vx::ggml_is_xq_v22(dt)) {
+      layer_has_xq[static_cast<size_t>(l)] = true;
+    }
+    if (vx::ggml_is_txq(gt) || vx::ggml_is_txq(ut) || vx::ggml_is_txq(dt)) {
+      layer_has_txq[static_cast<size_t>(l)] = true;
     }
   }
   const bool is_fitq_c = m.is_fitq_container();
   const bool ffn_is_fitq = all_layers_gated &&
                            ((is_fitq_c && all_fitq1_packed) ||
-                            (!is_fitq_c &&
-                             m.ffn_type >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
-                             m.ffn_type <= static_cast<uint32_t>(vx::GgmlType::FITQ_T5)));
+                            (!is_fitq_c && all_layers_cpu_avx2_gguf));
   const bool allow_cpu_ffn = opts.enable_cpu_avx2_overlap && (ffn_is_fitq || !opts.enable_pcie_dma_overlap);
-  const double skip_r = (!is_fitq_c && ffn_is_fitq && m.act == model::ActKind::GeGLU)
+  const double skip_r = (!is_fitq_c && all_layers_gated && all_layers_fitq_gguf && m.act == model::ActKind::GeGLU)
                             ? std::clamp(opts.cpu_geglu_skip_ratio, 0.0, 0.85)
                             : 0.0;
   const bool use_vram_gate_router = allow_cpu_ffn && (skip_r > 0.01);
@@ -1054,12 +1078,13 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     }
     const uint64_t b_per_blk = (tot > 0) ? (layer_ffn_eff(l) / static_cast<uint64_t>(tot)) : 0;
     const uint64_t gate_b_per_blk = b_per_blk / 3;
+    const bool layer_allow_cpu = allow_cpu_ffn;
 
     int v_blk = (static_cast<int>(std::floor(tot * vram_frac + 1e-9)) / align) * align;
     int over = tot - v_blk;
     int d_blk = 0, c_blk = 0;
     if (over > 0) {
-      if (opts.enable_pcie_dma_overlap && allow_cpu_ffn) {
+      if (opts.enable_pcie_dma_overlap && layer_allow_cpu) {
         const int max_d_aligned = (over / align) * align;
         d_blk = std::clamp(static_cast<int>(std::nearbyint((over * dma_share) / align)) * align, 0, max_d_aligned);
         c_blk = over - d_blk;
@@ -1075,7 +1100,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     while (v_blk > 0 && vram_need_l > rem_vram) {
       const int step = std::min(v_blk, align);
       v_blk -= step;
-      if (opts.enable_pcie_dma_overlap && !allow_cpu_ffn) d_blk += step;
+      if (opts.enable_pcie_dma_overlap && !layer_allow_cpu) d_blk += step;
       else c_blk += step;
       vram_need_l = static_cast<uint64_t>(v_blk) * b_per_blk +
                     (use_vram_gate_router ? static_cast<uint64_t>(c_blk) * gate_b_per_blk : 0ull);

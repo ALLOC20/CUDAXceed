@@ -647,6 +647,30 @@ __device__ __forceinline__ void mma_m16n8k32_f16_e4m3(
 // Blackwell architecture-accelerated FP4 feature guards (sm_100a, sm_103a, sm_120a, sm_121a):
 // - VX_ARCH_HAS_HW_FP4_CVT: hardware cvt.rn.f16x2.e2m1x2 & cvt.rn.satfinite.e2m1x2.f32 on sm_100a, sm_103a, sm_120a, sm_121a.
 // - VX_ARCH_HAS_MMA_SM120_FP4: warp-level mma.sync...kind::f8f6f4 / kind::mxf4nvf4.block_scale on sm_120a & sm_121a.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900) && ( \
+    defined(__CUDA_ARCH_FEAT_SM90_ALL) || \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ == 900))
+#define VX_ARCH_HAS_WGMMA_SM90 1
+#else
+#define VX_ARCH_HAS_WGMMA_SM90 0
+#endif
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100) && ( \
+    defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000 && __CUDA_ARCH_FAMILY_SPECIFIC__ < 1100))
+#define VX_ARCH_HAS_TCGEN05_SM100 1
+#else
+#define VX_ARCH_HAS_TCGEN05_SM100 0
+#endif
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1030) && ( \
+    defined(__CUDA_ARCH_FEAT_SM103_ALL) || \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ == 1030))
+#define VX_ARCH_HAS_TCGEN05_SM103 1
+#else
+#define VX_ARCH_HAS_TCGEN05_SM103 0
+#endif
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && ( \
     defined(__CUDA_ARCH_FEAT_SM100_ALL) || \
     defined(__CUDA_ARCH_FEAT_SM103_ALL) || \
@@ -817,6 +841,49 @@ __device__ __forceinline__ void mma_m16n8k32_mxfp8_ue8m0(
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb) {
   mma_m16n8k32_mxfp8_ue8m0_sel<0>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+}
+
+// Native Blackwell 5th-gen Block-Scaled MXFP6 E2M3 (`mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.f32.e2m3.e2m3.f32.ue8m0`, sm_120a/121a)
+// Silicon Atlas Law: 1.00x (2,046 F/SM/c) on Workstation RTX PRO 6000..4000; 0.50x on GeForce RTX 5090..5060 (guard via live probe!).
+template <int KS = 0>
+__device__ __forceinline__ void mma_m16n8k32_mxfp6_e2m3_ue8m0_sel(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa, uint32_t sfb) {
+#if VX_ARCH_HAS_MMA_SM120_FP4
+  constexpr uint16_t kBid = static_cast<uint16_t>(KS);
+  constexpr uint16_t kTid = 0;
+  asm volatile(
+      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m3.e2m3.f32.ue8m0 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+      "{%10}, {%11, %12}, {%13}, {%14, %15};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1; (void)sfa; (void)sfb;
+#endif
+}
+
+// Native Blackwell 5th-gen Unscaled FP6 E3M2 (`kind::f8f6f4.m16n8k32.row.col.f32.e3m2.e3m2.f32`, sm_120a/121a)
+__device__ __forceinline__ void mma_m16n8k32_fp6_e3m2_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if VX_ARCH_HAS_MMA_SM120_FP4
+  asm volatile(
+      "mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e3m2.e3m2.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1;
+#endif
 }
 
 // Blackwell sm_120a GeForce Law 1 full-rate unit-scale MXFP8 MMA (2.00x over plain FP8->FP32 MMA!).
@@ -1041,6 +1108,103 @@ static inline bool compiled_binary_has_sm120a_fp4(cudaStream_t /*stream*/ = null
   cudaFuncAttributes attr{};
   const bool ok =
       (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(k_probe_compiled_sm120a_fp4)) == cudaSuccess) &&
+      (attr.sharedSizeBytes >= sizeof(int) * 4);
+  if (!ok) (void)cudaGetLastError();
+  if (dev < 64) cached[dev] = ok ? 1 : -1;
+  return ok;
+}
+
+static __global__ void k_probe_compiled_sm90a_wgmma(int* out) {
+#if VX_ARCH_HAS_WGMMA_SM90
+  __shared__ int s_sm90a_marker[4];
+  const unsigned idx = threadIdx.x & 3u;
+  s_sm90a_marker[idx] = out ? out[idx] : 1;
+  __syncthreads();
+  if (out) *out = s_sm90a_marker[(idx + 1u) & 3u];
+#else
+  if (out) *out = 0;
+#endif
+}
+
+static inline bool compiled_binary_has_sm90a_wgmma(cudaStream_t /*stream*/ = nullptr) {
+  static int8_t cached[64] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (dev < 64 && cached[dev] != 0) return cached[dev] > 0;
+  int maj = 0, minr = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      maj != 9 || minr != 0) {
+    if (dev < 64) cached[dev] = -1;
+    return false;
+  }
+  cudaFuncAttributes attr{};
+  const bool ok =
+      (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(k_probe_compiled_sm90a_wgmma)) == cudaSuccess) &&
+      (attr.sharedSizeBytes >= sizeof(int) * 4);
+  if (!ok) (void)cudaGetLastError();
+  if (dev < 64) cached[dev] = ok ? 1 : -1;
+  return ok;
+}
+
+static __global__ void k_probe_compiled_sm100a_tcgen05(int* out) {
+#if VX_ARCH_HAS_TCGEN05_SM100
+  __shared__ int s_sm100a_marker[4];
+  const unsigned idx = threadIdx.x & 3u;
+  s_sm100a_marker[idx] = out ? out[idx] : 1;
+  __syncthreads();
+  if (out) *out = s_sm100a_marker[(idx + 1u) & 3u];
+#else
+  if (out) *out = 0;
+#endif
+}
+
+static inline bool compiled_binary_has_sm100a_tcgen05(cudaStream_t /*stream*/ = nullptr) {
+  static int8_t cached[64] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (dev < 64 && cached[dev] != 0) return cached[dev] > 0;
+  int maj = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj != 10) {
+    if (dev < 64) cached[dev] = -1;
+    return false;
+  }
+  cudaFuncAttributes attr{};
+  const bool ok =
+      (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(k_probe_compiled_sm100a_tcgen05)) == cudaSuccess) &&
+      (attr.sharedSizeBytes >= sizeof(int) * 4);
+  if (!ok) (void)cudaGetLastError();
+  if (dev < 64) cached[dev] = ok ? 1 : -1;
+  return ok;
+}
+
+static __global__ void k_probe_compiled_sm75_imma(int* out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  __shared__ int s_sm75_imma_marker[4];
+  const unsigned idx = threadIdx.x & 3u;
+  s_sm75_imma_marker[idx] = out ? out[idx] : 1;
+  __syncthreads();
+  if (out) *out = s_sm75_imma_marker[(idx + 1u) & 3u];
+#else
+  if (out) *out = 0;
+#endif
+}
+
+static inline bool compiled_binary_has_sm75_imma(cudaStream_t /*stream*/ = nullptr) {
+  static int8_t cached[64] = {};  // 0=unprobed, 1=supported, -1=unsupported
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (dev < 64 && cached[dev] != 0) return cached[dev] > 0;
+  int maj = 0, minr = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      (maj * 10 + minr) < 75) {
+    if (dev < 64) cached[dev] = -1;
+    return false;
+  }
+  cudaFuncAttributes attr{};
+  const bool ok =
+      (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(k_probe_compiled_sm75_imma)) == cudaSuccess) &&
       (attr.sharedSizeBytes >= sizeof(int) * 4);
   if (!ok) (void)cudaGetLastError();
   if (dev < 64) cached[dev] = ok ? 1 : -1;
