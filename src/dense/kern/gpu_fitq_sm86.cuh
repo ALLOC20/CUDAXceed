@@ -301,7 +301,8 @@ static __global__ void __launch_bounds__(256, 4) k_quantize_fitq_act128(
   const int lane = tid & 31;
   const int nb = K >> 7;
   const int total_blks = M * nb;
-  for (int idx = static_cast<int>(blockIdx.x) * 8 + warp; idx < total_blks; idx += static_cast<int>(gridDim.x) * 8) {
+  const int nwarps = static_cast<int>(blockDim.x) >> 5;
+  for (int idx = static_cast<int>(blockIdx.x) * nwarps + warp; idx < total_blks; idx += static_cast<int>(gridDim.x) * nwarps) {
     const int r = idx / nb;
     const int b = idx - r * nb;
     const float* src = x + static_cast<size_t>(r) * ldx + b * 128 + lane * 4;
@@ -590,7 +591,8 @@ static __global__ void __launch_bounds__(256, 4) k_glu_activate_and_rot128(
   const int lane = tid & 31;
   const int nb = n_slice >> 7;
   const int total_blks = M * nb;
-  for (int idx = static_cast<int>(blockIdx.x) * 8 + warp; idx < total_blks; idx += static_cast<int>(gridDim.x) * 8) {
+  const int nwarps = static_cast<int>(blockDim.x) >> 5;
+  for (int idx = static_cast<int>(blockIdx.x) * nwarps + warp; idx < total_blks; idx += static_cast<int>(gridDim.x) * nwarps) {
     const int r = idx / nb;
     const int b = idx - r * nb;
     const size_t off = static_cast<size_t>(r) * n_slice + b * 128 + lane * 4;
@@ -6118,10 +6120,151 @@ inline void launch_quantize_fitq_act(cudaStream_t stream, const float* d_x, int 
                                      bool vtq_r64 = false,
                                      bool allow_adapair = true) {
   const int total_blks = M * (K / 128);
-  const int grid = std::min(1024, (total_blks + 7) / 8);
   const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
-  if (grid > 0) {
-    k_quantize_fitq_act128<<<grid, 256, 0, stream>>>(d_x, ldx, M, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, use_ada);
+  if (total_blks > 0) {
+    if (total_blks <= 128) {
+      k_quantize_fitq_act128<<<total_blks, 32, 0, stream>>>(d_x, ldx, M, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, use_ada);
+    } else {
+      const int grid = std::min(1024, (total_blks + 7) / 8);
+      k_quantize_fitq_act128<<<grid, 256, 0, stream>>>(d_x, ldx, M, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, use_ada);
+    }
+  }
+}
+
+// Wide 1024-thread (32-warp) Fused RMSNorm + R_128 FWHT for small-M (`M<=8`, `D>=2048`):
+// Executes all 32 128-element FWHT blocks of D=4096 in ONE single parallel wave (4x fewer serial rounds)!
+static __global__ void __launch_bounds__(1024, 1) k_rmsnorm_and_rot128_wide(
+    const float* __restrict__ x, int ldx,
+    const float* __restrict__ w, int D, float eps, bool add_unit_offset,
+    float* __restrict__ y_opt, int ldy,
+    float* __restrict__ y_mapped_opt, int ldm,
+    FitqAct128* __restrict__ xq,
+    float* __restrict__ x_rot_fp32,
+    float* __restrict__ x_sum_fp32,
+    __half* __restrict__ x_rot_f16,
+    bool vtq_r64 = false,
+    FitqAct128* __restrict__ xq_mapped_opt = nullptr,
+    uint32_t* __restrict__ done_cnt_dev = nullptr,
+    volatile uint32_t* __restrict__ ready_flag_mapped = nullptr,
+    uint32_t ready_tag = 0,
+    bool vtq_adapair = false) {
+  __shared__ float warp_sums[32];
+  __shared__ float s_bcast;
+  const int m = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const float* xm = x + static_cast<size_t>(m) * ldx;
+  float* ym = y_opt ? (y_opt + static_cast<size_t>(m) * ldy) : nullptr;
+  float* mm = y_mapped_opt ? (y_mapped_opt + static_cast<size_t>(m) * ldm) : nullptr;
+
+  float sq = 0.0f;
+  const int nb = D >> 7;
+  const bool vec4 = ((ldx & 3) == 0);
+  if (vec4 && D == 4096) {
+    // Fast path for D=4096: keep the single float4 load per thread live in registers!
+    const int base = warp * 128 + lane * 4;
+    const float4 xv = __ldg(reinterpret_cast<const float4*>(xm + base));
+    sq = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, mask);
+    if (lane == 0) warp_sums[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+      float tot = warp_sums[lane];
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
+      if (lane == 0) s_bcast = rsqrtf(tot * (1.0f / 4096.0f) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_bcast;
+    float v0, v1, v2, v3;
+    if (w) {
+      const float4 wv = __ldg(reinterpret_cast<const float4*>(w + base));
+      v0 = xv.x * (inv_rms * (add_unit_offset ? (1.0f + wv.x) : wv.x));
+      v1 = xv.y * (inv_rms * (add_unit_offset ? (1.0f + wv.y) : wv.y));
+      v2 = xv.z * (inv_rms * (add_unit_offset ? (1.0f + wv.z) : wv.z));
+      v3 = xv.w * (inv_rms * (add_unit_offset ? (1.0f + wv.w) : wv.w));
+    } else {
+      v0 = xv.x * inv_rms; v1 = xv.y * inv_rms; v2 = xv.z * inv_rms; v3 = xv.w * inv_rms;
+    }
+    if (ym && ((ldy & 3) == 0)) *reinterpret_cast<float4*>(ym + base) = make_float4(v0, v1, v2, v3);
+    else if (ym) { ym[base] = v0; ym[base + 1] = v1; ym[base + 2] = v2; ym[base + 3] = v3; }
+    if (mm && ((ldm & 3) == 0)) *reinterpret_cast<float4*>(mm + base) = make_float4(v0, v1, v2, v3);
+    else if (mm) { mm[base] = v0; mm[base + 1] = v1; mm[base + 2] = v2; mm[base + 3] = v3; }
+    store_rot128_outputs(v0, v1, v2, v3, m, warp, 32, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, xq_mapped_opt, vtq_adapair);
+  } else {
+    if (vec4 && ((D & 3) == 0)) {
+      const int D4 = D >> 2;
+      const float4* x4 = reinterpret_cast<const float4*>(xm);
+      for (int i = tid; i < D4; i += 1024) {
+        const float4 v4 = __ldg(x4 + i);
+        sq += v4.x * v4.x + v4.y * v4.y + v4.z * v4.z + v4.w * v4.w;
+      }
+    } else {
+      for (int i = tid; i < D; i += 1024) {
+        const float v = xm[i];
+        sq += v * v;
+      }
+    }
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, mask);
+    if (lane == 0) warp_sums[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+      float tot = warp_sums[lane];
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
+      if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_bcast;
+    for (int b = warp; b < nb; b += 32) {
+      const int base = b * 128 + lane * 4;
+      float v0, v1, v2, v3;
+      if (vec4) {
+        const float4 xv = __ldg(reinterpret_cast<const float4*>(xm + base));
+        if (w) {
+          const float4 wv = __ldg(reinterpret_cast<const float4*>(w + base));
+          v0 = xv.x * (inv_rms * (add_unit_offset ? (1.0f + wv.x) : wv.x));
+          v1 = xv.y * (inv_rms * (add_unit_offset ? (1.0f + wv.y) : wv.y));
+          v2 = xv.z * (inv_rms * (add_unit_offset ? (1.0f + wv.z) : wv.z));
+          v3 = xv.w * (inv_rms * (add_unit_offset ? (1.0f + wv.w) : wv.w));
+        } else {
+          v0 = xv.x * inv_rms; v1 = xv.y * inv_rms; v2 = xv.z * inv_rms; v3 = xv.w * inv_rms;
+        }
+        if (ym && ((ldy & 3) == 0)) *reinterpret_cast<float4*>(ym + base) = make_float4(v0, v1, v2, v3);
+        else if (ym) { ym[base] = v0; ym[base + 1] = v1; ym[base + 2] = v2; ym[base + 3] = v3; }
+        if (mm && ((ldm & 3) == 0)) *reinterpret_cast<float4*>(mm + base) = make_float4(v0, v1, v2, v3);
+        else if (mm) { mm[base] = v0; mm[base + 1] = v1; mm[base + 2] = v2; mm[base + 3] = v3; }
+      } else {
+        float v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          float sc = inv_rms;
+          if (w) { const float wi = w[base + u]; sc *= (add_unit_offset ? (1.0f + wi) : wi); }
+          v[u] = xm[base + u] * sc;
+          if (ym) ym[base + u] = v[u];
+          if (mm) mm[base + u] = v[u];
+        }
+        v0 = v[0]; v1 = v[1]; v2 = v[2]; v3 = v[3];
+      }
+      store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, xq_mapped_opt, vtq_adapair);
+    }
+  }
+  if (ready_flag_mapped != nullptr) {
+    __syncthreads();
+    if (tid == 0) {
+      __threadfence_system();
+      if (gridDim.x == 1u || done_cnt_dev == nullptr) {
+        *ready_flag_mapped = ready_tag;
+      } else if (atomicAdd(done_cnt_dev, 1u) == (gridDim.x - 1u)) {
+        *done_cnt_dev = 0u;
+        __threadfence_system();
+        *ready_flag_mapped = ready_tag;
+      }
+    }
   }
 }
 
@@ -6143,6 +6286,17 @@ inline void launch_rmsnorm_and_fitq_act(cudaStream_t stream,
                                         bool allow_adapair = true) {
   if (M <= 0 || D <= 0) return;
   const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
+  static const int rms_wide = []() {
+    const char* s = std::getenv("VX_RMS_ROT_WIDE");
+    return (s && s[0]) ? std::atoi(s) : 1;
+  }();
+  if (rms_wide != 0 && M <= 8 && D >= 2048 && ((D & 127) == 0)) {
+    k_rmsnorm_and_rot128_wide<<<static_cast<unsigned>(M), 1024, 0, stream>>>(
+        d_x, ldx, d_w, D, eps, add_unit_offset, d_y_opt, ldy, d_y_mapped_opt, ldm,
+        d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64,
+        d_xq_mapped_opt, d_done_cnt, d_ready_flag_mapped, ready_tag, use_ada);
+    return;
+  }
   k_rmsnorm_and_rot128<<<static_cast<unsigned>(M), 256, 0, stream>>>(
       d_x, ldx, d_w, D, eps, add_unit_offset, d_y_opt, ldy, d_y_mapped_opt, ldm,
       d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64,
@@ -6160,11 +6314,16 @@ inline void launch_glu_and_fitq_act(cudaStream_t stream,
                                     bool vtq_r64 = false,
                                     bool allow_adapair = true) {
   const int total_blks = M * (n_slice / 128);
-  const int grid = std::min(1024, (total_blks + 7) / 8);
   const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
-  if (grid > 0) {
-    k_glu_activate_and_rot128<<<grid, 256, 0, stream>>>(
-        d_gate, d_up, M, n_slice, is_geglu, d_h_opt, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, use_ada);
+  if (total_blks > 0) {
+    if (total_blks <= 128) {
+      k_glu_activate_and_rot128<<<total_blks, 32, 0, stream>>>(
+          d_gate, d_up, M, n_slice, is_geglu, d_h_opt, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, use_ada);
+    } else {
+      const int grid = std::min(1024, (total_blks + 7) / 8);
+      k_glu_activate_and_rot128<<<grid, 256, 0, stream>>>(
+          d_gate, d_up, M, n_slice, is_geglu, d_h_opt, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, use_ada);
+    }
   }
 }
 
@@ -8975,6 +9134,25 @@ inline void dispatch_vxq2_linear_typed(
           })) {
     return;
   }
+  // Volta/Turing (sm_70/sm_75) M=1 Native u8x4 dp4a.u32.s32 + sum_a Cooperative Split-K (0x6000-free, 6x fewer dot ops!)
+  static const int vxq_m1_dp4a = []() {
+    const char* s = std::getenv("VX_VXQ_M1_DP4A");
+    return (s && s[0]) ? std::atoi(s) : 1;
+  }();
+  if (vxq_m1_dp4a != 0 && cc_maj == 7 && d_xq != nullptr && M == 1 && (N & 7) == 0) {
+    const int grid = N >> 3;
+    if (N <= 8192 && nb >= 8) {
+      xq_gpu::k_vxq2_dp4a_m1_splitk_sm70<TIER_IDX, 4, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+          d_w, N, nb, d_xq, out_segs, accumulate);
+    } else if (nb >= 4) {
+      xq_gpu::k_vxq2_dp4a_m1_splitk_sm70<TIER_IDX, 2, FitqAct128, OutSeg4><<<grid, 64, 0, stream>>>(
+          d_w, N, nb, d_xq, out_segs, accumulate);
+    } else {
+      xq_gpu::k_vxq2_dp4a_m1_splitk_sm70<TIER_IDX, 1, FitqAct128, OutSeg4><<<grid, 32, 0, stream>>>(
+          d_w, N, nb, d_xq, out_segs, accumulate);
+    }
+    return;
+  }
   // Volta sm_70 M=1 Native 0x6000 HFMA2 + 128B-Aligned Separate-Scale Cooperative Split-K
   if (allow_tc && (force_wmma_fp16 || cc_maj == 7) && d_x_rot_f16 != nullptr && M == 1 && (N & 7) == 0) {
     const int grid = N >> 3;
@@ -9241,14 +9419,46 @@ inline void dispatch_txq_linear_typed(
     }
     return;
   }
-  // Volta sm_70 Prefill (M >= 48): 2-stream overlapped uint2 strip-unpack + cuBLAS gemm_f16_tn_f32!
-  if (allow_tc && M >= 48 && (N & 15) == 0 &&
+  static const int txq_sm70_hmma = []() {
+    const char* s = std::getenv("VX_TXQ_SM70_HMMA");
+    return (s && s[0]) ? std::atoi(s) : 1;
+  }();
+  // Volta sm_70 Prefill (M >= 32 when HMMA active, else M >= 48): 2-stream overlapped strip-unpack + cuBLAS gemm_f16_tn_f32!
+  if (allow_tc && M >= (txq_sm70_hmma ? 32 : 48) && (N & 15) == 0 &&
       run_xq_strip_cublas_prefill(
           stream, K, d_x_rot_f16, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, 16,
           [&](cudaStream_t st, int r_start, int n_strip, __half* dst_f16) {
             const int up_grid = std::min(320, ((n_strip >> 4) * (K >> 5) + 7) / 8);
             xq_gpu::k_unpack_txq_strip_f16<KS><<<up_grid, 256, 0, st>>>(d_w32, out_segs.row_scales, r_start, n_strip, K, dst_f16);
           })) {
+    return;
+  }
+  // Volta sm_70 Batched Direct-0x6000 HMMA.884 for TXQ v1 (M=2..32, 0 B Stack, 2-Warp-Per-Strip!)
+  if (txq_sm70_hmma != 0 && allow_tc && cc == 70 && d_x_rot_f16 != nullptr &&
+      M >= 2 && M <= 32 && (N & 15) == 0) {
+    const int dev = vx::gpu::current_device_ordinal();
+    static vx::gpu::PerDeviceOnce txq_hmma_attr;
+    if (txq_hmma_attr.needs_init(dev, stream)) {
+      (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 1, 1, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 1, 2, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 2, 1, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 2, 2, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      txq_hmma_attr.mark_done(dev);
+    }
+    const bool sk2 = (N <= 8192 && nb >= 4);
+    const int grid = sk2 ? (N >> 4) : (((N >> 4) + 1) / 2);
+    for (int m0 = 0; m0 < M; m0 += 16) {
+      const int mn = std::min(16, M - m0);
+      const __half* x_sub = d_x_rot_f16 + static_cast<size_t>(m0) * K;
+      const OutSeg4 sub_segs = offset_out_segs_rows(out_segs, m0);
+      if (mn <= 8) {
+        if (sk2) xq_gpu::k_txq_hmma_sm70<KS, 1, 2, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
+        else     xq_gpu::k_txq_hmma_sm70<KS, 1, 1, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
+      } else {
+        if (sk2) xq_gpu::k_txq_hmma_sm70<KS, 2, 2, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
+        else     xq_gpu::k_txq_hmma_sm70<KS, 2, 1, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
+      }
+    }
     return;
   }
   // Low-latency Coalesced LDG.128 Zero-SHFL SMEM-W dp4a (M=1 Split-K u8 + sum_a, M=2..47 Single-Weight-Read Batched SMEM-X!)

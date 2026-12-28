@@ -264,5 +264,35 @@ All `Qwen3-8B` (36 layers / 252 linear projections, `Q8_0` LM head) checkpoints 
 | **`TXQ_T3.0`** (`PRMT` `W=8/SK=3`) | `3.67 GiB` | **`69.16`** / **`69.38`** (`+10.8%`) | **`2,067.6 / 1,472.9 / 1,051.5`** | **`564.30`** (`496.09`, `TTFT 32.9 ms`) |
 | **`TXQ_T2.0`** (`PRMT` `W=8/SK=3`) | `2.86 GiB` | **`75.03`** / **`75.24`** (`+16.4%`) | **`2,126.0 / 1,592.1 / 1,065.5`** | **`546.38`** (`481.12`, `TTFT 32.0 ms`) |
 
+### 5.7 XQ v3.0 (`XQ-Forge v3.0` + Volta Roofline Runtime & 72-Block Engine-Fused Mixed-`VXQ`)
+
+All `XQ v3.0` checkpoints are **100% wire-compatible with XQ v2.2** (`VXQ v2.1` `80..92`, `ATXQ v2` `96..108`, `TXQ v1` `112..117`). Runtime upgrades include `k_vxq2_dp4a_m1_splitk_sm70` (`u8x4` `dp4a.u32.s32` + `sum_a` split-K, `0 B` spills), `k_txq_hmma_sm70` (`0x6000` direct `HMMA.884` `M=2..32`, `0 B` spills, `+45–59%` batched `TXQ`), wide `k_rmsnorm_and_rot128_wide` (`4×` CTAs/row) + dead `M=1` FP32/FP16 rotation skip, `FlashAttn_Glob` split-K tree reduction (`2.38×` at `C=16`), and 40-GPU Silicon Atlas `sm_90a`/`sm_100a`/`sm_103a` fixes.
+
+#### 5.7.1 `Qwen3-8B` 0%-Overlap 4-Split OOD Quality (`wt_test` + `ood_code` + `ood_en` + `ood_ko`, Teacher `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`, `Q8_0` LMH Body Comparison)
+
+Calibrated and healed (`200` steps Proximal Forward-KL, `prox_lambda=5e-3`) strictly on disjoint balanced multi-domain chunks (0% overlap with all 4 test splits):
+
+| Configuration (`Qwen3-8B`) | Eff. `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL (vs. v2.2)** | **OOD-AVG EAR** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wave 4 v2.2 `VXQ_T2.0` (baseline) | `2.125` | `10.481 / 0.1904` | — | — | — | `0.4716` | `0.7788` |
+| Wave 4 v2.2 `TXQ_T2.0` (baseline) | `2.008` | `10.635 / 0.1955` | — | — | — | `0.4690` | `0.7827` |
+| Wave 4 v2.2 `TXQ_T2.5` (baseline) | `2.508` | `10.071 / 0.1050` | — | — | — | `0.2469` | `0.8514` |
+| Wave 4 v2.2 `TXQ_T3.0` (baseline) | `3.008` | `9.835 / 0.0602` | — | — | — | `0.1382` | `0.8931` |
+| **`B8` `VXQ_T2.0` v3** (uniform) | `2.125` | `11.399 / 0.2775` | `3.717 / 0.2774 / 0.8619` | `8.899 / 0.2071 / 0.8625` | `6.342 / 0.0905 / 0.9095` | **`0.1917`** (`-59.4%`) | **`0.8780`** |
+| **`B1` `TXQ_2.0` v3** (uniform) | `2.008` | `11.223 / 0.2616` | `3.681 / 0.2633 / 0.8673` | `8.899 / 0.2002 / 0.8636` | `6.309 / 0.0883 / 0.9113` | **`0.1839`** (`-60.8%`) | **`0.8807`** |
+| **`B7` `TXQ_2.0` v3 Mixed** (`min_ks=3`) | `2.008` | `11.230 / 0.2570` | `3.669 / 0.2582 / 0.8701` | `8.898 / 0.1966 / 0.8669` | `6.352 / 0.0851 / 0.9131` | **`0.1800`** (`-61.6%`) | **`0.8834`** |
+| **`B10` 72-Block Fused Mixed-`VXQ` v3** | **`2.250`** | `11.255 / 0.2527` | `3.654 / 0.2567 / 0.8688` | `8.864 / 0.1866 / 0.8714` | **`6.359 / 0.0778 / 0.9166`** | **`0.1737`** (`-63.2%`) | **`0.8856`** |
+| **`B9` `TXQ_2.125` v3 Mixed** (`min_ks=4`) | **`2.125`** | **`10.994 / 0.2259`** | **`3.618 / 0.2367 / 0.8769`** | **`8.730 / 0.1741 / 0.8748`** | **`6.315 / 0.0734 / 0.9194`** | **`0.1614`** (`-65.8%`) | **`0.8904`** |
+
+#### 5.7.2 Live Single-V100 Runtime Speed (`Tesla V100-SXM2-16GB`, 100% Full-VRAM, `sparkDash` `code_c1` & `code_c16`, Pure-AR `T=0.0`, `lossless=yes`, Best-of-3)
+
+| Configuration (`Qwen3-8B` + `VXQ_T4F` LMHead unless noted) | GGUF Size | `M=1` Decode (`tok/s`) | `C=16` Serve (`agg / pure_dec`, `TTFT`) | `4K / 16K / 32K` Pure Prefill (`tok/s`) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`B8` `VXQ_T2.0` v3 + `VXQ_T4F` LMH** (uniform fused) | `2.640 GiB` | **`202.18`** | **`1,012.76 / 1,161.38`** (`20.7 ms`) | `3,594.2 / 2,509.2 / 1,823.4` |
+| **`B10` 72-Block Fused Mixed-`VXQ` `2.25` + `VXQ_T4F` LMH** | **`2.740 GiB`** | **`196.48`** | **`964.12 / 1,130.07`** (`20.0 ms`) | **`3,737.7 / 2,634.9 / 1,892.1`** |
+| **`B10` 72-Block Fused Mixed-`VXQ` `2.25` + `Q8_0` LMH** | `3.057 GiB` | **`182.96`** | **`842.44 / 964.48`** (`20.3 ms`) | — |
+| **`B9` Mixed-`TXQ` `2.125` (5 tiers) + `VXQ_T4F` LMH** | `2.639 GiB` | **`145.49`** | **`799.63 / 850.68`** | `3,607.5 / 2,563.2` (`4K / 16K`) |
+| **`B7` Mixed-`TXQ` `2.0` (6 tiers) + `VXQ_T4F` LMH** | `2.544 GiB` | **`141.54`** | **`791.11 / 841.90`** | `3,510.5` (`4K`) |
+
 > [!NOTE]
-> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final, V100 FITQ 2.0 roofline, and verified XQ v2.2 real-silicon verification logs).
+> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final, V100 FITQ 2.0 roofline, and verified XQ v2.2 / v3.0 real-silicon verification logs).

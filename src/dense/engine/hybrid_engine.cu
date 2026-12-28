@@ -686,6 +686,7 @@ struct GgufEngineImpl {
   bool any_non_sp_gpu_slice = false;
   bool any_offload_slice = false;
   bool any_xq_v22 = false;
+  bool any_non_xq_trellis = false;
   bool need_xq_fp32_fallback = false;
   bool allow_adapair_mode = false;
 
@@ -1248,6 +1249,7 @@ struct GgufEngineImpl {
       head_rb = rw.output_head.row_bytes();
       head_scale2 = rw.output_head.scale2;
       if (vx::ggml_is_xq_v22(head_type)) any_xq_v22 = true;
+      else if (is_trellis128_type(head_type)) any_non_xq_trellis = true;
       d_output_head = upload_fitq_sp_matrix(
           head_type, rw.output_head.ptr(), spec.n_vocab, head_rb, spec.n_embd, head_is_sp, allow_adapair_upload);
       note_xq_fp32_need(head_type, spec.n_vocab, head_is_sp);
@@ -1417,6 +1419,13 @@ struct GgufEngineImpl {
           vx::ggml_is_xq_v22(rt.wo_type)) {
         any_xq_v22 = true;
       }
+      if ((is_trellis128_type(rt.wq_type) && !vx::ggml_is_xq_v22(rt.wq_type)) ||
+          (is_trellis128_type(rt.wk_type) && !vx::ggml_is_xq_v22(rt.wk_type)) ||
+          (is_trellis128_type(rt.wv_type) && !vx::ggml_is_xq_v22(rt.wv_type)) ||
+          (is_trellis128_type(rt.wgate_type) && !vx::ggml_is_xq_v22(rt.wgate_type)) ||
+          (is_trellis128_type(rt.wo_type) && !vx::ggml_is_xq_v22(rt.wo_type))) {
+        any_non_xq_trellis = true;
+      }
       if (rt.attn_homog) {
         std::vector<std::pair<const uint8_t*, int>> qkvg_segs;
         std::vector<float> qkvg_rs;
@@ -1534,6 +1543,11 @@ struct GgufEngineImpl {
           vx::ggml_is_xq_v22(rt.ffn_up_type) ||
           vx::ggml_is_xq_v22(rt.ffn_down_type)) {
         any_xq_v22 = true;
+      }
+      if ((is_trellis128_type(rt.ffn_gate_type) && !vx::ggml_is_xq_v22(rt.ffn_gate_type)) ||
+          (is_trellis128_type(rt.ffn_up_type) && !vx::ggml_is_xq_v22(rt.ffn_up_type)) ||
+          (is_trellis128_type(rt.ffn_down_type) && !vx::ggml_is_xq_v22(rt.ffn_down_type))) {
+        any_non_xq_trellis = true;
       }
       rt.ffn_homog_gated = ls.has_ffn_gate &&
                            (rt.ffn_gate_type == rt.ffn_up_type) &&
@@ -2790,8 +2804,44 @@ struct GgufEngineImpl {
     }
   }
 
-  bool need_wmma_f16_rot(int /*M*/) const {
-    return use_wmma_fp16;
+  bool need_wmma_f16_rot(int M, uint32_t wtype = 0u) const {
+    if (!use_wmma_fp16) return false;
+    static const int skip_dead_rot = []() {
+      const char* s = std::getenv("VX_SKIP_DEAD_ROT");
+      return (s && s[0]) ? std::atoi(s) : 1;
+    }();
+    static const int vxq_m1_dp4a = []() {
+      const char* s = std::getenv("VX_VXQ_M1_DP4A");
+      return (s && s[0]) ? std::atoi(s) : 1;
+    }();
+    if (skip_dead_rot != 0 && M == 1 && cfg.allow_imma && !cfg.exact_fp32_fitq && !need_xq_fp32_fallback &&
+        !any_offload_slice && !any_non_sp_gpu_slice && !any_non_xq_trellis && any_xq_v22) {
+      const bool is_cc7 = (kern::gpu::current_device_cc() / 10) == 7;
+      if (vx::ggml_is_txq(wtype) || (is_cc7 && vx::ggml_is_vxq2(wtype) && vxq_m1_dp4a != 0)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  float* opt_x_rot_fp32() const {
+    static const int skip_dead_rot = []() {
+      const char* s = std::getenv("VX_SKIP_DEAD_ROT");
+      return (s && s[0]) ? std::atoi(s) : 1;
+    }();
+    if (skip_dead_rot != 0 && cfg.allow_imma && !cfg.exact_fp32_fitq && !need_xq_fp32_fallback &&
+        !any_offload_slice && !any_non_sp_gpu_slice && !any_non_xq_trellis && any_xq_v22) return nullptr;
+    return d_x_rot;
+  }
+
+  float* opt_x_sum_fp32() const {
+    static const int skip_dead_rot = []() {
+      const char* s = std::getenv("VX_SKIP_DEAD_ROT");
+      return (s && s[0]) ? std::atoi(s) : 1;
+    }();
+    if (skip_dead_rot != 0 && cfg.allow_imma && !cfg.exact_fp32_fitq && !need_xq_fp32_fallback &&
+        !any_offload_slice && !any_non_sp_gpu_slice && !any_non_xq_trellis && any_xq_v22) return nullptr;
+    return d_x_sum;
   }
 
   bool skip_int8_xq_for_sp() const {
@@ -2808,8 +2858,8 @@ struct GgufEngineImpl {
     kern::gpu::FitqAct128* xq_dst = d_xq_out ? d_xq_out : d_xq;
     kern::gpu::launch_quantize_fitq_act(compute_stream, d_in, ld, M, K,
                                         skip_i8_act ? nullptr : xq_dst,
-                                        d_x_rot,
-                                        d_x_sum,
+                                        opt_x_rot_fp32(),
+                                        opt_x_sum_fp32(),
                                         f16_rot ? d_x_rot_f16 : nullptr,
                                         vtq_r64,
                                         allow_adapair_mode);
@@ -2888,7 +2938,7 @@ struct GgufEngineImpl {
     void* scratch_ptr = nullptr;
     size_t scratch_b = 0;
     resolve_unpack_scratch(in_ffn_phase, scratch_ptr, scratch_b);
-    const __half* act_f16 = need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr;
+    const __half* act_f16 = need_wmma_f16_rot(M, type) ? d_x_rot_f16 : nullptr;
     const bool is_nvfp4_t = vx::quant::nvfp4::is_nvfp4(static_cast<int>(type));
     const bool is_mxfp8_t = (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
     const bool needs_raw_f16 = is_nvfp4_t || is_mxfp8_t ||
@@ -2961,7 +3011,7 @@ struct GgufEngineImpl {
     }
     kern::gpu::launch_dense_linear_segs_cuda(
         compute_stream, type, d_w, rb, N, K,
-        d_in, ld, d_xq_override ? d_xq_override : d_xq, d_x_rot, d_x_sum, M, out_segs,
+        d_in, ld, d_xq_override ? d_xq_override : d_xq, opt_x_rot_fp32(), opt_x_sum_fp32(), M, out_segs,
         accumulate, cfg.exact_fp32_fitq, cfg.allow_imma,
         act_f16,
         cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp,
@@ -3094,9 +3144,9 @@ struct GgufEngineImpl {
         kern::gpu::launch_glu_and_fitq_act(
             compute_stream, d_gate_buf, d_up_buf, M, rt.n_vram, spec.act == model::ActKind::GeGLU,
             rt.has_ffn_dn_lora ? d_h_buf : nullptr, need_xq ? d_xq : nullptr,
-            d_x_rot,
-            d_x_sum,
-            need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+            opt_x_rot_fp32(),
+            opt_x_sum_fp32(),
+            need_wmma_f16_rot(M, rt.ffn_type) ? d_x_rot_f16 : nullptr,
             is_vtq, allow_adapair_mode);
       }
     } else {
@@ -3432,9 +3482,9 @@ struct GgufEngineImpl {
               spec.rms_eps, spec.norm_add_unit_offset,
               nullptr, spec.n_embd, nullptr, 0,
               need_xq ? d_xq : nullptr,
-              d_x_rot,
-              d_x_sum,
-              need_wmma_f16_rot(cur_rows) ? d_x_rot_f16 : nullptr,
+              opt_x_rot_fp32(),
+              opt_x_sum_fp32(),
+              need_wmma_f16_rot(cur_rows, head_type) ? d_x_rot_f16 : nullptr,
               head_vtq, nullptr, nullptr, nullptr, 0, allow_adapair_mode);
         } else {
           __half* fin_f16 = (spec.norm_kind == model::NormKind::RMSNorm && !head_fq)
@@ -3862,9 +3912,9 @@ struct GgufEngineImpl {
                 spec.rms_eps, spec.norm_add_unit_offset,
                 rt.has_qkv_lora ? d_x_norm : nullptr, spec.n_embd, nullptr, 0,
                 need_xq ? d_xq : nullptr,
-                d_x_rot,
-                d_x_sum,
-                need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+                opt_x_rot_fp32(),
+                opt_x_sum_fp32(),
+                need_wmma_f16_rot(M, rt.attn_type) ? d_x_rot_f16 : nullptr,
                 attn_vtq, nullptr, nullptr, nullptr, 0, allow_adapair_mode);
           } else {
             void* ada_sp = nullptr;
@@ -4175,9 +4225,9 @@ struct GgufEngineImpl {
               M, ls.n_head, ls.head_dim, defer_comb.n_splits,
               gate_src, gate_ld,
               need_xq ? d_xq : nullptr,
-              d_x_rot,
-              d_x_sum,
-              need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+              opt_x_rot_fp32(),
+              opt_x_sum_fp32(),
+              need_wmma_f16_rot(M, rt.wo_type) ? d_x_rot_f16 : nullptr,
               wo_vtq, allow_adapair_mode);
         } else if (ls.has_attn_gate) {
           const float* gate_src = packed_qkvg ? (d_gate_buf + ls.q_dim() + 2 * ls.kv_dim()) : d_attn_gate;
@@ -4187,9 +4237,9 @@ struct GgufEngineImpl {
             kern::gpu::launch_sigmoid_gate_and_fitq_act(
                 compute_stream, d_attn_out, gate_src, M, ls.q_dim(), /*write_attn_out=*/rt.has_o_lora,
                 need_xq ? d_xq : nullptr,
-                d_x_rot,
-                d_x_sum,
-                need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+                opt_x_rot_fp32(),
+                opt_x_sum_fp32(),
+                need_wmma_f16_rot(M, rt.wo_type) ? d_x_rot_f16 : nullptr,
                 wo_vtq, gate_ld, allow_adapair_mode);
           } else {
             void* ada_sp = nullptr;
@@ -4261,9 +4311,9 @@ struct GgufEngineImpl {
               rt.d_ffn_norm, spec.rms_eps, M, spec.n_embd, spec.norm_add_unit_offset,
               (has_extra_ffn_slices || rt.has_ffn_in_lora) ? d_x_norm : nullptr, spec.n_embd,
               need_xq ? ffn_xq_dst : nullptr,
-              d_x_rot,
-              d_x_sum,
-              need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+              opt_x_rot_fp32(),
+              opt_x_sum_fp32(),
+              need_wmma_f16_rot(M, rt.ffn_type) ? d_x_rot_f16 : nullptr,
               ffn_vtq, nullptr, 0, allow_adapair_mode);
           ffn_pre_rotated = true;
           pt1(9);  // Fused PostAttnNorm+Res+FFNNorm+Rot
@@ -4315,9 +4365,9 @@ struct GgufEngineImpl {
                 spec.n_embd,
                 (run_cpu_avx2 && !cpu_use_prequant) ? d_x_pin_mapped : nullptr, spec.n_embd,
                 need_xq ? ffn_xq_dst : nullptr,
-                d_x_rot,
-                d_x_sum,
-                need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+                opt_x_rot_fp32(),
+                opt_x_sum_fp32(),
+                need_wmma_f16_rot(M, rt.ffn_type) ? d_x_rot_f16 : nullptr,
                 ffn_vtq,
                 cpu_use_prequant ? d_xq_pin_mapped : nullptr,
                 cpu_use_prequant ? d_x_done_cnt : nullptr,
@@ -4419,9 +4469,9 @@ struct GgufEngineImpl {
                 kern::gpu::launch_glu_and_fitq_act(
                     compute_stream, d_gate_buf, d_up_buf, M, rt.n_vram, spec.act == model::ActKind::GeGLU,
                     nullptr, need_xq ? d_xq : nullptr,
-                    d_x_rot,
-                    d_x_sum,
-                    need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+                    opt_x_rot_fp32(),
+                    opt_x_sum_fp32(),
+                    need_wmma_f16_rot(M, rt.ffn_type) ? d_x_rot_f16 : nullptr,
                     is_vtq, allow_adapair_mode);
               }
             } else {
@@ -4630,9 +4680,9 @@ struct GgufEngineImpl {
                 layers[l + 1].d_attn_norm, spec.rms_eps, M, spec.n_embd, spec.norm_add_unit_offset,
                 nullptr, spec.n_embd,
                 need_xq ? d_xq : nullptr,
-                d_x_rot,
-                d_x_sum,
-                need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+                opt_x_rot_fp32(),
+                opt_x_sum_fp32(),
+                need_wmma_f16_rot(M, layers[l + 1].attn_type) ? d_x_rot_f16 : nullptr,
                 is_vtq_type(layers[l + 1].attn_type),
                 cpu_sub2, cpu_lds2, allow_adapair_mode);
             next_attn_pre_rotated = true;
@@ -4646,9 +4696,9 @@ struct GgufEngineImpl {
                 d_output_norm, spec.rms_eps, M, spec.n_embd, spec.norm_add_unit_offset,
                 nullptr, spec.n_embd,
                 need_xq ? d_xq : nullptr,
-                d_x_rot,
-                d_x_sum,
-                need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
+                opt_x_rot_fp32(),
+                opt_x_sum_fp32(),
+                need_wmma_f16_rot(M, head_type) ? d_x_rot_f16 : nullptr,
                 is_vtq_type(head_type),
                 cpu_sub2, cpu_lds2, allow_adapair_mode);
             final_pre_rotated = true;
@@ -4890,9 +4940,9 @@ struct GgufEngineImpl {
             spec.rms_eps, spec.norm_add_unit_offset,
             nullptr, spec.n_embd, nullptr, 0,
             need_xq ? d_xq : nullptr,
-            d_x_rot,
-            d_x_sum,
-            need_wmma_f16_rot(cur_rows) ? d_x_rot_f16 : nullptr,
+            opt_x_rot_fp32(),
+            opt_x_sum_fp32(),
+            need_wmma_f16_rot(cur_rows, head_type) ? d_x_rot_f16 : nullptr,
             head_vtq, nullptr, nullptr, nullptr, 0, allow_adapair_mode);
       } else {
         __half* fin_f16 = (spec.norm_kind == model::NormKind::RMSNorm && !head_fq)
