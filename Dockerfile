@@ -46,7 +46,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl python3 libcublas-12-9 \
+      ca-certificates curl python3 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/cudaxceed /opt/cudaxceed
