@@ -6865,6 +6865,12 @@ uint64_t SpecEngine::prefix_compat_hash() const {
 #endif
     // Compute-affecting runtime precision, requantization, GDN state, routing, TP/EP, and prefill/Dense-R/Far settings
     mix_u64(static_cast<uint64_t>(E.cfg.sel.mode));
+#if defined(CX_ARCH_PACK_VOLTA)
+    // Keep persisted prefixes from the lossy VTQ activation path separate.
+    if (kern::hc3::volta_vtq_hc3_allowed(E.cfg.card, E.cfg.sel) && vx::kern::hc3::env_on()) {
+      mix_u64(0x5654514843330001ULL);
+    }
+#endif
     const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, E.cfg.card.cc_major, E.cfg.card.cc_minor, /*throw_on_invalid=*/false);
     mix_u64(gpu::pf_compute_env_compat_hash(E.cfg.sel, E.pf_r_gemm_on, E.pf_r_max_rows, pf_hi_dense64,
                                             E.cfg.card.cc_major, E.cfg.card.cc_minor));

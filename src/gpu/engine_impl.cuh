@@ -1785,6 +1785,7 @@ struct Engine::Impl {
         cfg.card.cc_major = dev_prop.major;
         cfg.card.cc_minor = dev_prop.minor;
       }
+      if (cfg.card.sm_count <= 0) cfg.card.sm_count = dev_prop.multiProcessorCount;
       if (cfg.card.name.empty()) cfg.card.name = dev_prop.name;
       if (cfg.card.app_clock_mhz <= 0) {
         int clk_khz = 0;
@@ -5515,6 +5516,19 @@ struct Engine::Impl {
     const int layer = &w >= L.data() && &w < L.data() + L.size() ? (lb + static_cast<int>(&w - L.data())) : -1;
     // NL3 gate / up (types 51-53): hc3's gulop_g3 is its default-mode GPU kernel; runs without hc3 fall back below
     // when hc3_expert is disabled or excluded by mode.
+#if defined(CX_ARCH_PACK_VOLTA)
+    // QP changes weight layout only. HC3 additionally quantizes activations, so require opt-in.
+    if (kern::hc3::volta_vtq_hc3_allowed(cfg.card, cfg.sel) &&
+        w.fitq_sp_gu && w.fitq_sp_dn && !cells && !skip_prep && !xq_ready &&
+        !w.exp_tp && de.ff <= D.ff && hc3_sc[0].groups && pick("hc3_expert", kAnyFormat, R) &&
+        kern::hc3::launch_volta_vtq_qp(static_cast<int>(w.t_gu), static_cast<int>(w.t_down),
+                                      d_hdr, cp, w.slab_gu, mixed, de, dbuf, C, hc3_sc[0], s,
+                                      cfg.card.sm_count)) {
+      hc3_active = true;
+      ck();
+      return;
+    }
+#endif
     const bool nl3 = kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu));
     if (hc3_sc[0].groups && pick("hc3_expert", kAnyFormat, R) &&
         (nl3 || need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), R)->impl == "dense2") &&
