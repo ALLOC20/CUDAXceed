@@ -8753,11 +8753,247 @@ void test_v110_muse_glimmer_reasoning_split() {
   seq_json.push_back(eot);
   backend.set_script(seq_json);
   auto r_j = api.chat(req_ns);
+  check(r_j.reply.status == 200, "muse plain JSON fallback status 200");
   const json j_j = json::parse(r_j.reply.body);
   check(!j_j["choices"][0]["message"].contains("reasoning_content"), "muse plain JSON fallback no reasoning");
   check(j_j["choices"][0]["message"]["content"] == R"({"ok":true})", "muse plain JSON fallback untouched");
 
   sched.stop();
+}
+
+void test_v110_benchmark_arena_compliance() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+
+  // 1) MockBackend with eos_after=3: paired A/B tests for ignore_eos & min_tokens + HTTP GET /version
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.eos_after = 3;
+    mc.max_slots = 4;
+    mc.max_context = 4096;
+    mc.max_rows = 8;
+    auto mb = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*mb, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "arena-test-model";
+    ac.thinking_default = false;
+    ac.reuse = false;
+    ac.share_system_prompt = false;
+    ac.temperature = 0.f;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    // 1a) Control (ignore_eos=false) stops early on mock EOS
+    auto r_ctrl = api.completions(json{
+        {"model", "arena-test-model"},
+        {"prompt", "Benchmark control prompt"},
+        {"max_tokens", 10},
+        {"temperature", 0},
+        {"ignore_eos", false},
+        {"stream", false},
+    }.dump());
+    check(r_ctrl.reply.status == 200, "arena control status 200");
+    const json j_ctrl = json::parse(r_ctrl.reply.body);
+    check(j_ctrl["choices"][0]["finish_reason"] == "stop", "arena control finishes with stop on EOS");
+    check(j_ctrl["usage"]["completion_tokens"].get<int>() < 10, "arena control stops before max_tokens");
+
+    // 1b) ignore_eos=true continues past EOS to exact max_tokens on /v1/completions
+    auto r_ig = api.completions(json{
+        {"model", "arena-test-model"},
+        {"prompt", "Benchmark control prompt"},
+        {"max_tokens", 10},
+        {"temperature", 0},
+        {"ignore_eos", true},
+        {"vx_return_token_ids", true},
+        {"stream", false},
+    }.dump());
+    check(r_ig.reply.status == 200, "arena ignore_eos=true status 200");
+    const json j_ig = json::parse(r_ig.reply.body);
+    check(j_ig["choices"][0]["finish_reason"] == "length", "arena ignore_eos=true finishes with length");
+    check(j_ig["usage"]["completion_tokens"].get<int>() == 10, "arena ignore_eos=true reaches exact max_tokens=10");
+    check(j_ig["choices"][0].contains("token_ids") && j_ig["choices"][0]["token_ids"].size() == 10,
+          "arena ignore_eos=true returns all 10 token_ids");
+
+    // 1c) ignore_eos=true also works on /v1/chat/completions
+    auto r_ig_chat = api.chat(json{
+        {"model", "arena-test-model"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+        {"max_tokens", 9},
+        {"temperature", 0},
+        {"ignore_eos", true},
+        {"stream", false},
+    }.dump());
+    check(r_ig_chat.reply.status == 200, "arena chat ignore_eos=true status 200");
+    const json j_ig_chat = json::parse(r_ig_chat.reply.body);
+    check(j_ig_chat["choices"][0]["finish_reason"] == "length", "arena chat ignore_eos=true finishes with length");
+    check(j_ig_chat["usage"]["completion_tokens"].get<int>() == 9, "arena chat ignore_eos=true hits max_tokens=9");
+
+    // 1d) min_tokens=6 masks EOS through token 6, then allows EOS stop immediately after (visible tokens == 6)
+    auto r_min = api.completions(json{
+        {"model", "arena-test-model"},
+        {"prompt", "Benchmark control prompt"},
+        {"min_tokens", 6},
+        {"max_tokens", 10},
+        {"temperature", 0},
+        {"vx_return_token_ids", true},
+        {"stream", false},
+    }.dump());
+    check(r_min.reply.status == 200, "arena min_tokens=6 status 200");
+    const json j_min = json::parse(r_min.reply.body);
+    check(j_min["choices"][0]["finish_reason"] == "stop", "arena min_tokens=6 stops after min_tokens on EOS");
+    check(j_min["choices"][0]["token_ids"].size() == 6, "arena min_tokens=6 emits exactly 6 non-EOS tokens");
+    for (const auto& tid : j_min["choices"][0]["token_ids"]) {
+      check(tid.get<int32_t>() != tok.data().eos, "arena min_tokens=6 masks EOS from first 6 emitted tokens");
+    }
+
+    // 1e) min_tokens validation errors (HTTP 400)
+    check(api.completions(json{{"prompt", "hi"}, {"min_tokens", -1}, {"max_tokens", 8}}.dump()).reply.status == 400,
+          "arena min_tokens < 0 rejected with 400");
+    check(api.completions(json{{"prompt", "hi"}, {"min_tokens", 12}, {"max_tokens", 8}}.dump()).reply.status == 400,
+          "arena min_tokens > max_tokens rejected with 400");
+    check(api.completions(json{{"prompt", "hi"}, {"min_tokens", "bad"}, {"max_tokens", 8}}.dump()).reply.status == 400,
+          "arena non-int min_tokens rejected with 400");
+    check(api.completions(json{{"prompt", "hi"}, {"ignore_eos", "yes"}, {"max_tokens", 8}}.dump()).reply.status == 400,
+          "arena non-bool ignore_eos rejected with 400");
+
+    // 1f) min_tokens + grammar where grammar only allows EOS after 1 char must NOT fail ("every token is masked")
+    auto r_mg = api.completions(json{
+        {"model", "arena-test-model"},
+        {"prompt", "hi"},
+        {"min_tokens", 4},
+        {"max_tokens", 6},
+        {"temperature", 0},
+        {"grammar", R"(root ::= "A")"},
+        {"stream", false},
+    }.dump());
+    check(r_mg.reply.status == 200, "arena min_tokens + tight grammar succeeds without mask exhaustion");
+
+    // 1g) HTTP GET /version works without API key (even when api_key is configured)
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.api_key = "secret-arena-key";
+    vx::serve::HttpServer srv(api, hc);
+    srv.start();
+    httplib::Client cli("127.0.0.1", srv.port());
+    auto rver = cli.Get("/version");
+    check(rver && rver->status == 200, "GET /version returns 200 without auth");
+    const json jver = json::parse(rver->body);
+    check(jver.contains("version") && jver["version"].is_string() && !jver["version"].get<std::string>().empty(),
+          "GET /version contains non-empty version");
+    check(jver.contains("engine") && jver["engine"].is_string() && !jver["engine"].get<std::string>().empty(),
+          "GET /version contains engine slug");
+    srv.stop();
+    sched.stop();
+  }
+
+  // 2) ScriptedBackend exact token_ids / delta_token_ids (incl. split UTF-8 bytes & stop-string trimming)
+  {
+    ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "arena-scripted";
+    ac.thinking_default = false;
+    ac.reuse = false;
+    ac.share_system_prompt = false;
+    ac.temperature = 0.f;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    // UTF-8 multi-byte string "Hi 한!" (Hangul '한' = 3 single-byte tokens in make_test_vocab)
+    const std::vector<int32_t> expected = tok.encode("Hi \xED\x95\x9C!", false);
+    check(expected.size() == 7, "test_vocab encodes 'Hi 한!' as 7 byte tokens");
+    std::vector<int32_t> seq = expected;
+    seq.push_back(tok.data().eos);
+
+    // 2a) Non-streaming vx_return_token_ids=true vs omitted
+    backend.set_script(seq);
+    auto r_default = api.completions(json{
+        {"model", "arena-scripted"},
+        {"prompt", "test"},
+        {"max_tokens", 16},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump());
+    check(r_default.reply.status == 200, "arena default completions status 200");
+    const json j_def = json::parse(r_default.reply.body);
+    check(!j_def["choices"][0].contains("token_ids"), "default completions omits token_ids");
+
+    backend.set_script(seq);
+    auto r_tids = api.completions(json{
+        {"model", "arena-scripted"},
+        {"prompt", "test"},
+        {"max_tokens", 16},
+        {"temperature", 0},
+        {"vx_return_token_ids", true},
+        {"stream", false},
+    }.dump());
+    check(r_tids.reply.status == 200, "arena vx_return_token_ids non-stream status 200");
+    const json j_tids = json::parse(r_tids.reply.body);
+    check(j_tids["choices"][0]["text"] == "Hi \xED\x95\x9C!", "arena non-stream UTF-8 text exact");
+    check(j_tids["choices"][0]["token_ids"].get<std::vector<int32_t>>() == expected,
+          "arena non-stream token_ids exact 1:1 match");
+
+    // 2b) Streaming SSE delta_token_ids matches exact sequence across multi-byte UTF-8 boundaries
+    backend.set_script(seq);
+    auto r_st = api.completions(json{
+        {"model", "arena-scripted"},
+        {"prompt", "test"},
+        {"max_tokens", 16},
+        {"temperature", 0},
+        {"vx_return_token_ids", true},
+        {"stream", true},
+    }.dump());
+    check(r_st.stream != nullptr, "arena streaming queue created");
+    std::vector<int32_t> streamed_ids;
+    std::string streamed_text;
+    for (;;) {
+      std::string ev;
+      bool timed_out = false;
+      if (!r_st.stream->pop(ev, 5000, timed_out) || timed_out) break;
+      if (ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (!cj.contains("choices") || cj["choices"].empty()) continue;
+      const json& ch = cj["choices"][0];
+      if (ch.contains("text") && ch["text"].is_string()) streamed_text += ch["text"].get<std::string>();
+      if (ch.contains("delta_token_ids") && ch["delta_token_ids"].is_array()) {
+        for (const auto& tid : ch["delta_token_ids"]) streamed_ids.push_back(tid.get<int32_t>());
+      }
+    }
+    check(streamed_text == "Hi \xED\x95\x9C!", "arena streaming UTF-8 text exact");
+    check(streamed_ids == expected, "arena streaming delta_token_ids exact 1:1 match");
+
+    // 2c) Stop string trimming strips stopped tokens from token_ids cleanly
+    const std::vector<int32_t> stop_full = tok.encode("abcSTOPxyz", false);
+    const std::vector<int32_t> stop_keep = tok.encode("abc", false);
+    backend.set_script(stop_full);
+    auto r_stop = api.completions(json{
+        {"model", "arena-scripted"},
+        {"prompt", "test"},
+        {"max_tokens", 16},
+        {"temperature", 0},
+        {"stop", json::array({"STOP"})},
+        {"vx_return_token_ids", true},
+        {"stream", false},
+    }.dump());
+    check(r_stop.reply.status == 200, "arena stop trim status 200");
+    const json j_stop = json::parse(r_stop.reply.body);
+    check(j_stop["choices"][0]["text"] == "abc", "arena stop trim text exact");
+    check(j_stop["choices"][0]["token_ids"].get<std::vector<int32_t>>() == stop_keep,
+          "arena stop trim token_ids exact");
+
+    sched.stop();
+  }
 }
 
 int main() {
@@ -8799,6 +9035,7 @@ int main() {
     test_v101_server_coding_agents_and_webui();
     test_v101_codex_r1_fixes();
     test_v110_muse_glimmer_reasoning_split();
+    test_v110_benchmark_arena_compliance();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

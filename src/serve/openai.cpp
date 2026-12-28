@@ -2068,9 +2068,13 @@ struct ApiSink final : Sink {
   std::shared_ptr<std::string> matched_stop_shared = std::make_shared<std::string>();
   std::atomic<bool> cancel_flag{false};
   std::atomic<uint64_t> req_id{0};
-  // optional OpenAI logprobs & completions echo state
+  // optional OpenAI logprobs, completions echo & exact output token IDs (vx_return_token_ids)
   bool emit_logprobs = false;
   int top_logprobs = 0;
+  bool return_token_ids = false;
+  std::vector<int32_t> generated_token_ids;
+  std::vector<size_t> tok_id_byte_lens;
+  std::vector<int32_t> pending_stream_token_ids;
   std::string echo_prefix;
   std::vector<TokenLogprob> lp_buf;
   size_t lp_cursor = 0;
@@ -2097,10 +2101,12 @@ struct ApiSink final : Sink {
   ApiSink(const Tokenizer& t, Router r, bool is_chat, bool is_stream, bool usage_chunk, std::string rid, std::string mdl,
           bool want_lp = false, int top_lp = 0, std::string echo_pfx = {},
           int ch_idx = 0, std::shared_ptr<MultiStreamState> ms = nullptr,
-          const std::vector<int32_t>* echo_prompt_tokens = nullptr, bool count_prompt = true)
+          const std::vector<int32_t>* echo_prompt_tokens = nullptr, bool count_prompt = true,
+          bool want_token_ids = false)
       : tok(t), dec(t), router(std::move(r)), chat(is_chat), stream(is_stream), include_usage(usage_chunk), id(std::move(rid)),
         model(std::move(mdl)), created(unix_now()), choice_index(ch_idx), count_prompt_in_usage(count_prompt),
-        multi(std::move(ms)), emit_logprobs(want_lp), top_logprobs(top_lp), echo_prefix(std::move(echo_pfx)) {
+        multi(std::move(ms)), emit_logprobs(want_lp), top_logprobs(top_lp), return_token_ids(want_token_ids),
+        echo_prefix(std::move(echo_pfx)) {
     if (stream) q = multi ? multi->q : std::make_shared<EventQueue>();
     router.on_text = [this](Part p, const std::string& s) { on_text(p, s); };
     if (stream) {
@@ -2161,10 +2167,20 @@ struct ApiSink final : Sink {
   json chunk_base() const {
     return json{{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created}, {"model", model}};
   }
-  void push_delta(const json& delta, const json& finish, const json& lp_field = nullptr) {
+  json drain_stream_token_ids() {
+    if (!return_token_ids || pending_stream_token_ids.empty()) return nullptr;
+    json out = json(pending_stream_token_ids);
+    pending_stream_token_ids.clear();
+    return out;
+  }
+  void push_delta(const json& delta, const json& finish, const json& lp_field = nullptr,
+                  const json& delta_tok_ids = nullptr) {
     json c = chunk_base();
-    if (chat) c["choices"] = json::array({json{{"index", choice_index}, {"delta", delta}, {"logprobs", lp_field}, {"finish_reason", finish}}});
-    else c["choices"] = json::array({json{{"index", choice_index}, {"text", delta.is_string() ? delta : json("")}, {"logprobs", lp_field}, {"finish_reason", finish}}});
+    json ch;
+    if (chat) ch = json{{"index", choice_index}, {"delta", delta}, {"logprobs", lp_field}, {"finish_reason", finish}};
+    else ch = json{{"index", choice_index}, {"text", delta.is_string() ? delta : json("")}, {"logprobs", lp_field}, {"finish_reason", finish}};
+    if (delta_tok_ids.is_array() && !delta_tok_ids.empty()) ch["delta_token_ids"] = delta_tok_ids;
+    c["choices"] = json::array({std::move(ch)});
     q->push(c.dump(-1, ' ', false, json::error_handler_t::replace));
   }
   json drain_stream_lp() {
@@ -2190,8 +2206,9 @@ struct ApiSink final : Sink {
   void on_text(Part p, const std::string& s) {
     if (stream) {
       const json lp_field = drain_stream_lp();
-      if (!chat) push_delta(json(s), nullptr, lp_field);
-      else push_delta(json{{p == Part::Reasoning ? "reasoning_content" : "content", s}}, nullptr, lp_field);
+      const json dtids = drain_stream_token_ids();
+      if (!chat) push_delta(json(s), nullptr, lp_field, dtids);
+      else push_delta(json{{p == Part::Reasoning ? "reasoning_content" : "content", s}}, nullptr, lp_field, dtids);
     } else {
       (p == Part::Reasoning ? reasoning : content) += s;
     }
@@ -2227,7 +2244,22 @@ struct ApiSink final : Sink {
   }
 
   void trim_stop_logprobs() {
-    if (!emit_logprobs || stream || !router.stopped()) return;
+    if (!router.stopped()) return;
+    if (return_token_ids) {
+      if (stream) {
+        pending_stream_token_ids.clear();
+      } else {
+        size_t cut = router.stop_cut_bytes();
+        while (cut > 0 && !tok_id_byte_lens.empty()) {
+          const size_t tlen = tok_id_byte_lens.back();
+          if (tlen > cut) break;
+          cut -= tlen;
+          tok_id_byte_lens.pop_back();
+          if (!generated_token_ids.empty()) generated_token_ids.pop_back();
+        }
+      }
+    }
+    if (!emit_logprobs || stream) return;
     size_t cut = router.stop_cut_bytes();
     while (cut > 0 && !lp_byte_lens.empty()) {
       const size_t tlen = lp_byte_lens.back();
@@ -2249,6 +2281,14 @@ struct ApiSink final : Sink {
 
   bool on_tokens(const int32_t* t, size_t n) override {
     for (size_t i = 0; i < n; ++i) {
+      if (return_token_ids) {
+        if (stream) {
+          pending_stream_token_ids.push_back(t[i]);
+        } else {
+          generated_token_ids.push_back(t[i]);
+          tok_id_byte_lens.push_back(tok.token_bytes(t[i]).size());
+        }
+      }
       if (emit_logprobs && lp_cursor < lp_buf.size()) {
         const TokenLogprob& lp = lp_buf[lp_cursor++];
         const std::string tstr = tok.token_bytes(lp.token);
@@ -2290,6 +2330,9 @@ struct ApiSink final : Sink {
         if (!chunk.empty() && !router.feed(chunk)) { trim_stop_logprobs(); return false; }
         if (was_muse_r && router.in_reasoning()) ++muse_reasoning_tokens;
       }
+    }
+    if (stream && return_token_ids && !chat && !router.has_stops() && !pending_stream_token_ids.empty()) {
+      push_delta(json(""), nullptr, drain_stream_lp(), drain_stream_token_ids());
     }
     return !router.stopped();
   }
@@ -2368,7 +2411,7 @@ struct ApiSink final : Sink {
           multi->any_cancelled = true;
           q->mark_cancelled();
         } else {
-          push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp());
+          push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp(), drain_stream_token_ids());
         }
         if (--multi->remaining <= 0 && !multi->finished_stream) {
           multi->finished_stream = true;
@@ -2403,7 +2446,7 @@ struct ApiSink final : Sink {
         } else if (f == Finish::Cancel) {
           q->mark_cancelled();
         } else {
-          push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp());
+          push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp(), drain_stream_token_ids());
           if (include_usage) {
             json c = chunk_base();
             c["choices"] = json::array();
@@ -2429,7 +2472,9 @@ struct ApiSink final : Sink {
         msg["tool_calls"] = tcs;
       }
       json lp_obj = emit_logprobs ? json{{"content", chat_lp_items}} : json(nullptr);
-      return json{{"index", choice_index}, {"message", msg}, {"logprobs", std::move(lp_obj)}, {"finish_reason", finish_reason()}};
+      json out = {{"index", choice_index}, {"message", msg}, {"logprobs", std::move(lp_obj)}, {"finish_reason", finish_reason()}};
+      if (return_token_ids) out["token_ids"] = generated_token_ids;
+      return out;
     }
     json lp_obj = emit_logprobs
                       ? json{{"tokens", comp_lp_tokens},
@@ -2437,7 +2482,9 @@ struct ApiSink final : Sink {
                              {"top_logprobs", comp_lp_tops},
                              {"text_offset", comp_lp_offs}}
                       : json(nullptr);
-    return json{{"index", choice_index}, {"text", content}, {"logprobs", std::move(lp_obj)}, {"finish_reason", finish_reason()}};
+    json out = {{"index", choice_index}, {"text", content}, {"logprobs", std::move(lp_obj)}, {"finish_reason", finish_reason()}};
+    if (return_token_ids) out["token_ids"] = generated_token_ids;
+    return out;
   }
 
   HttpReply error_for_finish() const {
@@ -2939,6 +2986,12 @@ struct Api::Impl {
       throw ApiError(400, "max_tokens must be >= 1", "invalid_request_error", mt_key);
     }
     g.max_tokens = mt;
+    g.ignore_eos = bool_field(j, "ignore_eos", false);
+    g.min_tokens = num_int(j, "min_tokens", 0);
+    if (g.min_tokens < 0)
+      throw ApiError(400, "min_tokens must be >= 0", "invalid_request_error", "min_tokens");
+    if (g.max_tokens >= 0 && g.min_tokens > g.max_tokens)
+      throw ApiError(400, "min_tokens must be <= max_tokens", "invalid_request_error", "min_tokens");
     auto& sc = g.sampler;
     sc.temperature = num_float(j, "temperature", c.temperature);
     sc.top_p = num_float(j, "top_p", c.top_p);
@@ -4591,13 +4644,15 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         (g.sampler.grammar != nullptr && reasoning && think_end >= 0 && gbnf_trigger == -2) ? think_end : -1;
     g.has_tools = tools_active;
     const bool want_lp = g.want_top_logprobs >= 0;
+    const bool return_token_ids = bool_field(j, "vx_return_token_ids", false);
     const std::string cmpl_id = "chatcmpl-" + random_hex(8);
     if (n_choices == 1) {
       Router router(reasoning, allow_think_open, tools_active, std::move(stops), tools, mistral_dialect,
                     strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools,
                     hy4_dialect, muse_dialect);
       auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
-                                            cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs));
+                                            cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs),
+                                            std::string(), 0, nullptr, nullptr, true, return_token_ids);
       return submit(std::move(g), sink, stream, is_closed);
     }
     std::shared_ptr<MultiStreamState> ms;
@@ -4624,7 +4679,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                     hy4_dialect, muse_dialect);
       auto sk = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                           cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs),
-                                          std::string(), k, ms, nullptr, k == 0);
+                                          std::string(), k, ms, nullptr, k == 0, return_token_ids);
       reqs.push_back(std::move(gk));
       sinks.push_back(std::move(sk));
     }
@@ -4790,6 +4845,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
     const std::vector<std::string> stops = parse_stops(j);
     const bool want_lp = g.want_top_logprobs >= 0;
+    const bool return_token_ids = bool_field(j, "vx_return_token_ids", false);
     const std::string cmpl_id = "cmpl-" + random_hex(8);
     if (total_choices == 1) {
       g.prompt = std::move(prompts[0].tokens);
@@ -4797,7 +4853,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       auto sink = std::make_shared<ApiSink>(tok, std::move(router), false, stream, usage_chunk,
                                             cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs),
                                             echo_on ? prompts[0].echo_text : std::string(), 0, nullptr,
-                                            echo_on ? &prompts[0].echo_tokens : nullptr, true);
+                                            echo_on ? &prompts[0].echo_tokens : nullptr, true, return_token_ids);
       return submit(std::move(g), sink, stream, is_closed);
     }
     std::shared_ptr<MultiStreamState> ms;
@@ -4826,7 +4882,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         auto sk = std::make_shared<ApiSink>(tok, std::move(router), false, stream, usage_chunk,
                                             cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs),
                                             echo_on ? prompts[pi].echo_text : std::string(), ch_idx, ms,
-                                            echo_on ? &prompts[pi].echo_tokens : nullptr, k == 0);
+                                            echo_on ? &prompts[pi].echo_tokens : nullptr, k == 0, return_token_ids);
         reqs.push_back(std::move(gk));
         sinks.push_back(std::move(sk));
       }

@@ -83,6 +83,8 @@ struct Scheduler::Req {
   size_t fed = 0;                 // prompt tokens in the slot (reused + prefilled)
   int32_t root = -1;              // pending token (sampled, emitted, not fed)
   spec::SamplerState sst;         // committed sampler state (generated history, grammar)
+  spec::SamplerConfig min_tok_sampler;  // EOS-masked sampler config active while generated < g.min_tokens
+  bool has_min_tok_sampler = false;
   spec::ProseState prose;         // per-request prose / structured-output state
   spec::AdaptiveRelaxState adaptive_relax;  // per-request adaptive relaxed acceptance controller
   float last_relax_base_r = 0.f;  // domain/prose base threshold of the last launched decode window
@@ -2563,6 +2565,27 @@ void Scheduler::admit() {
       }
     }
     if (r.hist.empty()) r.hist.reserve(r.g.prompt.size() + 64);
+    if (r.g.min_tokens > 0) {
+      r.min_tok_sampler = r.g.sampler;
+      r.min_tok_sampler.relax_r = 0.f;
+      r.min_tok_sampler.relax_r_prose = -1.f;
+      r.min_tok_sampler.relax_domain = false;
+      auto ban_tok = [&](int32_t tid) {
+        if (tid < 0 || tid >= b_.info().n_vocab) return;
+        for (auto& kv : r.min_tok_sampler.logit_bias) {
+          if (kv.first == tid) {
+            kv.second = -std::numeric_limits<float>::infinity();
+            return;
+          }
+        }
+        r.min_tok_sampler.logit_bias.emplace_back(tid, -std::numeric_limits<float>::infinity());
+      };
+      for (int32_t e : b_.info().eos) ban_tok(e);
+      for (int32_t st : r.g.stop_tokens) ban_tok(st);
+      std::sort(r.min_tok_sampler.logit_bias.begin(), r.min_tok_sampler.logit_bias.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+      r.has_min_tok_sampler = true;
+    }
     queued_count_.fetch_sub(1, std::memory_order_relaxed);
     r.state = Req::State::Prefill;
     active_count_.fetch_add(1, std::memory_order_release);
@@ -2596,7 +2619,8 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
     const bool lg_force = b_.apply_first_token_lang_guard(r.slot, r.g.prompt, has_grammar, eff_logits,
                                                           r.g.has_tools, r.g.ko_en_penalty_override,
                                                           r.g.ko_en_penalty_force);
-    spec::SamplerConfig scfg = r.g.sampler;
+    const bool active_min_tok = (r.g.min_tokens > 0 && r.generated < r.g.min_tokens && r.has_min_tok_sampler);
+    spec::SamplerConfig scfg = active_min_tok ? r.min_tok_sampler : r.g.sampler;
     if (lg_force) scfg.strict_grammar_on_premasked = true;
     if (scfg.grammar) r.sst.grammar_state = scfg.grammar->start();
     spec::apply_mask_and_penalties(eff_logits, scfg, r.sst);
@@ -2733,8 +2757,11 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
       }
     }
     r.generated++;
-    if ((!no_eos_stop && std::find(eos.begin(), eos.end(), t) != eos.end()) ||
-        std::find(r.g.stop_tokens.begin(), r.g.stop_tokens.end(), t) != r.g.stop_tokens.end()) {
+    const bool min_tok_active = (r.g.min_tokens > 0 && r.generated <= r.g.min_tokens);
+    if ((!no_eos_stop && !r.g.ignore_eos && !min_tok_active &&
+         std::find(eos.begin(), eos.end(), t) != eos.end()) ||
+        (!min_tok_active &&
+         std::find(r.g.stop_tokens.begin(), r.g.stop_tokens.end(), t) != r.g.stop_tokens.end())) {
       f = Finish::Stop;
       break;
     }
@@ -3282,17 +3309,18 @@ std::vector<R*> eligible_sorted(std::vector<std::unique_ptr<R>>& active) {
 
 // a request's draft never makes it unschedulable: it shrinks to what is left of the window's rows (at least the root)
 DecodeItem Scheduler::item_for(Req& r, int need) const {
+  const bool active_min_tok = (r.g.min_tokens > 0 && r.generated < r.g.min_tokens);
   DecodeItem it;
   it.slot = r.slot;
   it.root = r.root;
-  it.cfg = &r.g.sampler;
+  it.cfg = (active_min_tok && r.has_min_tok_sampler) ? &r.min_tok_sampler : &r.g.sampler;
   it.st = &r.sst;
   it.seed = r.g.seed;
   it.policy = c_.policy;
   it.policy.allow_cross_req_suffix = r.g.reuse;
   it.policy.draft_pinned = c_.draft_explicit;
   if (r.g.sampler.prose) it.policy.prose_now = r.prose.prose();
-  if (r.g.sampler.relaxed()) {
+  if (!active_min_tok && r.g.sampler.relaxed()) {
     float base_r = r.g.sampler.relax_r;
     if (r.g.sampler.relax_domain && r.in_think) {
       base_r = 0.f;  // Reasoning inside <think>/[THINK] stays strictly lossless even if ProseTable is unavailable
@@ -3330,6 +3358,8 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   // the deepest draft node stays inside the context: root at hist.size(), node at depth d at hist.size() + d <= ctx - 1
   // (a fully accepted chain must not commit past the request's KV pages)
   int room = b_.info().max_context - 1 - static_cast<int>(r.hist.size());
+  if (active_min_tok)
+    room = std::min(room, std::max(0, r.g.min_tokens - r.generated - 1));
   if (!c_.reproducible && clamp_depth_rem_ && r.g.max_tokens > 0)
     room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
   it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, room));
@@ -3340,10 +3370,12 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
                       std::any_of(active_.begin(), active_.end(), [](const auto& a) { return a->state == Req::State::Prefill; });
   const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
   const bool near_think_cap = (think_cap > 0 && r.in_think && r.think_tokens + 8 >= think_cap);
-  it.suppress_overlap = r.suppress_overlap || near_think_cap;
+  const bool near_min_tok_end = (active_min_tok && (r.g.min_tokens - r.generated <= 8));
+  it.suppress_overlap = r.suppress_overlap || near_think_cap || near_min_tok_end;
   const int max_emit = 1 + std::max(it.policy.max_nodes, 5);
   it.more_follows = (rem > max_emit) && (room > max_emit) && !any_pf && !r.cancel_pending && !it.suppress_overlap;
   it.max_tokens_rem = r.g.max_tokens > 0 ? std::min(r.g.max_tokens - r.generated, room) : room;
+  it.ignore_eos = r.g.ignore_eos || active_min_tok;
   it.stop_tokens = &r.g.stop_tokens;
   it.want_top_logprobs = r.g.want_top_logprobs;
   return it;
