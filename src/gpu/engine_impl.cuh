@@ -314,6 +314,7 @@ struct Engine::Impl {
   std::vector<uint8_t> dense_hc_up_positive;  // proof follows the same arena/key through existing --arms weight cache
   std::vector<platform::LogicalCpu> load_cpus;
   bool hc_q8_active = false;
+  bool dense_q8s_active = false;
   bool hc3_active = false;
   bool has_fitq_dense = false;
   mutable std::set<std::pair<std::string, uint32_t>> compat_used;
@@ -1455,7 +1456,8 @@ struct Engine::Impl {
         has_fitq_dense = true;
       }
     }
-    if (dense_q8s_n > 0)
+    dense_q8s_active = dense_q8s_n > 0;
+    if (dense_q8s_active)
       place_note += std::format("dense_q8s: split-Q8_0 layout in {} dense matrices ({:.3f} GB); ", dense_q8s_n, dense_q8s_b / 1e9);
     hc_q8_active = hcq8 && hq && hq->grade(1) == Precision::Lossy && hcq8_n > 0;
     if (hcq8)
