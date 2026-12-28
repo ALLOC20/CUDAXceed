@@ -28,6 +28,11 @@ on:
         required: false
         default: ''
         type: string
+      reuse_prefix_run_id:
+        description: 'Optional previous run ID to reuse ghcr-cudaxceed-opt directly for publish-ghcr'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -39,7 +44,7 @@ concurrency:
 jobs:
   build-cuda-objs:
     name: Compile CUDA 12.9 Objects (Shard ${{ matrix.shard }}/4)
-    if: inputs.reuse_shards_run_id == ''
+    if: inputs.reuse_shards_run_id == '' && inputs.reuse_prefix_run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
@@ -108,7 +113,7 @@ jobs:
   link-cuda:
     name: Link, Test & Install CUDA 12.9 Prefix
     needs: [build-cuda-objs]
-    if: always() && (needs.build-cuda-objs.result == 'success' || (needs.build-cuda-objs.result == 'skipped' && inputs.reuse_shards_run_id != ''))
+    if: always() && inputs.reuse_prefix_run_id == '' && (needs.build-cuda-objs.result == 'success' || (needs.build-cuda-objs.result == 'skipped' && inputs.reuse_shards_run_id != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -148,7 +153,7 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/tests/test_export_fork.py" -o tests/test_export_fork.py
 
       - name: Download Compiled CUDA Object Shards (current run)
-        if: inputs.reuse_shards_run_id == ''
+        if: inputs.reuse_shards_run_id == '' && inputs.reuse_prefix_run_id == ''
         uses: actions/download-artifact@v4
         with:
           pattern: ghcr-cuda-objs-shard-*
@@ -243,17 +248,30 @@ jobs:
   publish-ghcr:
     name: Build, Smoke-Test & Push GHCR Container
     needs: [link-cuda]
+    if: always() && (needs.link-cuda.result == 'success' || (needs.link-cuda.result == 'skipped' && inputs.reuse_prefix_run_id != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
+      actions: read
       packages: write
     steps:
-      - name: Download Installed Prefix
+      - name: Download Installed Prefix (current run)
+        if: inputs.reuse_prefix_run_id == ''
         uses: actions/download-artifact@v4
         with:
           name: ghcr-cudaxceed-opt
           path: stage
+
+      - name: Download Installed Prefix (reused run)
+        if: inputs.reuse_prefix_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ghcr-cudaxceed-opt
+          path: stage
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.reuse_prefix_run_id }}
 
       - name: Build, Smoke-Test & Push Image to GHCR
         shell: bash
