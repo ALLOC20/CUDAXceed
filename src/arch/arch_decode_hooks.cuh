@@ -303,6 +303,14 @@ inline void launch_hc_up_mix_q4k(
 }
 #endif
 
+// Rows from which l1x_try_launch() serves T_Q8S matrices on this device (above every window where it never does).
+inline int l1x_q8s_min_rows() {
+#if defined(CX_ARCH_PACK_VOLTA)
+  if (current_device_cc() == 70) return volta::l1x_q8s_min_r();
+#endif
+  return 1 << 30;
+}
+
 inline bool l1x_try_launch(int type, const GemvArgs& a, int R, cudaStream_t st) {
 #if defined(CX_ARCH_PACK_VOLTA)
   return current_device_cc() == 70 ? volta::l1x_try_launch(type, a, R, st) : false;
