@@ -266,11 +266,11 @@
 
 ### 5.7 XQ v3.0（`XQ-Forge v3.0` + Volta ルーフラインランタイムおよび 72 ブロック融合 Mixed-`VXQ`）
 
-全 `XQ v3.0` チェックポイントは **XQ v2.2 と 100% ワイヤ互換**です（`VXQ v2.1` `80..92`、`ATXQ v2` `96..108`、`TXQ v1` `112..117`）。ランタイム強化として `k_vxq2_dp4a_m1_splitk_sm70`（`u8x4` `dp4a.u32.s32` + `sum_a` split-K、`0 B` スピル）、`k_txq_hmma_sm70`（`0x6000` 直結 `HMMA.884` `M=2..32`、`0 B` スピル、バッチ `TXQ` `+45–59%`）、ワイド `k_rmsnorm_and_rot128_wide`（行あたり `4×` CTA）+ `M=1` 未使用 FP32/FP16 回転書込省略、`FlashAttn_Glob` Split-K ツリー縮約（`C=16` `2.38×`）、40-GPU シリコンアトラス `sm_90a`/`sm_100a`/`sm_103a` 強化を含みます。
+全 `XQ v3.0` チェックポイントは **XQ v2.2 と 100% ワイヤ互換**です（`VXQ v2.1` `80..92`、`ATXQ v2` `96..108`、`TXQ v1` `112..117`）。ランタイム強化として `k_vxq2_dp4a_m1_splitk_sm70`（`u8x4` `dp4a.u32.s32` + `sum_a` split-K、`0 B` スピル）、`k_txq_hmma_sm70`（`0x6000` 直結 `HMMA.884` `M=2..32`、`0 B` スピル、バッチ `TXQ` `+45–59%`）、ワイド `k_rmsnorm_and_rot128_wide`（CTA あたり `8→32` ワープ、行あたり `1024` スレッド）+ `M=1` 未使用 FP32/FP16 回転書込省略、`FlashAttn_Glob` Split-K ツリー縮約（`C=16` `2.38×`）、40-GPU シリコンアトラス `sm_90a`/`sm_100a`/`sm_103a` 強化を含みます。
 
 #### 5.7.1 `Qwen3-8B` 非重複 4 分割 OOD 品質（`wt_test` + `ood_code` + `ood_en` + `ood_ko`、教師 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`、`Q8_0` LMH 本体同条件比較）
 
-4 テスト分割と重複 0% のバランス多領域チャンクのみで校正および `200` 歩 Proximal Forward-KL ヒーリング（`prox_lambda=5e-3`）を実施：
+4 テスト分割と重複 0% のバランス多領域チャンクのみで校正および `200` 歩 Proximal Forward-KL ヒーリング（`prox_lambda=5e-3`）を実施（`KL` および `EAR` はスパース教師 `Top-64 + 集約残余テール` 基準で算出し、`EAR` は Top-64 + 集約テール上界）：
 
 | 構成（`Qwen3-8B`） | 実効 `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL（v2.2 比）** | **OOD-AVG EAR** |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -284,7 +284,12 @@
 | **`B10` 72 ブロック融合 Mixed-`VXQ` v3** | **`2.250`** | `11.255 / 0.2527` | `3.654 / 0.2567 / 0.8688` | `8.864 / 0.1866 / 0.8714` | **`6.359 / 0.0778 / 0.9166`** | **`0.1737`**（`-63.2%`） | **`0.8856`** |
 | **`B9` `TXQ_2.125` v3 混合**（`min_ks=4`） | **`2.125`** | **`10.994 / 0.2259`** | **`3.618 / 0.2367 / 0.8769`** | **`8.730 / 0.1741 / 0.8748`** | **`6.315 / 0.0734 / 0.9194`** | **`0.1614`**（`-65.8%`） | **`0.8904`** |
 
-#### 5.7.2 単一 V100 実機ランタイム速度（`Tesla V100-SXM2-16GB`、100% Full-VRAM、`sparkDash` `code_c1` & `code_c16`、純 AR `T=0.0`、`lossless=yes`、Best-of-3）
+#### 5.7.2 単一 V100 実機ランタイム速度（`Tesla V100-SXM2-16GB`、100% Full-VRAM、純 AR `T=0.0`、`lossless=yes`、Best-of-3）
+
+汎用 Dense CLI で再現可能です（注記：Dense `qwen3` モデルでは MoE 向け `vx-prefill` ではなく、合成プロンプトトークン・ウォームアップ除外の `vx dense run --prefill-only <L>` を使用します）：
+- `M=1` デコード：`vx dense run <model.gguf> --devices 0 --no-drafter --no-vision --ctx 4096 --max-tokens 128 --temp 0.0 --reps 3 --prompt-file benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json`
+- `C=16` サービング：`vx dense bench-serve --model <model.gguf> --devices 0 --ctx 4096 --max-tokens 128 --concurrency 16 --prompt-file benchmarks/prompts/qwen4_35b/sparkdash/code_c16.json`
+- `4K / 16K / 32K` 純プリフィル（合成プロンプトトークン、ウォームアップ除外 Best-of-3）：`vx dense run <model.gguf> --devices 0 --no-drafter --no-vision --ctx $((L+64)) --prefill-only $L --reps 3`（`L ∈ {4096, 16384, 32768}`）
 
 | 構成（`Qwen3-8B` + 別記以外は `VXQ_T4F` LMHead） | GGUF 容量 | `M=1` デコード（`tok/s`） | `C=16` サービング（`agg / pure_dec`、`TTFT`） | `4K / 16K / 32K` 純プリフィル（`tok/s`） |
 | :--- | ---: | ---: | ---: | ---: |

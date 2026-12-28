@@ -266,11 +266,11 @@
 
 ### 5.7 XQ v3.0（`XQ-Forge v3.0` + Volta 屋顶线运行时与 72 块引擎融合 Mixed-`VXQ`）
 
-全部 `XQ v3.0` 检查点**与 XQ v2.2 100% 线格式兼容**（`VXQ v2.1` `80..92`、`ATXQ v2` `96..108`、`TXQ v1` `112..117`）。运行时升级包含 `k_vxq2_dp4a_m1_splitk_sm70`（`u8x4` `dp4a.u32.s32` + `sum_a` split-K，`0 B` 溢出）、`k_txq_hmma_sm70`（`0x6000` 直连 `HMMA.884` `M=2..32`，`0 B` 溢出，批量 `TXQ` `+45–59%`）、宽 `k_rmsnorm_and_rot128_wide`（每行 `4×` CTA）+ 跳过 `M=1` 冗余 FP32/FP16 旋转写、`FlashAttn_Glob` Split-K 树归约（`C=16` `2.38×`）以及 40-GPU 硅片图谱 `sm_90a`/`sm_100a`/`sm_103a` 加固。
+全部 `XQ v3.0` 检查点**与 XQ v2.2 100% 线格式兼容**（`VXQ v2.1` `80..92`、`ATXQ v2` `96..108`、`TXQ v1` `112..117`）。运行时升级包含 `k_vxq2_dp4a_m1_splitk_sm70`（`u8x4` `dp4a.u32.s32` + `sum_a` split-K，`0 B` 溢出）、`k_txq_hmma_sm70`（`0x6000` 直连 `HMMA.884` `M=2..32`，`0 B` 溢出，批量 `TXQ` `+45–59%`）、宽 `k_rmsnorm_and_rot128_wide`（每 CTA `8→32` warp，每行 `1024` 线程）+ 跳过 `M=1` 冗余 FP32/FP16 旋转写、`FlashAttn_Glob` Split-K 树归约（`C=16` `2.38×`）以及 40-GPU 硅片图谱 `sm_90a`/`sm_100a`/`sm_103a` 加固。
 
 #### 5.7.1 `Qwen3-8B` 零重叠 4 分割 OOD 质量（`wt_test` + `ood_code` + `ood_en` + `ood_ko`，教师 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`，`Q8_0` LMH 主体同口径对比）
 
-严格在 4 个测试分割零重叠的均衡多域校准分块上完成校准与 `200` 步 Proximal Forward-KL 修复（`prox_lambda=5e-3`）：
+严格在 4 个测试分割零重叠的均衡多域校准分块上完成校准与 `200` 步 Proximal Forward-KL 修复（`prox_lambda=5e-3`；`KL` 与 `EAR` 基于稀疏教师 `Top-64 + 聚合残余尾` 计算，其中 `EAR` 为 Top-64 + 聚合尾上界）：
 
 | 配置（`Qwen3-8B`） | 有效 `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL（相对 v2.2）** | **OOD-AVG EAR** |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -284,7 +284,12 @@
 | **`B10` 72 块融合 Mixed-`VXQ` v3** | **`2.250`** | `11.255 / 0.2527` | `3.654 / 0.2567 / 0.8688` | `8.864 / 0.1866 / 0.8714` | **`6.359 / 0.0778 / 0.9166`** | **`0.1737`**（`-63.2%`） | **`0.8856`** |
 | **`B9` `TXQ_2.125` v3 混合**（`min_ks=4`） | **`2.125`** | **`10.994 / 0.2259`** | **`3.618 / 0.2367 / 0.8769`** | **`8.730 / 0.1741 / 0.8748`** | **`6.315 / 0.0734 / 0.9194`** | **`0.1614`**（`-65.8%`） | **`0.8904`** |
 
-#### 5.7.2 单卡 V100 实机运行时速度（`Tesla V100-SXM2-16GB`，100% 全显存，`sparkDash` `code_c1` & `code_c16`，纯自回归 `T=0.0`，`lossless=yes`，3 次取最佳）
+#### 5.7.2 单卡 V100 实机运行时速度（`Tesla V100-SXM2-16GB`，100% 全显存，纯自回归 `T=0.0`，`lossless=yes`，3 次取最佳）
+
+通过通用 Dense CLI 复现（说明：Dense `qwen3` 模型使用合成提示 token 且排除预热的 `vx dense run --prefill-only <L>`，而非面向 MoE 的 `vx-prefill`）：
+- `M=1` 解码：`vx dense run <model.gguf> --devices 0 --no-drafter --no-vision --ctx 4096 --max-tokens 128 --temp 0.0 --reps 3 --prompt-file benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json`
+- `C=16` 并发服务：`vx dense bench-serve --model <model.gguf> --devices 0 --ctx 4096 --max-tokens 128 --concurrency 16 --prompt-file benchmarks/prompts/qwen4_35b/sparkdash/code_c16.json`
+- `4K / 16K / 32K` 纯预填充（合成提示 token，排除预热 3 次取最佳）：`vx dense run <model.gguf> --devices 0 --no-drafter --no-vision --ctx $((L+64)) --prefill-only $L --reps 3`（`L ∈ {4096, 16384, 32768}`）
 
 | 配置（`Qwen3-8B` + 除另注外均为 `VXQ_T4F` LMHead） | GGUF 体积 | `M=1` 解码（`tok/s`） | `C=16` 并发服务（`agg / pure_dec`，`TTFT`） | `4K / 16K / 32K` 纯预填充（`tok/s`） |
 | :--- | ---: | ---: | ---: | ---: |

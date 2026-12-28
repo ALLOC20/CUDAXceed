@@ -9434,32 +9434,48 @@ inline void dispatch_txq_linear_typed(
     return;
   }
   // Volta sm_70 Batched Direct-0x6000 HMMA.884 for TXQ v1 (M=2..32, 0 B Stack, 2-Warp-Per-Strip!)
+  // Guard against lower-arch PTX-JIT builds (e.g. compute_61 on V100) where __CUDA_ARCH__==700 body is stripped:
+  // a compiled sm_70 instantiation always declares static SmemUnion (>= 8 KiB), whereas a stripped stub has 0 B.
   if (txq_sm70_hmma != 0 && allow_tc && cc == 70 && d_x_rot_f16 != nullptr &&
       M >= 2 && M <= 32 && (N & 15) == 0) {
     const int dev = vx::gpu::current_device_ordinal();
-    static vx::gpu::PerDeviceOnce txq_hmma_attr;
-    if (txq_hmma_attr.needs_init(dev, stream)) {
-      (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 1, 1, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 1, 2, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 2, 1, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 2, 2, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      txq_hmma_attr.mark_done(dev);
+    static int8_t txq_hmma_sm70_ok[64] = {};
+    bool has_sm70_body = false;
+    if (dev >= 0 && dev < 64 && txq_hmma_sm70_ok[dev] != 0) {
+      has_sm70_body = (txq_hmma_sm70_ok[dev] > 0);
+    } else if (dev >= 0) {
+      cudaFuncAttributes attr{};
+      has_sm70_body =
+          (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(xq_gpu::k_txq_hmma_sm70<KS, 1, 1, OutSeg4>)) == cudaSuccess) &&
+          (attr.sharedSizeBytes >= 1024u);
+      if (!has_sm70_body) (void)cudaGetLastError();
+      if (dev < 64) txq_hmma_sm70_ok[dev] = has_sm70_body ? 1 : -1;
     }
-    const bool sk2 = (N <= 8192 && nb >= 4);
-    const int grid = sk2 ? (N >> 4) : (((N >> 4) + 1) / 2);
-    for (int m0 = 0; m0 < M; m0 += 16) {
-      const int mn = std::min(16, M - m0);
-      const __half* x_sub = d_x_rot_f16 + static_cast<size_t>(m0) * K;
-      const OutSeg4 sub_segs = offset_out_segs_rows(out_segs, m0);
-      if (mn <= 8) {
-        if (sk2) xq_gpu::k_txq_hmma_sm70<KS, 1, 2, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
-        else     xq_gpu::k_txq_hmma_sm70<KS, 1, 1, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
-      } else {
-        if (sk2) xq_gpu::k_txq_hmma_sm70<KS, 2, 2, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
-        else     xq_gpu::k_txq_hmma_sm70<KS, 2, 1, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
+    if (has_sm70_body) {
+      static vx::gpu::PerDeviceOnce txq_hmma_attr;
+      if (txq_hmma_attr.needs_init(dev, stream)) {
+        (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 1, 1, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 1, 2, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 2, 1, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(xq_gpu::k_txq_hmma_sm70<KS, 2, 2, OutSeg4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        txq_hmma_attr.mark_done(dev);
       }
+      const bool sk2 = (N <= 8192 && nb >= 4);
+      const int grid = sk2 ? (N >> 4) : (((N >> 4) + 1) / 2);
+      for (int m0 = 0; m0 < M; m0 += 16) {
+        const int mn = std::min(16, M - m0);
+        const __half* x_sub = d_x_rot_f16 + static_cast<size_t>(m0) * K;
+        const OutSeg4 sub_segs = offset_out_segs_rows(out_segs, m0);
+        if (mn <= 8) {
+          if (sk2) xq_gpu::k_txq_hmma_sm70<KS, 1, 2, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
+          else     xq_gpu::k_txq_hmma_sm70<KS, 1, 1, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
+        } else {
+          if (sk2) xq_gpu::k_txq_hmma_sm70<KS, 2, 2, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
+          else     xq_gpu::k_txq_hmma_sm70<KS, 2, 1, OutSeg4><<<grid, 128, 0, stream>>>(d_w32, N, nb, x_sub, mn, sub_segs, accumulate);
+        }
+      }
+      return;
     }
-    return;
   }
   // Low-latency Coalesced LDG.128 Zero-SHFL SMEM-W dp4a (M=1 Split-K u8 + sum_a, M=2..47 Single-Weight-Read Batched SMEM-X!)
   if (d_xq != nullptr && (N & 15) == 0) {

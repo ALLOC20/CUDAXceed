@@ -266,11 +266,11 @@ All `Qwen3-8B` (36 layers / 252 linear projections, `Q8_0` LM head) checkpoints 
 
 ### 5.7 XQ v3.0 (`XQ-Forge v3.0` + Volta Roofline Runtime & 72-Block Engine-Fused Mixed-`VXQ`)
 
-All `XQ v3.0` checkpoints are **100% wire-compatible with XQ v2.2** (`VXQ v2.1` `80..92`, `ATXQ v2` `96..108`, `TXQ v1` `112..117`). Runtime upgrades include `k_vxq2_dp4a_m1_splitk_sm70` (`u8x4` `dp4a.u32.s32` + `sum_a` split-K, `0 B` spills), `k_txq_hmma_sm70` (`0x6000` direct `HMMA.884` `M=2..32`, `0 B` spills, `+45–59%` batched `TXQ`), wide `k_rmsnorm_and_rot128_wide` (`4×` CTAs/row) + dead `M=1` FP32/FP16 rotation skip, `FlashAttn_Glob` split-K tree reduction (`2.38×` at `C=16`), and 40-GPU Silicon Atlas `sm_90a`/`sm_100a`/`sm_103a` fixes.
+All `XQ v3.0` checkpoints are **100% wire-compatible with XQ v2.2** (`VXQ v2.1` `80..92`, `ATXQ v2` `96..108`, `TXQ v1` `112..117`). Runtime upgrades include `k_vxq2_dp4a_m1_splitk_sm70` (`u8x4` `dp4a.u32.s32` + `sum_a` split-K, `0 B` spills), `k_txq_hmma_sm70` (`0x6000` direct `HMMA.884` `M=2..32`, `0 B` spills, `+45–59%` batched `TXQ`), wide `k_rmsnorm_and_rot128_wide` (`8→32` warps/CTA, `1024` threads/row) + dead `M=1` FP32/FP16 rotation skip, `FlashAttn_Glob` split-K tree reduction (`2.38×` at `C=16`), and 40-GPU Silicon Atlas `sm_90a`/`sm_100a`/`sm_103a` fixes.
 
 #### 5.7.1 `Qwen3-8B` 0%-Overlap 4-Split OOD Quality (`wt_test` + `ood_code` + `ood_en` + `ood_ko`, Teacher `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`, `Q8_0` LMH Body Comparison)
 
-Calibrated and healed (`200` steps Proximal Forward-KL, `prox_lambda=5e-3`) strictly on disjoint balanced multi-domain chunks (0% overlap with all 4 test splits):
+Calibrated and healed (`200` steps Proximal Forward-KL, `prox_lambda=5e-3`) strictly on disjoint balanced multi-domain chunks (0% overlap with all 4 test splits; `KL` and `EAR` evaluated via `Top-64 + aggregated-tail` sparse teacher probabilities, where `EAR` is the Top-64 + aggregated-tail upper bound):
 
 | Configuration (`Qwen3-8B`) | Eff. `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL (vs. v2.2)** | **OOD-AVG EAR** |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -284,7 +284,12 @@ Calibrated and healed (`200` steps Proximal Forward-KL, `prox_lambda=5e-3`) stri
 | **`B10` 72-Block Fused Mixed-`VXQ` v3** | **`2.250`** | `11.255 / 0.2527` | `3.654 / 0.2567 / 0.8688` | `8.864 / 0.1866 / 0.8714` | **`6.359 / 0.0778 / 0.9166`** | **`0.1737`** (`-63.2%`) | **`0.8856`** |
 | **`B9` `TXQ_2.125` v3 Mixed** (`min_ks=4`) | **`2.125`** | **`10.994 / 0.2259`** | **`3.618 / 0.2367 / 0.8769`** | **`8.730 / 0.1741 / 0.8748`** | **`6.315 / 0.0734 / 0.9194`** | **`0.1614`** (`-65.8%`) | **`0.8904`** |
 
-#### 5.7.2 Live Single-V100 Runtime Speed (`Tesla V100-SXM2-16GB`, 100% Full-VRAM, `sparkDash` `code_c1` & `code_c16`, Pure-AR `T=0.0`, `lossless=yes`, Best-of-3)
+#### 5.7.2 Live Single-V100 Runtime Speed (`Tesla V100-SXM2-16GB`, 100% Full-VRAM, Pure-AR `T=0.0`, `lossless=yes`, Best-of-3)
+
+Reproducible via the Universal Dense CLI (note: Dense `qwen3` models use `vx dense run --prefill-only <L>` with synthetic prompt tokens and excluded warmup rather than MoE `vx-prefill`):
+- `M=1` Decode: `vx dense run <model.gguf> --devices 0 --no-drafter --no-vision --ctx 4096 --max-tokens 128 --temp 0.0 --reps 3 --prompt-file benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json`
+- `C=16` Serve: `vx dense bench-serve --model <model.gguf> --devices 0 --ctx 4096 --max-tokens 128 --concurrency 16 --prompt-file benchmarks/prompts/qwen4_35b/sparkdash/code_c16.json`
+- `4K / 16K / 32K` Pure Prefill (synthetic prompt tokens, warmup excluded, Best-of-3): `vx dense run <model.gguf> --devices 0 --no-drafter --no-vision --ctx $((L+64)) --prefill-only $L --reps 3` (`L ∈ {4096, 16384, 32768}`)
 
 | Configuration (`Qwen3-8B` + `VXQ_T4F` LMHead unless noted) | GGUF Size | `M=1` Decode (`tok/s`) | `C=16` Serve (`agg / pure_dec`, `TTFT`) | `4K / 16K / 32K` Pure Prefill (`tok/s`) |
 | :--- | ---: | ---: | ---: | ---: |
