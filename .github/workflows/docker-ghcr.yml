@@ -122,14 +122,6 @@ jobs:
         with:
           ref: ${{ inputs.reuse_shards_sha || github.sha }}
 
-      - name: Sync test_export_fork.py from main when reusing pre-PR23 shards
-        if: inputs.reuse_shards_sha != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          git fetch --depth 1 origin main
-          git checkout FETCH_HEAD -- tests/test_export_fork.py
-
       - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
         shell: bash
         env:
@@ -147,6 +139,13 @@ jobs:
             sleep $((attempt * 15))
           done
           pip3 install --no-cache-dir "cmake>=3.28,<4.0"
+
+      - name: Sync test_export_fork.py from main when reusing pre-PR23 shards
+        if: inputs.reuse_shards_sha != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/tests/test_export_fork.py" -o tests/test_export_fork.py
 
       - name: Download Compiled CUDA Object Shards (current run)
         if: inputs.reuse_shards_run_id == ''
