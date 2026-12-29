@@ -45,7 +45,7 @@ Complete catalog of all **160** pre-quantized checkpoints hosted under [**`karwi
 | [**HopperXceed-Dense**](https://github.com/wjsghk7664/HopperXceed-Dense) | Hopper (H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200) (`sm_90a`) | `Dense/VLM` | **56** (`56` live) | `8` |
 | [**BlackwellXceed-Dense**](https://github.com/wjsghk7664/BlackwellXceed-Dense) | Blackwell (B200 / B300 Ultra / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/103a/120a/121a`) | `Dense/VLM` | **56** (`56` live) | `22` |
 
-- **Companion Quantization Toolchains**: [**Morrowmake/fitq**](https://github.com/Morrowmake/fitq) (FITQ 2.0 (Container v2) 15-code trellis quantizer, verifier & reference evaluator) · [**VTQ**](https://github.com/wjsghk7664/VTQ) (Calibration-free VTQ 1.0 GGUF v3 vector/lattice quantizer) · [**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) (FITQ 1.0 / FITQ-128 trellis quantizer & verifier) · [**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) (Zero-dependency DeepSeek-V4.1 FITQ Engram table assembler)
+- **Companion Quantization Toolchains**: [**Morrowmake/fitq**](https://github.com/Morrowmake/fitq) (FITQ 2.0 (Container v2) 15-code trellis quantizer, verifier & reference evaluator) · [**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) (XQ v4.0 multi-architecture trellis/microscaling quantizer & VTQ 1.0 GGUF v3 codec) · [**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) (FITQ 1.0 / FITQ-128 trellis quantizer & verifier) · [**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) (Zero-dependency DeepSeek-V4.1 FITQ Engram table assembler)
 
 ---
 
