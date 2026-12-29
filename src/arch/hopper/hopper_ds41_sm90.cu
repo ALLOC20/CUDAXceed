@@ -1897,7 +1897,8 @@ bool hopper_ds41_try_vtq_moe_single(const vx::kern::vtq_k::VtqAct128* x_vtq,
                                     bool strict_lossless) {
   const auto& env = read_hopper_ds41_env();
   if (strict_lossless || !env.master_hopper || !env.wgmma_moe) return false;
-  if (n_tok < 8 || dim <= 0 || inter_dim <= 0 || (dim & 127) != 0 || (inter_dim & 127) != 0) return false;
+  // Require nt >= 16 so tiny short-prompt TTFT experts stay on low-M kernels instead of wasting 75% of BM=64 WGMMA.
+  if (n_tok < 16 || dim <= 0 || inter_dim <= 0 || (dim & 127) != 0 || (inter_dim & 127) != 0) return false;
   if (!x_vtq || !mid_vtq || !tok_ids || !tok_weights || !packed_slab || !y_accum || !scratch_inter) return false;
   const auto info = vx::gpu::query_device_exec_info(-1, stream);
   if (info.cc != 90) return false;
@@ -1947,7 +1948,7 @@ bool hopper_ds41_try_vtq_moe_batched(const vx::kern::vtq_k::VtqAct128* x_vtq,
                                      bool strict_lossless) {
   const auto& env = read_hopper_ds41_env();
   if (strict_lossless || !env.master_hopper || !env.wgmma_moe) return false;
-  if (n_tasks <= 0 || max_n_tok < 8 || n_inter <= 0 ||
+  if (n_tasks <= 0 || max_n_tok < 16 || n_inter <= 0 ||
       dim <= 0 || inter_dim <= 0 || (dim & 127) != 0 || (inter_dim & 127) != 0) {
     return false;
   }

@@ -8276,20 +8276,22 @@ bool Ds41StagePipeline::init_impl(const PipelineConfig& cfg, std::string* err) {
     sc_in.weight_bpw = 4.5;
     sc_in.n_experts = Config::kNumRoutedExperts;
     sc_in.top_k = Config::kNumExpertsPerTok;
-    // DS4.1 super-chunk reserve is ~200 KiB/tok (408 MiB @ 2048); keep conservative VRAM cap on 16GB cards.
+    // DS4.1 super-chunk reserve is ~92-200 KiB/tok; scale cap with VRAM so >=64 GiB Hopper/DC cards
+    // amortize 148 GiB offloaded MoE weights across 16K (1 pass) instead of repeating 4x at 4K!
+    const int super_hard_cap = (tb0 >= (64ULL << 30)) ? 16384 : ((tb0 >= (48ULL << 30)) ? 8192 : 4096);
     sc_in.per_token_ws_bytes = 204ULL * 1024ULL;
     sc_in.vram_reserve_bytes = 2ULL << 30;
     sc_in.free_vram_fraction = 0.08;
     sc_in.min_chunk = std::max(1024, cfg_.max_chunk);
-    sc_in.max_chunk = std::min(cfg_.max_ctx, 4096);
+    sc_in.max_chunk = std::min(cfg_.max_ctx, super_hard_cap);
     sc_in.align = 512;
     const auto sc_plan = vx::plan::plan_moe_super_chunk(sc_in);
-    pf_super_chunk_ = std::clamp(sc_plan.chunk, cfg_.max_chunk, 4096);
+    pf_super_chunk_ = std::clamp(sc_plan.chunk, cfg_.max_chunk, super_hard_cap);
   }
   if (!cfg_.collect_imatrix) {
     if (const char* env_sc = std::getenv("VXDS_PF_SUPER_CHUNK"); env_sc && *env_sc) {
       const int v = std::atoi(env_sc);
-      pf_super_chunk_ = (v <= 0) ? 0 : std::clamp(v, cfg_.max_chunk, 4096);
+      pf_super_chunk_ = (v <= 0) ? 0 : std::clamp(v, cfg_.max_chunk, 32768);
     }
   }
   if (pf_super_chunk_ <= cfg_.max_chunk) pf_super_chunk_ = 0;
