@@ -123,6 +123,7 @@ struct W {
   int64_t row_bytes = 0;
   bool hc_up_positive = false;  // all actual uploaded Q8 half scales are positive finite; false means original kernel
   bool hc_q8s = false;          // 16B-aligned split-Q8_0 layout (bit-identical to Q8_0, zero-barrier Q8S HC)
+  bool dense_q8s = false;       // the same layout for general dense Q8_0 matrices (0 B extra, K % 256 == 0; VX_DENSE_Q8S)
   int lora_slot = -1;           // v0.5.0 M6-B: index into Engine::Impl::lora_slots (-1 = no LoRA attached)
 };
 enum class ShardKind : uint8_t {
@@ -159,6 +160,8 @@ struct LayerW {
   bool lane_from_canon = false;  // true iff canonical GGUF {18,21,22} is permuted to L4 {48,49,50} at load
   bool exp_tp = false;           // true iff routed experts are TP-sharded along ff across tp_world ranks
   int exp_ff = 0;                // local expert intermediate size (D.ff / tp_world if exp_tp, else D.ff)
+  bool fitq_sp_gu = false;       // true iff the VRAM gate / up slabs are packed as VTQ quadpair (QP) super-tiles
+  bool fitq_sp_dn = false;       // true iff the VRAM down slab is packed as VTQ quadpair (QP) super-tiles
   int64_t slab_gu = 0, slab_down = 0, down_row = 0, blob = 0;
   int64_t slab_gu_full = 0, slab_down_full = 0, down_row_full = 0;
   const uint8_t *gate_host = nullptr, *up_host = nullptr, *down_host = nullptr;
@@ -311,6 +314,7 @@ struct Engine::Impl {
   std::vector<uint8_t> dense_hc_up_positive;  // proof follows the same arena/key through existing --arms weight cache
   std::vector<platform::LogicalCpu> load_cpus;
   bool hc_q8_active = false;
+  bool dense_q8s_active = false;
   bool hc3_active = false;
   bool has_fitq_dense = false;
   mutable std::set<std::pair<std::string, uint32_t>> compat_used;
@@ -962,8 +966,26 @@ struct Engine::Impl {
         return 0u;
       return dense_rq_fmt;
     };
+#if defined(CX_ARCH_PACK_VOLTA)
+    const char* q8s_env = std::getenv("VX_DENSE_Q8S");
+    const bool dense_q8s_env = !q8s_env || !*q8s_env || *q8s_env != '0';
+    const Entry* q8_gemv_e = pick("gemv", T_Q8_0, 1);
+    const bool dense_q8s_on = dense_q8s_env && cfg.card.cc_major == 7 && cfg.card.cc_minor == 0 && cfg.sel.mode == Mode::Default &&
+                              !cfg.sel.require_batch_invariance && !cfg.sel.verify &&
+                              q8_gemv_e && q8_gemv_e->impl == "dense2";
+#else
+    constexpr bool dense_q8s_on = false;
+#endif
+    auto to_dense_q8s = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
+      if (!dense_q8s_on || !w || t->type != T_Q8_0 || to_q8s(t, sh, w) || requant_dst(t, sh, w) != 0u) return false;
+      // the routers' raw rows are also read by the offload / fused route kernels
+      if (t->name.find("hc_") != std::string::npos || t->name.find("ffn_gate_inp") != std::string::npos) return false;
+      const int nc = std::get<0>(mat_shape(t, sh));
+      return nc >= 256 && (nc % 256) == 0;
+    };
     auto stored_type = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) -> int {
       if (to_q8s(t, sh, w)) return 1000 + static_cast<int>(T_Q8_0);
+      if (to_dense_q8s(t, sh, w)) return 2000 + static_cast<int>(T_Q8_0);
       if (to_q8(t, sh)) return static_cast<int>(T_Q8_0);
       if (to_f16(t, sh, w)) return static_cast<int>(T_F16);
       if (const uint32_t rq = requant_dst(t, sh, w); rq != 0u) return static_cast<int>(rq);
@@ -1163,6 +1185,8 @@ struct Engine::Impl {
       hot_off += static_cast<uint64_t>(round_up(static_cast<int64_t>(ve * 4) + 16, 256));
     }
     int hcq8_n = 0;
+    int dense_q8s_n = 0;
+    uint64_t dense_q8s_b = 0;
     uint64_t hcq8_saved = 0;
     int rq_dense_n = 0, rq_head_n = 0;
     int rq_cache_hits = 0, rq_cache_misses = 0;
@@ -1288,6 +1312,7 @@ struct Engine::Impl {
                          (t->name.ends_with("_up.weight") || t->name.ends_with("_up"));
       w->hc_up_positive = false;
       w->hc_q8s = false;
+      w->dense_q8s = false;
       if (to_q8(t, sh)) {
         const bool q8s_flag = to_q8s(t, sh, w);
         const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
@@ -1336,6 +1361,23 @@ struct Engine::Impl {
         w->ncols = nc;
         w->nrows = nr;
         w->row_bytes = hc_up ? up_rb : static_cast<int64_t>(rb);
+        continue;
+      }
+      if (to_dense_q8s(t, sh, w)) {
+        if (copy) {
+          const uint8_t* src_ptr = gather_mat(t, sh, nc, nr, rb, raw_b);
+          std::vector<uint8_t> q8sbuf(static_cast<size_t>(raw_b));
+          dense::p15::pack_q8_to_q8s_down(src_ptr, q8sbuf.data(), nr, nc);
+          VX_CK(cudaMemcpy(base_arena + off, q8sbuf.data(), q8sbuf.size(), cudaMemcpyHostToDevice));
+        }
+        w->d = base_arena + off;
+        w->type = T_Q8_0;
+        w->dense_q8s = true;
+        w->ncols = nc;
+        w->nrows = nr;
+        w->row_bytes = static_cast<int64_t>(rb);
+        ++dense_q8s_n;
+        dense_q8s_b += raw_b;
         continue;
       }
       if (to_f16(t, sh, w)) {
@@ -1414,6 +1456,9 @@ struct Engine::Impl {
         has_fitq_dense = true;
       }
     }
+    dense_q8s_active = dense_q8s_n > 0;
+    if (dense_q8s_active)
+      place_note += std::format("dense_q8s: split-Q8_0 layout in {} dense matrices ({:.3f} GB); ", dense_q8s_n, dense_q8s_b / 1e9);
     hc_q8_active = hcq8 && hq && hq->grade(1) == Precision::Lossy && hcq8_n > 0;
     if (hcq8)
       hcq8_note = std::format("HC int8 (hc_q8, lossy, default-on): {} HC down / up matrices re-quantized BF16 -> Q8_0, {:.3f} GB less dense",
@@ -4068,7 +4113,9 @@ struct Engine::Impl {
     a.nseg = 0;
     a.ncols = segs[i].w->ncols;
     const uint32_t t = segs[i].w->type;
-    while (i < segs.size() && a.nseg < kern::kMaxGemvSeg && segs[i].w->type == t && segs[i].w->ncols == a.ncols) {
+    const bool q8s = segs[i].w->dense_q8s;
+    while (i < segs.size() && a.nseg < kern::kMaxGemvSeg && segs[i].w->type == t && segs[i].w->dense_q8s == q8s &&
+           segs[i].w->ncols == a.ncols) {
       GemvSeg& g = a.seg[a.nseg++];
       g.w = segs[i].w->d;
       g.row_bytes = segs[i].w->row_bytes;
@@ -4186,7 +4233,8 @@ struct Engine::Impl {
     return v;
   }
 
-  bool can_pf_dense_r_gemm(uint32_t t, int ncols, int nrows, int R, cudaStream_t /*s*/) const {
+  bool can_pf_dense_r_gemm(uint32_t t, int ncols, int nrows, int R, cudaStream_t /*s*/, bool is_q8s = false) const {
+    if (is_q8s && (nrows % 32) != 0) return false;
     if (!pf_r_gemm_on || R < pf_r_min_rows() || R > pf_r_max_rows) return false;
     if ((t == T_F32 && (cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance)) ||
         ncols <= 0 || ncols > pf_r_kmax || (ncols % 32) != 0 || nrows < 32)
@@ -4201,14 +4249,14 @@ struct Engine::Impl {
 
   bool try_gemv_pf_r_seg(const W& w, const float* x, int ldx, int R, float* y, int ldy, int epi, cudaStream_t s,
                          PfRPrep& pb, int& prepared_k) const {
-    if (!can_pf_dense_r_gemm(w.type, w.ncols, w.nrows, R, s) || !pb.h) return false;
+    if (!can_pf_dense_r_gemm(w.type, w.ncols, w.nrows, R, s, w.dense_q8s) || !pb.h) return false;
     const bool auto_pf_hi = pf_host::pf_hi_auto_default(cfg.card.cc_major, cfg.card.cc_minor, cfg.sel);
     const int use_hilo = (cfg.sel.has_opt_in("pf_hi") || auto_pf_hi) ? 0 : 1;
 #if defined(CX_ARCH_PACK_AMPERE)
     // Device-global ampere_pf_imma_dense scratch/cache belongs exclusively to the primary engine stream `st`.
     // Side streams (tp_sh_st / pf_r_sh_st running parallel shared-expert GEMMs) stay on their own isolated `pb` (`pf_r_prep[1..2]`).
     const bool primary_stream = (s == st) && (!tp_sh_st || s != tp_sh_st) && (!pf_r_sh_st || s != pf_r_sh_st);
-    if (primary_stream && use_hilo == 0 && (w.type == T_Q8_0 || w.type == T_BF16 || w.type == T_F16)) {
+    if (primary_stream && use_hilo == 0 && !w.dense_q8s && (w.type == T_Q8_0 || w.type == T_BF16 || w.type == T_F16)) {
       if (prepared_k != -2 - w.ncols) {
         vx::arch::ampere_pf_imma_dense::invalidate_x_cache(cfg.device);
       }
@@ -4272,7 +4320,8 @@ struct Engine::Impl {
     }
     const dim3 grid(static_cast<unsigned>((w.nrows + kern::kPfRows - 1) / kern::kPfRows),
                     static_cast<unsigned>((R + kern::kPfTok - 1) / kern::kPfTok));
-    pf_launch(w.type, a, grid, s);
+    if (w.dense_q8s) pf_launch_hc_q8s(a, false, grid, s);
+    else pf_launch(w.type, a, grid, s);
     if (w.type == T_F32) {
       const char* impl_used = f32_tc_ok ? "tc22" : "s1";
       Precision gr = f32_tc_ok ? Precision::Unverified : Precision::Exact;
@@ -4315,6 +4364,8 @@ struct Engine::Impl {
         continue;
       }
       const int t = static_cast<int>(segs[i].w->type);
+      const bool is_q8s = segs[i].w->dense_q8s;
+      const int dt = is_q8s ? T_Q8S : t;
       const GemvArgs a0 = gemv_args(segs, i, x, ldx, R);
       const bool disable_dp4a = cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance;
       dense::ScopedSm61Dp4aDisable sm61_guard(disable_dp4a);
@@ -4325,7 +4376,12 @@ struct Engine::Impl {
         GemvArgs a = a0;
         a.hdr = static_cast<const exec::WindowHeader*>(d_hdr);
         a.rows = R;
-        if (fuse == Fuse::None) {
+        if (is_q8s) {
+          if (fuse == Fuse::None && dense::p15::l1x_try_launch(dt, a, R, st)) {
+            ck();
+            continue;
+          }
+        } else if (fuse == Fuse::None) {
           if (dense::hc_tc::try_launch_f16_or_q8_tc(t, a, R, st) ||
               dense::tc2_16816::try_launch_r16(t, a, R, dense::EpStore{}, st) ||
               (R == 16 && dense::tc2x::tx_dispatch(t, a, 16, dense::EpStore{}, st))) {
@@ -4344,18 +4400,18 @@ struct Engine::Impl {
         return env && *env && std::atoi(env) != 0;
       }();
       const bool sm61_dp4a_active = (cfg.card.cc_major == 6) && (dense::gemv2_sm61_dp4a_flag() != 0);
-      if (gemv_t16_on && !sm61_dp4a_active && R == 16 && dense::gemv2_t16_supported(t, a0.ncols) &&
+      if (gemv_t16_on && !sm61_dp4a_active && R == 16 && dense::gemv2_t16_supported(dt, a0.ncols) &&
           (fuse != Fuse::None || (e && e->impl == "dense2"))) {
         GemvArgs a = a0;
         a.hdr = static_cast<const exec::WindowHeader*>(d_hdr);
         a.rows = 16;
         if (fuse == Fuse::Inject) {
-          dense::launch_gemv2_t16_ep(t, a, dense::EpInject{hyper, inj, D.H, D.HCH, D.HC}, st);
+          dense::launch_gemv2_t16_ep(dt, a, dense::EpInject{hyper, inj, D.H, D.HCH, D.HC}, st);
         } else if (fuse == Fuse::Combine) {
           dense::launch_gemv2_t16_ep(
-              t, a, dense::EpCombine{hyper, inj, dbuf, wts, sg, D.H, D.HCH, D.HC, D.n_used}, st);
+              dt, a, dense::EpCombine{hyper, inj, dbuf, wts, sg, D.H, D.HCH, D.HC, D.n_used}, st);
         } else {
-          dense::launch_gemv2_t16(t, a, st);
+          dense::launch_gemv2_t16(dt, a, st);
         }
         ck();
         continue;
@@ -4369,17 +4425,22 @@ struct Engine::Impl {
         const int64_t q = r0;
         if (fuse == Fuse::Inject) {
           const dense::EpInject ep{hyper + q * D.HCH, inj + q * D.HC, D.H, D.HCH, D.HC};
-          if (e && e->impl == dense::kTc2Impl) dense::launch_tc2_dispatch_ep(t, a, rc, ep, st);
-          else dense::launch_gemv2_ep(t, a, rc, ep, st);
+          if (!is_q8s && e && e->impl == dense::kTc2Impl) dense::launch_tc2_dispatch_ep(t, a, rc, ep, st);
+          else dense::launch_gemv2_ep(dt, a, rc, ep, st);
         } else if (fuse == Fuse::Combine) {
-          dense::launch_gemv2_ep(t, a, rc,
+          dense::launch_gemv2_ep(dt, a, rc,
                                  dense::EpCombine{hyper + q * D.HCH, inj + q * D.HC, dbuf + q * D.n_used * D.H, wts + q * D.n_used, sg + q, D.H,
                                                   D.HCH, D.HC, D.n_used},
                                  st);
         } else {
           if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
-              (dense::hc_tc::try_launch_f16_or_q8_tc(t, a, rc, st) ||
-               dense::p15::l1x_try_launch(t, a, rc, st))) {
+              ((!is_q8s && dense::hc_tc::try_launch_f16_or_q8_tc(t, a, rc, st)) ||
+               dense::p15::l1x_try_launch(dt, a, rc, st))) {
+            ck();
+            return;
+          }
+          if (is_q8s) {
+            dense::launch_gemv2(T_Q8S, a, rc, st);
             ck();
             return;
           }
@@ -4405,7 +4466,7 @@ struct Engine::Impl {
   }
   bool fusable(Fuse f, const W& w, int R) const {
     if (w.lora_slot >= 0) return false;
-    if (R > kGemvRows && can_pf_dense_r_gemm(w.type, w.ncols, w.nrows, R, nullptr)) return false;
+    if (R > kGemvRows && can_pf_dense_r_gemm(w.type, w.ncols, w.nrows, R, nullptr, w.dense_q8s)) return false;
     if (D.HC != dense::kEpHC || !dense::gemv2_supported(static_cast<int>(w.type), w.ncols)) return false;
     if (f == Fuse::Combine && D.n_used > dense::kEpMaxUsed) return false;
     return pick_all(f == Fuse::Inject ? "gemv_inject" : "gemv_combine", w.type, R) != nullptr;
@@ -4446,7 +4507,8 @@ struct Engine::Impl {
         !pick("hc3_expert", kAnyFormat, 1))
       return false;
     const LayerW& w = L[static_cast<size_t>(l)];
-    if (w.exp_tp || !hc_q8s_will_run(w.hc_ffn)) return false;
+    if (w.exp_tp || w.fitq_sp_gu || w.fitq_sp_dn || w.gate_sh.dense_q8s || w.up_sh.dense_q8s ||
+        w.down_sh.dense_q8s || !hc_q8s_will_run(w.hc_ffn)) return false;
     const int ff = (w.exp_ff > 0) ? w.exp_ff : D.ff;
     const int fs = w.gate_sh.nrows;
     if ((D.H != 2048 && D.H != 2560) || D.HC != 4 || (D.n_used != 8 && D.n_used != 10) ||
@@ -4863,6 +4925,8 @@ struct Engine::Impl {
         cfg.card.cc_major == 6 && dense::gemv2_sm61_dp4a_flag() != 0 &&
         (w.qkv.type == T_Q4_K || w.qkv.type == T_Q6_K || w.z.type == T_Q4_K || w.z.type == T_Q6_K))
       return false;
+    if (w.alpha.dense_q8s != w.beta.dense_q8s) return false;
+    if (w.qkv.dense_q8s && R >= dense::p15::l1x_q8s_min_rows()) return false;  // the Tensor Core Q8S GEMV serves it
     const Entry* q = pick_all("gemv", w.qkv.type, R);
     const Entry* z = pick_all("gemv", w.z.type, R);
     const Entry* ab = pick_all("gemv", w.alpha.type, R);
@@ -4873,8 +4937,8 @@ struct Engine::Impl {
     const auto za = gemv_args({{&w.z, zb, D.v_heads * D.vd, EPI_NONE}}, zi, mixed, D.H, R);
     const auto aa = gemv_args({{&w.alpha, ab_a, D.v_heads, EPI_NONE}, {&w.beta, ab_b, D.v_heads, EPI_NONE}}, ai, mixed, D.H, R);
     const int fast_q8 = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) ? 1 : 0;
-    const bool launched = dense::try_launch_gdn_inputs(static_cast<int>(w.qkv.type), static_cast<int>(w.z.type),
-                                                     static_cast<int>(w.alpha.type), qa, za, aa, R, st, fast_q8);
+    const auto wt = [](const W& m) { return m.dense_q8s ? static_cast<int>(T_Q8S) : static_cast<int>(m.type); };
+    const bool launched = dense::try_launch_gdn_inputs(wt(w.qkv), wt(w.z), wt(w.alpha), qa, za, aa, R, st, fast_q8);
     if (launched) ck();
     return launched;
   }
@@ -4925,6 +4989,7 @@ struct Engine::Impl {
 #if defined(CX_ARCH_PACK_AMPERE)
     if (R == 1 && !tp_dense_active && P.gdn_state_f16 == nullptr && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
         lora_slots.empty() && vx::arch::ampere::r5::r5_gdn_mega_on_for(n_ram == 0) &&
+        !w.qkv.dense_q8s && !w.z.dense_q8s && !w.out.dense_q8s && !w.alpha.dense_q8s && !w.beta.dense_q8s &&
         w.qkv.type == T_Q8_0 && w.z.type == T_Q8_0 && w.out.type == T_Q8_0 &&
         w.alpha.type == w.beta.type &&
         w.qkv.ncols == D.H && w.z.ncols == D.H && w.alpha.ncols == D.H && w.beta.ncols == D.H &&
@@ -5042,6 +5107,7 @@ struct Engine::Impl {
 #if defined(CX_ARCH_PACK_AMPERE)
     if (R == 1 && !tp_dense_active && P.gdn_state_f16 == nullptr && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
         lora_slots.empty() && vx::arch::ampere::r5::r5_qsa_mega_on_for(n_ram == 0) &&
+        !w.q.dense_q8s && !w.k.dense_q8s && !w.v.dense_q8s && !w.o.dense_q8s &&
         w.q.type == T_Q8_0 && w.k.type == T_Q8_0 && w.v.type == T_Q8_0 && w.o.type == T_Q8_0 &&
         w.q.ncols == D.H && w.k.ncols == D.H && w.v.ncols == D.H &&
         w.iq.ncols == D.H && w.ik.ncols == D.H && w.o.nrows == D.H && w.o.ncols == qq &&
@@ -5472,25 +5538,27 @@ struct Engine::Impl {
                                 hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0)) {
         hc3_active = true;
         ck();
-        launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s);
+        launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s, w.fitq_sp_dn);
         ck();
         return;
       }
     }
     if (dense::expert_gate_up2_supported(static_cast<int>(w.t_gu), de, w.slab_gu) &&
         need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), R)->impl == "dense2")
-      dense::launch_expert_gate_up2(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s, &canon_buf[cells ? 1 : 0]);
+      dense::launch_expert_gate_up2(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s, &canon_buf[cells ? 1 : 0],
+                                    w.fitq_sp_gu);
     else {
       (void)need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), R);
-      launch_expert_gate_up(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s, &canon_buf[cells ? 1 : 0]);
+      launch_expert_gate_up(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s, &canon_buf[cells ? 1 : 0],
+                            w.fitq_sp_gu);
     }
     ck();
     if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) &&
         need("expert_down", w.t_down, R)->impl == "dense2")
-      dense::launch_expert_down2(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s);
+      dense::launch_expert_down2(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s, w.fitq_sp_dn);
     else {
       (void)need("expert_down", w.t_down, R);
-      launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s);
+      launch_expert_down(static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, hbuf, de, dbuf, C, s, w.fitq_sp_dn);
     }
     ck();
   }
@@ -5732,7 +5800,8 @@ struct Engine::Impl {
       const int t = static_cast<int>(w.type);
       const bool own = e->launcher && !(e->impl == "dense2" && !dense::gemv2_supported(t, a.ncols));
       auto run_one = [&]() {
-        if (own) reinterpret_cast<GemvLaunch>(e->launcher)(t, a, 1, st);
+        if (w.dense_q8s) dense::launch_gemv2(T_Q8S, a, 1, st);
+        else if (own) reinterpret_cast<GemvLaunch>(e->launcher)(t, a, 1, st);
         else launch_gemv(t, a, st);
       };
       run_one();
