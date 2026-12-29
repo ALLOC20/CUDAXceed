@@ -139,6 +139,10 @@ __device__ float g_hc_xnscl[1][1];
 #include "ampere/arch_decode_hooks.cuh"
 #endif
 
+#if defined(CX_ARCH_PACK_HOPPER) && defined(CX_ARCH_PACK_AMPERE)
+#include "hopper/hopper_hc_q8s_sm90.cuh"
+#endif
+
 namespace vx::kern::dense::p15 {
 
 inline bool hc_q8s_on() {
@@ -250,6 +254,14 @@ inline void launch_hc_q8s(
     turing::launch_hc_q8s(hdr, R, wdn_q8s, wup_q8s, winj, inj_type, inj_rb, has_inject,
                           norm, eps, hyper, ldx, hyp4s, t320, ldt, inj, mixed, pre_ss, st, H,
                           use_ffn_ss4, clear_ffn_ss4, allow_r1_fuse);
+    return;
+  }
+#endif
+#if defined(CX_ARCH_PACK_HOPPER) && defined(CX_ARCH_PACK_AMPERE)
+  if (cc == 90 && hopper::try_launch_hc_q8s_hopper_sm90(
+                      hdr, R, wdn_q8s, wup_q8s, winj, inj_type, inj_rb, has_inject,
+                      norm, eps, hyper, ldx, hyp4s, t320, ldt, inj, mixed, pre_ss, st, H,
+                      use_ffn_ss4, clear_ffn_ss4)) {
     return;
   }
 #endif

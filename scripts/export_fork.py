@@ -270,6 +270,7 @@ DENSE_SHARED_SRC_FILES = [
     "arch/blackwell/bxq_xq_mxfp8_sm120.cuh",
     "arch/blackwell/gpu_mxfp8_gemm_sm120.cuh",
     "arch/blackwell/gpu_vtq_sm120.cuh",
+    "arch/hopper/hopper_decode_sm90.cuh",
     "arch/hopper/hopper_fitq2_sm90.cuh",
     "arch/hopper/hopper_fp8_sm90.cuh",
     "arch/hopper/hopper_kernels.h",

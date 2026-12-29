@@ -14,6 +14,9 @@
 #if defined(CX_ARCH_PACK_AMPERE)
 #include "arch/ampere/pf_imma_sm86.h"
 #endif
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "gpu/hopper_fitq_hc3_sm90.cuh"
+#endif
 
 namespace vx::gpu {
 using namespace vx::kern;
@@ -5543,6 +5546,15 @@ struct Engine::Impl {
         const bool allow_fused_gu_swiglu =
             (cfg.sel.mode == Mode::Default || cfg.sel.lossless_preset) &&
             !cfg.sel.require_batch_invariance && !cfg.sel.verify;
+#if defined(CX_ARCH_PACK_HOPPER)
+        if (hopper_fitq_hc3::try_launch_hopper_fitq_hc3(
+                static_cast<int>(w.t_gu), static_cast<int>(w.t_down), R, C,
+                w.slab_gu, w.down_row, de, hbuf, dbuf, hc3_sc[cells ? 1 : 0], s,
+                skip_prep, xq_ov, cells ? nullptr : direct_ybuf, allow_fused_gu_swiglu)) {
+          ck();
+          return;
+        }
+#endif
         kern::hc3::launch(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, dbuf, C,
                           hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, skip_prep, &canon_buf[cells ? 1 : 0], xq_ready, xq_ov,
                           cells ? nullptr : direct_wts, cells ? nullptr : direct_ybuf,

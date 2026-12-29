@@ -110,6 +110,8 @@ def main() -> int:
 
         dst_hxd = out_root / "HopperXceed-Dense"
         assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_kernels.cu").is_file()
+        assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_decode_sm90.cuh").is_file()
+        assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_fa3_d128_sm90.cuh").is_file()
         assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_wgmma.cuh").is_file()
         assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_tma.cuh").is_file()
         assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_pdl.cuh").is_file()
