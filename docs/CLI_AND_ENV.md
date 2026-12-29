@@ -494,6 +494,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_HOPPER_DS41_MHC_TF32`** | `0` | Opt-in (`1`) Hopper TF32 (`mma.m16n8k8`) mHC mix projection for `ds41` prefill (`0` default keeps exact FP32 1-pass for 100% `next=` token parity and higher 16K/32K H200 throughput). |
 | **`VX_HOPPER_DS41_L2_PERSIST`** / **`VX_HOPPER_DS41_PDL`** | `1` / `auto` | Graph-safe Hopper `ds41` L2 persistence capped `<= 24 MiB` below H100's 25 MiB half-L2 cliff (`1`), and Hopper `ds41` PDL (`auto`=ON on CUDA Graph capture or `R>=8`, OFF for tiny eager `R==1`; `0`/`1` override). |
 | **`VXDS_LAMPORT`** / **`VXDS_PF_SUPER_CHUNK`** | `1` / `auto` | DeepSeek-V4.1 2-rank / 4-rank 128-bit Lamport Zero-Barrier NVLink AllReduce (`lamport2=0ULP` when `VXDS_LL16=1`, `0`=off) and super-chunk prefill size (`auto`: `6144` on H100 `80 GB`, auto-promoted to `16384` on H200 `141 GB` `sm_90` with `>= 120 GiB` total / `>= 16 GiB` free VRAM; `<=0` disables, clamped to `[max_chunk, 32768]`). |
+| **`VXDS_RESIDENT_KV_SLOTS`** | `auto` | DeepSeek-V4.1 GPU-resident per-slot CSA2 KV slot count for true `M = B` continuous batching (`auto` via `ds41_select_resident_kv_slots()`, up to `kDs41MaxSlots = 16` without starving `GpuExpertPool`; `1` forces single-resident-slot KV swap path). |
 
 #### Blackwell (`sm_100a` / `sm_103a` / `sm_120a`) Wave 4 & Dense Runtime Controls
 

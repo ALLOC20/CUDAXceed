@@ -1203,6 +1203,9 @@ struct alignas(1024) Csa2AttnSmem {
   alignas(16) float s_alpha[8];
   alignas(16) float s_max[8];
   alignas(16) float s_sum[8];
+  alignas(16) const __half* s_win_kv_m;
+  alignas(8) const __half* s_comp_kv_m;
+  alignas(4) int s_comp_len_m;
 };
 
 template <int BK, bool SPLIT_K>
@@ -1219,7 +1222,11 @@ __global__ void __launch_bounds__(256, (BK == 32) ? 2 : 1) k_hop_ds41_csa2_spars
     int M, int H, int total_topk, int SK, float scale,
     const int* __restrict__ d_win_len = nullptr,
     const int* __restrict__ d_comp_len = nullptr,
-    const int* __restrict__ d_total_topk = nullptr) {
+    const int* __restrict__ d_total_topk = nullptr,
+    const int32_t* __restrict__ d_slot_ids = nullptr,
+    size_t win_slot_stride = 0,
+    size_t comp_slot_stride = 0,
+    const int32_t* __restrict__ d_comp_lens = nullptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   static_assert(BK == 32 || BK == 64, "BK must be 32 or 64");
   if (d_win_len != nullptr) win_len = *d_win_len;
@@ -1237,6 +1244,14 @@ __global__ void __launch_bounds__(256, (BK == 32) ? 2 : 1) k_hop_ds41_csa2_spars
   const int hg = static_cast<int>(blockIdx.x);
   const int m = static_cast<int>(blockIdx.y);
   const int sk = SPLIT_K ? static_cast<int>(blockIdx.z) : 0;
+
+  if (tid == 0) {
+    const int sid = (d_slot_ids != nullptr) ? d_slot_ids[m] : 0;
+    sm.s_win_kv_m = win_kv + static_cast<size_t>(sid) * win_slot_stride;
+    sm.s_comp_kv_m = (comp_kv != nullptr) ? (comp_kv + static_cast<size_t>(sid) * comp_slot_stride) : nullptr;
+    sm.s_comp_len_m = (d_comp_lens != nullptr) ? d_comp_lens[m] : comp_len;
+  }
+  __syncthreads();
 
   // Preload Q[hg*8 + gid, wid*64 .. wid*64+63] into standard m16n8k16 Operand B registers:
   //   qr_lo[kc] = half2(d = wid*64 + kc*16 + 2*t4 .. +1)
@@ -1265,11 +1280,12 @@ __global__ void __launch_bounds__(256, (BK == 32) ? 2 : 1) k_hop_ds41_csa2_spars
         const int32_t idx = __ldg(idxs + k_off + tid);
         if (idx >= 0) {
           if (idx < win_len) {
-            ptr = reinterpret_cast<const uint4*>(win_kv + static_cast<size_t>(idx) * 512ULL);
+            ptr = reinterpret_cast<const uint4*>(sm.s_win_kv_m + static_cast<size_t>(idx) * 512ULL);
           } else {
             const int cidx = idx - win_len;
-            if (cidx < comp_len && comp_kv != nullptr) {
-              ptr = reinterpret_cast<const uint4*>(comp_kv + static_cast<size_t>(cidx) * 512ULL);
+            const __half* ckv_m = sm.s_comp_kv_m;
+            if (cidx < sm.s_comp_len_m && ckv_m != nullptr) {
+              ptr = reinterpret_cast<const uint4*>(ckv_m + static_cast<size_t>(cidx) * 512ULL);
             }
           }
         }
@@ -1496,6 +1512,7 @@ __global__ void __launch_bounds__(256, (BK == 32) ? 2 : 1) k_hop_ds41_csa2_spars
   (void)attn_sink; (void)topk_idxs; (void)out; (void)part_o; (void)part_max; (void)part_sum;
   (void)M; (void)H; (void)total_topk; (void)SK; (void)scale;
   (void)d_win_len; (void)d_comp_len; (void)d_total_topk;
+  (void)d_slot_ids; (void)win_slot_stride; (void)comp_slot_stride; (void)d_comp_lens;
 #endif
 }
 
@@ -2903,7 +2920,9 @@ static bool launch_hopper_csa2_sparse_attn_impl(
     const float* attn_sink, const int32_t* topk_idxs,
     __half* out, float* part_o, float* part_max, float* part_sum,
     int M, int H, const int* d_total_topk, int fixed_total_topk, int SK,
-    float softmax_scale, cudaStream_t stream, bool strict_lossless) {
+    float softmax_scale, cudaStream_t stream, bool strict_lossless,
+    const int32_t* d_slot_ids = nullptr, size_t win_slot_stride = 0,
+    size_t comp_slot_stride = 0, const int32_t* d_comp_lens = nullptr) {
   const auto& env = read_hopper_ds41_env();
   if (strict_lossless || !env.master_hopper || !env.csa2) return false;
   if (M <= 0 || H <= 0 || (H & 7) != 0 || SK < 1 || SK > 32) return false;
@@ -2925,7 +2944,7 @@ static bool launch_hopper_csa2_sparse_attn_impl(
     k_hop_ds41_csa2_sparse_attn_d512_sm90<32, true><<<grd, 256, sizeof(Csa2AttnSmem<32>), stream>>>(
         q, win_kv, fixed_win_len, comp_kv, fixed_comp_len, attn_sink, topk_idxs, out,
         part_o, part_max, part_sum, M, H, fixed_total_topk, SK, softmax_scale,
-        d_win_len, d_comp_len, d_total_topk);
+        d_win_len, d_comp_len, d_total_topk, d_slot_ids, win_slot_stride, comp_slot_stride, d_comp_lens);
     const bool use_pdl = hopper_ds41_pdl_should_enable(stream, M);
     (void)launch_kernel_pdl(
         k_hop_ds41_csa2_merge_splitk_sm90,
@@ -2936,13 +2955,13 @@ static bool launch_hopper_csa2_sparse_attn_impl(
     k_hop_ds41_csa2_sparse_attn_d512_sm90<64, false><<<grd, 256, sizeof(Csa2AttnSmem<64>), stream>>>(
         q, win_kv, fixed_win_len, comp_kv, fixed_comp_len, attn_sink, topk_idxs, out,
         nullptr, nullptr, nullptr, M, H, fixed_total_topk, 1, softmax_scale,
-        d_win_len, d_comp_len, d_total_topk);
+        d_win_len, d_comp_len, d_total_topk, d_slot_ids, win_slot_stride, comp_slot_stride, d_comp_lens);
   } else {
     const dim3 grd(static_cast<unsigned>(hg), static_cast<unsigned>(M), 1u);
     k_hop_ds41_csa2_sparse_attn_d512_sm90<32, false><<<grd, 256, sizeof(Csa2AttnSmem<32>), stream>>>(
         q, win_kv, fixed_win_len, comp_kv, fixed_comp_len, attn_sink, topk_idxs, out,
         nullptr, nullptr, nullptr, M, H, fixed_total_topk, 1, softmax_scale,
-        d_win_len, d_comp_len, d_total_topk);
+        d_win_len, d_comp_len, d_total_topk, d_slot_ids, win_slot_stride, comp_slot_stride, d_comp_lens);
   }
   return true;
 }
@@ -2952,12 +2971,17 @@ bool hopper_ds41_try_csa2_sparse_attn_d512(const __half* q, const __half* win_kv
                                            const float* attn_sink, const int32_t* topk_idxs,
                                            __half* out, float* part_o, float* part_max, float* part_sum,
                                            int M, int H, int total_topk, int SK, float softmax_scale,
-                                           cudaStream_t stream, bool strict_lossless) {
+                                           cudaStream_t stream, bool strict_lossless,
+                                           const int32_t* d_slot_ids,
+                                           size_t win_slot_stride,
+                                           size_t comp_slot_stride,
+                                           const int32_t* d_comp_lens) {
   if (total_topk <= 0) return false;
   return launch_hopper_csa2_sparse_attn_impl(
       q, win_kv, nullptr, win_len, comp_kv, nullptr, comp_len,
       attn_sink, topk_idxs, out, part_o, part_max, part_sum,
-      M, H, nullptr, total_topk, SK, softmax_scale, stream, strict_lossless);
+      M, H, nullptr, total_topk, SK, softmax_scale, stream, strict_lossless,
+      d_slot_ids, win_slot_stride, comp_slot_stride, d_comp_lens);
 }
 
 bool hopper_ds41_try_csa2_sparse_attn_d512_dev(const __half* q, const __half* win_kv,
@@ -3547,6 +3571,147 @@ int run_hopper_ds41_sm90_kcheck(int dev) {
     }
     cudaFree(d_q); cudaFree(d_win); cudaFree(d_comp); cudaFree(d_sink);
     cudaFree(d_idxs); cudaFree(d_out); cudaFree(d_po); cudaFree(d_pm); cudaFree(d_ps);
+  }
+
+  // ---- Test 5B: Multi-Slot CSA2 Sparse Attention (`B=8`, scrambled `slot_ids`, mixed `comp_lens`, SK=1/8/16) ----
+  {
+    constexpr int S = 8, B = 8, H = 64, D = 512, win_len = 128, comp_cap = 256;
+    const size_t win_slot_stride = static_cast<size_t>(win_len) * D;
+    const size_t comp_slot_stride = static_cast<size_t>(comp_cap) * D;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const int32_t h_slot_ids[B] = {5, 2, 7, 0, 3, 1, 6, 4};
+    const int32_t h_comp_lens[B] = {0, 1, 7, 32, 64, 128, 200, 256};
+
+    std::vector<__half> h_q(static_cast<size_t>(B) * H * D);
+    std::vector<__half> h_win(static_cast<size_t>(S) * win_slot_stride);
+    std::vector<__half> h_comp(static_cast<size_t>(S) * comp_slot_stride);
+    std::vector<float> h_sink(H);
+    for (auto& v : h_q) v = __float2half(0.4f * kcheck_rand_unit(rng));
+    for (auto& v : h_win) v = __float2half(0.4f * kcheck_rand_unit(rng));
+    for (auto& v : h_comp) v = __float2half(0.4f * kcheck_rand_unit(rng));
+    for (auto& v : h_sink) v = 0.5f * kcheck_rand_unit(rng);
+
+    // Poison out-of-range compressed rows (>= comp_lens[m]) per slot so any OOB read fails parity immediately!
+    for (int m = 0; m < B; ++m) {
+      const int sid = h_slot_ids[m];
+      for (int c = h_comp_lens[m]; c < comp_cap; ++c) {
+        __half* row = h_comp.data() + static_cast<size_t>(sid) * comp_slot_stride + static_cast<size_t>(c) * D;
+        for (int d = 0; d < D; ++d) row[d] = __float2half(48.0f);
+      }
+    }
+
+    __half *d_q = nullptr, *d_win = nullptr, *d_comp = nullptr, *d_out = nullptr;
+    float *d_sink = nullptr, *d_po = nullptr, *d_pm = nullptr, *d_ps = nullptr;
+    int32_t *d_idxs = nullptr, *d_sids = nullptr, *d_clens = nullptr;
+    constexpr int kMaxSk = 16;
+    constexpr int kMaxTopK = 256;
+    cudaMalloc(&d_q, h_q.size() * sizeof(__half));
+    cudaMalloc(&d_win, h_win.size() * sizeof(__half));
+    cudaMalloc(&d_comp, h_comp.size() * sizeof(__half));
+    cudaMalloc(&d_sink, h_sink.size() * sizeof(float));
+    cudaMalloc(&d_idxs, static_cast<size_t>(B) * kMaxTopK * sizeof(int32_t));
+    cudaMalloc(&d_sids, B * sizeof(int32_t));
+    cudaMalloc(&d_clens, B * sizeof(int32_t));
+    cudaMalloc(&d_out, static_cast<size_t>(B) * H * D * sizeof(__half));
+    cudaMalloc(&d_po, static_cast<size_t>(kMaxSk) * B * H * D * sizeof(float));
+    cudaMalloc(&d_pm, static_cast<size_t>(kMaxSk) * B * H * sizeof(float));
+    cudaMalloc(&d_ps, static_cast<size_t>(kMaxSk) * B * H * sizeof(float));
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_win, h_win.data(), h_win.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_comp, h_comp.data(), h_comp.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sink, h_sink.data(), h_sink.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sids, h_slot_ids, B * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_clens, h_comp_lens, B * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    const std::pair<int, int> kCases[] = {{256, 1}, {256, 8}, {256, 16}, {160, 1}};
+    for (const auto& [total_topk, sk] : kCases) {
+      std::vector<int32_t> h_idxs(static_cast<size_t>(B) * total_topk, -1);
+      for (int m = 0; m < B; ++m) {
+        const int valid_w = std::min(win_len, (m == 0) ? 1 : (m * 19 + 5));
+        const int valid_c = h_comp_lens[m];
+        for (int k = 0; k < total_topk; ++k) {
+          if (k < win_len) {
+            h_idxs[m * total_topk + k] = (k < valid_w) ? ((k + m * 7) % win_len) : -1;
+          } else {
+            const int cj = k - win_len;
+            if (cj < valid_c) {
+              h_idxs[m * total_topk + k] = win_len + ((cj * 3) % valid_c);
+            } else if (cj == valid_c && valid_c < comp_cap) {
+              // Deliberately include one index == comp_lens[m] to verify the per-slot comp_len_m guard!
+              h_idxs[m * total_topk + k] = win_len + valid_c;
+            } else {
+              h_idxs[m * total_topk + k] = -1;
+            }
+          }
+        }
+      }
+      cudaMemcpy(d_idxs, h_idxs.data(), h_idxs.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+      // Exact FP64 multi-slot reference
+      std::vector<double> ref(static_cast<size_t>(B) * H * D, 0.0);
+      for (int m = 0; m < B; ++m) {
+        const int sid = h_slot_ids[m];
+        const __half* win_m = h_win.data() + static_cast<size_t>(sid) * win_slot_stride;
+        const __half* comp_m = h_comp.data() + static_cast<size_t>(sid) * comp_slot_stride;
+        const int clen_m = h_comp_lens[m];
+        for (int h = 0; h < H; ++h) {
+          std::vector<double> logits(total_topk, -1e30);
+          std::vector<uint8_t> ok_k(total_topk, 0);
+          double mx = -1e30;
+          for (int k = 0; k < total_topk; ++k) {
+            const int32_t idx = h_idxs[m * total_topk + k];
+            if (idx < 0) continue;
+            const __half* kvp = nullptr;
+            if (idx < win_len) {
+              kvp = win_m + static_cast<size_t>(idx) * D;
+            } else {
+              const int cidx = idx - win_len;
+              if (cidx >= clen_m) continue;
+              kvp = comp_m + static_cast<size_t>(cidx) * D;
+            }
+            double dot = 0.0;
+            for (int d = 0; d < D; ++d) {
+              dot += static_cast<double>(__half2float(h_q[(static_cast<size_t>(m) * H + h) * D + d])) *
+                     static_cast<double>(__half2float(kvp[d]));
+            }
+            logits[k] = dot * scale;
+            ok_k[k] = 1;
+            if (logits[k] > mx) mx = logits[k];
+          }
+          double se = std::exp(static_cast<double>(h_sink[h]) - mx);
+          std::vector<double> acc(D, 0.0);
+          for (int k = 0; k < total_topk; ++k) {
+            if (!ok_k[k]) continue;
+            const int32_t idx = h_idxs[m * total_topk + k];
+            const __half* kvp = (idx < win_len) ? (win_m + static_cast<size_t>(idx) * D)
+                                                : (comp_m + static_cast<size_t>(idx - win_len) * D);
+            const double p = std::exp(logits[k] - mx);
+            se += p;
+            for (int d = 0; d < D; ++d) acc[d] += p * static_cast<double>(__half2float(kvp[d]));
+          }
+          for (int d = 0; d < D; ++d) ref[(static_cast<size_t>(m) * H + h) * D + d] = acc[d] / se;
+        }
+      }
+
+      const bool ok = hopper_ds41_try_csa2_sparse_attn_d512(
+          d_q, d_win, win_len, d_comp, comp_cap, d_sink, d_idxs, d_out,
+          d_po, d_pm, d_ps, B, H, total_topk, sk, scale, stream, /*strict_lossless=*/false,
+          d_sids, win_slot_stride, comp_slot_stride, d_clens);
+      cudaStreamSynchronize(stream);
+      std::vector<__half> h_out(static_cast<size_t>(B) * H * D);
+      std::vector<float> h_out_f(static_cast<size_t>(B) * H * D);
+      cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__half), cudaMemcpyDeviceToHost);
+      for (size_t i = 0; i < h_out.size(); ++i) h_out_f[i] = __half2float(h_out[i]);
+      const double rel = kcheck_rel_l2(h_out_f, ref);
+      if (!ok || cudaGetLastError() != cudaSuccess || !(rel <= 1e-3)) {
+        std::fprintf(stderr, "[hopper_ds41_kcheck] FAIL multislot csa2_sparse_attn topk=%d SK=%d rel=%.3e\n",
+                     total_topk, sk, rel);
+        ++fails;
+      }
+    }
+    cudaFree(d_q); cudaFree(d_win); cudaFree(d_comp); cudaFree(d_sink);
+    cudaFree(d_idxs); cudaFree(d_sids); cudaFree(d_clens);
+    cudaFree(d_out); cudaFree(d_po); cudaFree(d_pm); cudaFree(d_ps);
   }
 
   // ---- Test 6: Zero-Atomic Coop4 M=1 VTQ Unified Down + PDL (Mixed Tier VTQ_T3 + VTQ_T2, K=8) ----

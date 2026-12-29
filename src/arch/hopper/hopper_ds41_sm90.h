@@ -165,7 +165,11 @@ bool hopper_ds41_try_csa2_sparse_attn_d512(const __half* q, const __half* win_kv
                                            const float* attn_sink, const int32_t* topk_idxs,
                                            __half* out, float* part_o, float* part_max, float* part_sum,
                                            int M, int H, int total_topk, int SK, float softmax_scale,
-                                           cudaStream_t stream, bool strict_lossless = false);
+                                           cudaStream_t stream, bool strict_lossless = false,
+                                           const int32_t* d_slot_ids = nullptr,
+                                           size_t win_slot_stride = 0,
+                                           size_t comp_slot_stride = 0,
+                                           const int32_t* d_comp_lens = nullptr);
 
 bool hopper_ds41_try_csa2_sparse_attn_d512_dev(const __half* q, const __half* win_kv,
                                                const int* d_win_len, int fixed_win_len,
