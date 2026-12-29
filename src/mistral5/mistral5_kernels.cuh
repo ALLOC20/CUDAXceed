@@ -388,6 +388,14 @@ void launch_m5_logits_topk(const float* logits, int R, int V_local, int v0, int 
 
 void launch_m5_stream_trace(const float* streams, int D, float* out7, cudaStream_t s);
 
+// Portable on-GPU MXFP4 Row-Major <-> Neuron-Major Transpose + optional per-column L2 sum-of-squares (0 B spill).
+void launch_m5_mxfp4_transpose_nm(const uint8_t* d_src, int rows, int cols, uint8_t* d_dst,
+                                  float* d_out_col_ss, cudaStream_t s);
+
+// Batched portable on-GPU MXFP4 Row-Major <-> Neuron-Major Transpose (fuses up to 16 experts per full-GPU wave).
+void launch_m5_mxfp4_transpose_nm_batch(const uint8_t* const* d_srcs, uint8_t* const* d_dsts,
+                                        const int* rows_arr, int cols, int count, cudaStream_t s);
+
 // Synthetic GPU kernel self-check for Ampere Mistral 5 kernels (FITQ-128 T2..T5 exact/dp4a/IMMA,
 // Q8_0/BF16 routed experts, Ampere mma.m16n8k16 WY GDP prefill vs FP32 chain, Q8_0 LM head argmax, DSA top-k).
 int run_synthetic_kcheck(int dev);

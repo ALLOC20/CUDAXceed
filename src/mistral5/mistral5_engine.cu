@@ -1011,6 +1011,7 @@ struct MtpWeights {
 struct RankCtx {
   int rank = 0;
   int dev = 0;
+  int cc_major = 0;
   bool dev_initialized = false;
   cudaStream_t stream = nullptr;
   cudaStream_t copy_stream = nullptr;
@@ -1592,16 +1593,25 @@ struct Mistral5Engine::Impl {
         const char* q8u = std::getenv("VX_M5_CPU_Q8_UP");
         mxfp4_cpu_q8_up = !(q8u && *q8u && std::atoi(q8u) == 0);
       }
+#if defined(CX_ARCH_PACK_BLACKWELL) || defined(CX_ARCH_PACK_HOPPER)
+      // Default-enable Pack #5J-A Neuron-Major exact ReLU^2 ZeroSkip on Blackwell & Hopper (overridable via VX_M5_NM_DOWN=0).
+      {
+        int dev0_cc_maj = 0;
+        (void)cudaDeviceGetAttribute(&dev0_cc_maj, cudaDevAttrComputeCapabilityMajor, cfg.devices[0]);
+        if (dev0_cc_maj >= 9) {
+          pack5j_nm_down = true;
+        }
+      }
 #if defined(CX_ARCH_PACK_BLACKWELL)
-      // Default-enable Pack #5J-A Neuron-Major exact ReLU^2 ZeroSkip on Blackwell (overridable via VX_M5_NM_DOWN=0).
-      pack5j_nm_down = true;
       if (const char* e = std::getenv("VX_M5_ASYM_T2Q2"); e && *e && std::atoi(e) != 0) {
         pack5j_asym_t2q2 = true;
         pack5j_nm_down = true;
       }
+#endif
       if (const char* e = std::getenv("VX_M5_NM_DOWN"); e && *e) {
         pack5j_nm_down = (std::atoi(e) != 0);
       }
+#if defined(CX_ARCH_PACK_BLACKWELL)
       if (const char* e = std::getenv("VX_M5_ASYM_UP_TIER"); e && *e) {
         std::string s(e);
         for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -1612,6 +1622,7 @@ struct Mistral5Engine::Impl {
       if (const char* e = std::getenv("VX_M5_ASYM_EDGE_LAYERS"); e && *e) {
         pack5j_asym_edge_layers = std::max(0, std::atoi(e));
       }
+#endif
 #endif
       if (const char* e = std::getenv("VX_M5_UP_RES_PCT"); e && *e) {
         pack5j_up_res_pct = std::clamp(std::atoi(e), 0, 100);
@@ -2009,6 +2020,7 @@ struct Mistral5Engine::Impl {
       std::string dname;
       if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) dname = prop.name;
       (void)cudaGetLastError();
+      ranks[static_cast<size_t>(r)].cc_major = dinfo.cc_major;
       rk_free_vram[static_cast<size_t>(r)] = static_cast<uint64_t>(free_b > 0 ? free_b : tot_b);
       const double spd = static_cast<double>(std::max(1, dinfo.sm_count)) *
                          (dinfo.cc >= 120 ? 1.8 : (dinfo.cc >= 89 ? 1.35 : (dinfo.cc >= 80 ? 1.0 : (dinfo.cc >= 75 ? 0.90 : 0.75))));
@@ -4969,11 +4981,15 @@ struct Mistral5Engine::Impl {
     size_t vram_free = 0, vram_total = 0;
     VX_CK(cudaMemGetInfo(&vram_free, &vram_total));
     uint64_t margin_b = static_cast<uint64_t>(std::max(0.25, cfg.vram_margin_gb) * 1e9);
-#if defined(CX_ARCH_PACK_BLACKWELL)
+#if defined(CX_ARCH_PACK_BLACKWELL) || defined(CX_ARCH_PACK_HOPPER)
     if (!cfg.vram_margin_explicit) {
-      // Pack #5G: Reserve >= 640 MiB headroom on Blackwell so MXFP8 (Q8_0/VTQ dense/GDP/shared TC)
-      // and FP4 L2/fused-ReLU2 MoE scratch allocations NEVER silently OOM and fall back to slow paths!
-      margin_b = std::max<uint64_t>(margin_b, 640ULL << 20);
+      int cc_maj = 0;
+      (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, Rk.dev);
+      if (cc_maj >= 9) {
+        // Pack #5G / Hopper sm_90a: Reserve >= 640 MiB headroom on Hopper & Blackwell so cuBLAS Hopper WGMMA
+        // (w_f16/x_f16) and Blackwell MXFP8/FP4 scratch allocations NEVER silently OOM and fall back to slow IMMA!
+        margin_b = std::max<uint64_t>(margin_b, 640ULL << 20);
+      }
     }
 #endif
 #ifdef _WIN32
@@ -5949,7 +5965,7 @@ struct Mistral5Engine::Impl {
         if (h_up_q2)  { cudaFreeHost(h_up_q2);  h_up_q2  = nullptr; }
       }
     } p5j_sc;
-#if defined(CX_ARCH_PACK_BLACKWELL)
+#if defined(CX_ARCH_PACK_BLACKWELL) || defined(CX_ARCH_PACK_HOPPER)
     if (pack5j_nm_down && max_dn_b > 0) {
       const int ss_s = std::max(exp_ff, 32768);
       for (int nb : {32, 16, 8, 4, 1}) {
@@ -5961,7 +5977,7 @@ struct Mistral5Engine::Impl {
           p5j_sc.dn_batch = nb;
           p5j_sc.dn_slot_b = max_dn_b;
           p5j_sc.dn_ss_stride = ss_s;
-          // Optional pinned host staging for 54 GB/s PCIe 5.0 load-time DMA (falls back safely if unavailable).
+          // Optional pinned host staging for full PCIe load-time DMA (falls back safely if unavailable).
           if (cudaHostAlloc(&p5j_sc.h_dn_src, tot_b, cudaHostAllocPortable) != cudaSuccess ||
               cudaHostAlloc(&p5j_sc.h_dn_dst, tot_b, cudaHostAllocPortable) != cudaSuccess ||
               cudaHostAlloc(&p5j_sc.h_dn_ss, ss_b, cudaHostAllocPortable) != cudaSuccess) {
@@ -5978,6 +5994,8 @@ struct Mistral5Engine::Impl {
         free_dev(reinterpret_cast<void*&>(p5j_sc.d_dn_ss));
       }
     }
+#endif
+#if defined(CX_ARCH_PACK_BLACKWELL)
     if (pack5j_asym_t2q2 && (D_lat % 128) == 0) {
       for (int cr : {32768, 16384, 8192, 4096, 2048}) {
         const size_t n_el = static_cast<size_t>(cr) * static_cast<size_t>(D_lat);
@@ -6313,7 +6331,7 @@ struct Mistral5Engine::Impl {
           for (int le = h_beg; le < m.E_l; ++le) {
             if (m.exp_ff_loc(le, exp_ff) > 0) dn_les.push_back(le);
           }
-#if defined(CX_ARCH_PACK_BLACKWELL)
+#if defined(CX_ARCH_PACK_BLACKWELL) || defined(CX_ARCH_PACK_HOPPER)
           const bool gpu_dn_ok = (p5j_sc.dn_batch > 0 && p5j_sc.d_dn_src && p5j_sc.d_dn_dst && p5j_sc.d_dn_ss);
           const bool pin_dn_ok = (gpu_dn_ok && p5j_sc.h_dn_src && p5j_sc.h_dn_dst && p5j_sc.h_dn_ss);
           if (gpu_dn_ok) {
@@ -6350,7 +6368,14 @@ struct Mistral5Engine::Impl {
                   VX_CK(cudaMemcpyAsync(d_s, src_e, e_db, cudaMemcpyHostToDevice, Rk.stream));
                 }
                 VX_CK(cudaMemsetAsync(d_ss, 0, static_cast<size_t>(ffe) * sizeof(float), Rk.stream));
-                vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(d_s, D_lat, ffe, d_d, d_ss, Rk.stream);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+                if (Rk.cc_major >= 10) {
+                  vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(d_s, D_lat, ffe, d_d, d_ss, Rk.stream);
+                } else
+#endif
+                {
+                  kern::launch_m5_mxfp4_transpose_nm(d_s, D_lat, ffe, d_d, d_ss, Rk.stream);
+                }
                 if (pin_dn_ok) {
                   uint8_t* h_d = p5j_sc.h_dn_dst + k * p5j_sc.dn_slot_b;
                   float* h_ss  = p5j_sc.h_dn_ss  + k * static_cast<size_t>(p5j_sc.dn_ss_stride);
@@ -9407,14 +9432,21 @@ struct Mistral5Engine::Impl {
               next_sb = enqueue_par_gguf_chunk(r, next_o0, std::min(gr.eff_cap, gr.n_off - next_o0), gr.buf_idx ^ 1);
             }
             VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.copy_done[gr.buf_idx], 0));
+            if (m.h_dn_is_nm && !gr.cur_sb.nm_src.empty()) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
-            if (m.h_dn_is_nm) {
-              for (size_t k = 0; k < gr.cur_sb.nm_src.size(); ++k) {
-                vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
-                    gr.cur_sb.nm_src[k], gr.cur_sb.nm_ff[k], D_lat, gr.cur_sb.nm_dst[k], nullptr, Rk.stream);
+              if (Rk.cc_major >= 10) {
+                for (size_t k = 0; k < gr.cur_sb.nm_src.size(); ++k) {
+                  vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
+                      gr.cur_sb.nm_src[k], gr.cur_sb.nm_ff[k], D_lat, gr.cur_sb.nm_dst[k], nullptr, Rk.stream);
+                }
+              } else
+#endif
+              {
+                kern::launch_m5_mxfp4_transpose_nm_batch(
+                    gr.cur_sb.nm_src.data(), gr.cur_sb.nm_dst.data(), gr.cur_sb.nm_ff.data(),
+                    D_lat, static_cast<int>(gr.cur_sb.nm_src.size()), Rk.stream);
               }
             }
-#endif
             exec_exp_batch(Rk, m, gr.cur_sb.up, gr.cur_sb.dn, gr.cur_sb.starts, gr.cur_sb.row, gr.cur_sb.w,
                            static_cast<int>(gr.cur_sb.up.size()), static_cast<int>(gr.cur_sb.row.size()),
                            m.is_ragged ? &gr.cur_sb.eff : nullptr, gr.off_ftype_up, gr.cur_sb.dn_is_nm);
@@ -10650,14 +10682,21 @@ struct Mistral5Engine::Impl {
             next_sb = enqueue_gguf_chunk(next_o0, std::min(eff_cap, n_off - next_o0), buf_idx ^ 1);
           }
           VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.copy_done[buf_idx], 0));
+          if (m.h_dn_is_nm && !cur_sb.nm_src.empty()) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
-          if (m.h_dn_is_nm) {
-            for (size_t k = 0; k < cur_sb.nm_src.size(); ++k) {
-              vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
-                  cur_sb.nm_src[k], cur_sb.nm_ff[k], D_lat, cur_sb.nm_dst[k], nullptr, Rk.stream);
+            if (Rk.cc_major >= 10) {
+              for (size_t k = 0; k < cur_sb.nm_src.size(); ++k) {
+                vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
+                    cur_sb.nm_src[k], cur_sb.nm_ff[k], D_lat, cur_sb.nm_dst[k], nullptr, Rk.stream);
+              }
+            } else
+#endif
+            {
+              kern::launch_m5_mxfp4_transpose_nm_batch(
+                  cur_sb.nm_src.data(), cur_sb.nm_dst.data(), cur_sb.nm_ff.data(),
+                  D_lat, static_cast<int>(cur_sb.nm_src.size()), Rk.stream);
             }
           }
-#endif
           exec_exp_batch(Rk, m, cur_sb.up, cur_sb.dn, cur_sb.starts, cur_sb.row, cur_sb.w,
                          static_cast<int>(cur_sb.up.size()), static_cast<int>(cur_sb.row.size()),
                          m.is_ragged ? &cur_sb.eff : nullptr, off_ftype_up, cur_sb.dn_is_nm);
@@ -11179,14 +11218,21 @@ struct Mistral5Engine::Impl {
             next_sb = enqueue_super_chunk(r, next_o0, std::min(gsr.cap, gsr.n_off - next_o0), gsr.buf_idx ^ 1);
           }
           VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.copy_done[gsr.buf_idx], 0));
+          if (m.h_dn_is_nm && !gsr.cur_sb.nm_src.empty()) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
-          if (m.h_dn_is_nm) {
-            for (size_t k = 0; k < gsr.cur_sb.nm_src.size(); ++k) {
-              vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
-                  gsr.cur_sb.nm_src[k], gsr.cur_sb.nm_ff[k], D_lat, gsr.cur_sb.nm_dst[k], nullptr, Rk.stream);
+            if (Rk.cc_major >= 10) {
+              for (size_t k = 0; k < gsr.cur_sb.nm_src.size(); ++k) {
+                vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
+                    gsr.cur_sb.nm_src[k], gsr.cur_sb.nm_ff[k], D_lat, gsr.cur_sb.nm_dst[k], nullptr, Rk.stream);
+              }
+            } else
+#endif
+            {
+              kern::launch_m5_mxfp4_transpose_nm_batch(
+                  gsr.cur_sb.nm_src.data(), gsr.cur_sb.nm_dst.data(), gsr.cur_sb.nm_ff.data(),
+                  D_lat, static_cast<int>(gsr.cur_sb.nm_src.size()), Rk.stream);
             }
           }
-#endif
           exec_gguf_super_batch(Rk, m, gsr.cur_sb.up, gsr.cur_sb.dn, gsr.cur_sb.st, gsr.cur_sb.crow, gsr.cur_sb.cw,
                                 static_cast<int>(gsr.cur_sb.up.size()), static_cast<int>(gsr.cur_sb.crow.size()),
                                 m.is_ragged ? &gsr.cur_sb.eff : nullptr, gsr.off_ftype_up);
