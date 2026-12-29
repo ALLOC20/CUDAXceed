@@ -16,9 +16,11 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 #include "arch/ampere/pf_attn_gdn_sm86.h"
 #include "arch/hopper/hopper_policy.h"
@@ -240,7 +242,7 @@ __global__ void __launch_bounds__(256, 1) k_hopper_qsa_sparse_wgmma_sm90(QsaSm86
       int n_cur = 0;
       const int32_t* tok_ptr = nullptr;
       int cur_tok = kInf;
-      if (wtid < 8 && wtid < run_len) {
+      if (wtid < BR && wtid < run_len) {
         const int r_glob = base_r + rb + wtid;
         n_cur = qp.n_sel[r_glob];
         tok_ptr = qp.sel + static_cast<int64_t>(r_glob) * qp.sel_stride;
@@ -259,19 +261,23 @@ __global__ void __launch_bounds__(256, 1) k_hopper_qsa_sparse_wgmma_sm90(QsaSm86
           int cnt = 0;
           for (int step = 0; step < kBC; ++step) {
             int mn = cur_tok;
-            mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 1));
-            mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 2));
-            mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 4));
+            if constexpr (BR >= 2) mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 1));
+            if constexpr (BR >= 4) mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 2));
+            if constexpr (BR >= 8) mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, 4));
+            // Broadcast lane 0's reduced minimum to all 32 lanes BEFORE the loop-exit branch:
+            // lanes [BR..31] hold cur_tok=kInf and would otherwise break at step=0 and park at
+            // `bar.sync 1, 128` while lanes [0..BR-1] loop to step=1 and deadlock at shfl.sync(0xffffffff).
+            mn = __shfl_sync(0xffffffffu, mn, 0);
             if (mn == kInf) break;
             if (wtid == 0) sm.u_tok[step] = mn;
-            if (cur_tok == mn) {
+            if (wtid < BR && cur_tok == mn) {
               my_mask |= (1ull << step);
               ++p_cur;
               cur_tok = (p_cur < n_cur) ? __ldg(tok_ptr + p_cur) : kInf;
             }
             ++cnt;
           }
-          if (wtid < 8) sm.u_mask[slot][wtid] = my_mask;
+          if (wtid < BR) sm.u_mask[slot][wtid] = my_mask;
           if (wtid == 0) sm.u_cnt[slot] = cnt;
         }
         asm volatile("bar.sync 1, 128;\n" ::: "memory");
@@ -280,6 +286,7 @@ __global__ void __launch_bounds__(256, 1) k_hopper_qsa_sparse_wgmma_sm90(QsaSm86
         if (cnt <= 0) {
           vx::arch::hopper::fence_proxy_async_shared_cta();
           vx::arch::hopper::mbarrier_arrive(&sm.k_bar);
+          st |= 4u;
           ++global_iter;
           break;
         }
@@ -400,6 +407,7 @@ __global__ void __launch_bounds__(256, 1) k_hopper_qsa_sparse_wgmma_sm90(QsaSm86
 
       const int cnt = sm.u_cnt[slot];
       if (cnt <= 0) {
+        vx::arch::hopper::mbarrier_arrive(&sm.k_empty);
         ++global_iter;
         break;
       }
@@ -1009,6 +1017,68 @@ inline bool dispatch_sparse_km(int dev, int n_rows, const QsaSm86Params& qp, cud
   }
 }
 
+// Explicit sparse QSA routing knob (`VX_HOPPER_QSA_SPARSE_MODE`):
+//   - auto (default): keep Hopper Dense Causal FA3 WGMMA ALWAYS ON (`7.97 ms`), route sparse QSA
+//                     `G <= 8` (`2,4,6,8`) to `sm_86` `BR=2` (`m16n8k16`, ZERO zero-padding at
+//                     `BR=2 * G=8 = 16` rows, 25-cycle parallel 2-way merge, 43 KiB SMEM -> 4+ CTAs/SM;
+//                     avoids 8-way union bloat & 75% zero-padding of `m64` WGMMA -> 402 ms -> ~149 ms!).
+//                     For `G == 12` (unsupported by `sm_86` `G<=8`), keep Hopper `BR=4` (`48/64` fill).
+//   - sm86          : always fall back to `sm_86` / Ampere sparse QSA (keeps Hopper Dense FA3 on).
+//   - br2 / br4 / br8: force Hopper WGMMA sparse QSA with explicit `BR` (for live H100 A/B).
+enum class HopperQsaSparseMode : int {
+  Auto = 0,
+  Sm86 = 1,
+  Br2 = 2,
+  Br4 = 3,
+  Br8 = 4,
+};
+
+inline HopperQsaSparseMode hopper_qsa_sparse_mode() {
+  static const HopperQsaSparseMode mode = [] {
+    const char* s = std::getenv("VX_HOPPER_QSA_SPARSE_MODE");
+    if (!s || !*s) return HopperQsaSparseMode::Auto;
+    char buf[16]{};
+    size_t n = 0;
+    while (s[n] && n + 1 < sizeof(buf)) {
+      buf[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[n])));
+      ++n;
+    }
+    buf[n] = '\0';
+    if (std::strcmp(buf, "auto") == 0) return HopperQsaSparseMode::Auto;
+    if (std::strcmp(buf, "sm86") == 0 || std::strcmp(buf, "ampere") == 0 ||
+        std::strcmp(buf, "off") == 0 || std::strcmp(buf, "0") == 0) {
+      return HopperQsaSparseMode::Sm86;
+    }
+    if (std::strcmp(buf, "br2") == 0 || std::strcmp(buf, "2") == 0) return HopperQsaSparseMode::Br2;
+    if (std::strcmp(buf, "br4") == 0 || std::strcmp(buf, "4") == 0) return HopperQsaSparseMode::Br4;
+    if (std::strcmp(buf, "br8") == 0 || std::strcmp(buf, "8") == 0) return HopperQsaSparseMode::Br8;
+    return HopperQsaSparseMode::Auto;
+  }();
+  return mode;
+}
+
+inline int hopper_qsa_sparse_selected_br(int G) {
+  if (G != 2 && G != 4 && G != 6 && G != 8 && G != 12) return 0;
+  switch (hopper_qsa_sparse_mode()) {
+    case HopperQsaSparseMode::Auto:
+      // G <= 8: sm_86 BR=2 m16n8k16 beats m64 WGMMA (0% zero-padding at G=8, 25-cycle parallel merge, 43 KiB SMEM).
+      return (G == 12) ? 4 : 0;
+    case HopperQsaSparseMode::Sm86:
+      return 0;
+    case HopperQsaSparseMode::Br2:
+      return 2;
+    case HopperQsaSparseMode::Br4:
+      return 4;
+    case HopperQsaSparseMode::Br8:
+      return (G * 8 <= 64) ? 8 : 4;
+  }
+  return 0;
+}
+
+inline bool hopper_qsa_sparse_wants_hopper(int G) {
+  return hopper_qsa_sparse_selected_br(G) > 0;
+}
+
 inline bool try_launch_qsa_hopper_sm90(
     int dev, int optin_smem, bool is_dense_causal, int n_rows, bool hilo,
     const QsaSm86Params& qp, cudaStream_t s) {
@@ -1026,11 +1096,33 @@ inline bool try_launch_qsa_hopper_sm90(
     }
   }
   const int G = qp.q_heads / qp.kv_heads;
+  const int br = hopper_qsa_sparse_selected_br(G);
+  if (br <= 0) return false;
+  if (br == 2) {
+    switch (G) {
+      case 8:  return dispatch_sparse_km<8, 2>(dev, n_rows, qp, s);
+      case 6:  return dispatch_sparse_km<6, 2>(dev, n_rows, qp, s);
+      case 4:  return dispatch_sparse_km<4, 2>(dev, n_rows, qp, s);
+      case 2:  return dispatch_sparse_km<2, 2>(dev, n_rows, qp, s);
+      case 12: return dispatch_sparse_km<12, 2>(dev, n_rows, qp, s);
+      default: return false;
+    }
+  }
+  if (br == 4) {
+    switch (G) {
+      case 8:  return dispatch_sparse_km<8, 4>(dev, n_rows, qp, s);
+      case 6:  return dispatch_sparse_km<6, 4>(dev, n_rows, qp, s);
+      case 4:  return dispatch_sparse_km<4, 4>(dev, n_rows, qp, s);
+      case 2:  return dispatch_sparse_km<2, 4>(dev, n_rows, qp, s);
+      case 12: return dispatch_sparse_km<12, 4>(dev, n_rows, qp, s);
+      default: return false;
+    }
+  }
   switch (G) {
-    case 8: return dispatch_sparse_km<8, 8>(dev, n_rows, qp, s);
-    case 6: return dispatch_sparse_km<6, 8>(dev, n_rows, qp, s);
-    case 4: return dispatch_sparse_km<4, 8>(dev, n_rows, qp, s);
-    case 2: return dispatch_sparse_km<2, 8>(dev, n_rows, qp, s);
+    case 8:  return dispatch_sparse_km<8, 8>(dev, n_rows, qp, s);
+    case 6:  return dispatch_sparse_km<6, 8>(dev, n_rows, qp, s);
+    case 4:  return dispatch_sparse_km<4, 8>(dev, n_rows, qp, s);
+    case 2:  return dispatch_sparse_km<2, 8>(dev, n_rows, qp, s);
     case 12: return dispatch_sparse_km<12, 4>(dev, n_rows, qp, s);
     default: return false;
   }

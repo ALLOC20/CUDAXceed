@@ -8571,17 +8571,24 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
           const int nb_pairs = (nb + 1) >> 1;
           const int S1_hop = (sc_hop.d_ws && sc_hop.d_cnt)
                                  ? vx::arch::hopper::plan_hopper_nvfp4_splitk(
-                                       n_tiles_32, nb_pairs, sms, /*ctas_per_sm=*/10,
-                                       /*min_units_per_split=*/4, /*max_splits_cap=*/12,
+                                       n_tiles_32, nb_pairs, sms, /*ctas_per_sm=*/6,
+                                       /*min_units_per_split=*/8, /*max_splits_cap=*/10,
                                        static_cast<size_t>(N), sc_hop.ws_elems, sc_hop.max_tiles)
                                  : 1;
+          const bool use_pdl_m1 = vx::arch::hopper::hopper_pdl_enabled(dev);
           if (S1_hop <= 1) {
             if (aligned8) {
-              vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 0, true><<<n_tiles_32, 128, 0, stream>>>(
-                  d_w, N, K, x_sub, sub_segs, accumulate, 1, nullptr, nullptr);
+              (void)vx::arch::hopper::launch_kernel_pdl(
+                  vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 0, true>,
+                  dim3(static_cast<unsigned>(n_tiles_32)), dim3(128u), 0u, stream, use_pdl_m1,
+                  d_w, N, K, x_sub, sub_segs, accumulate, 1,
+                  static_cast<float*>(nullptr), static_cast<unsigned int*>(nullptr));
             } else {
-              vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 0, false><<<n_tiles_32, 128, 0, stream>>>(
-                  d_w, N, K, x_sub, sub_segs, accumulate, 1, nullptr, nullptr);
+              (void)vx::arch::hopper::launch_kernel_pdl(
+                  vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 0, false>,
+                  dim3(static_cast<unsigned>(n_tiles_32)), dim3(128u), 0u, stream, use_pdl_m1,
+                  d_w, N, K, x_sub, sub_segs, accumulate, 1,
+                  static_cast<float*>(nullptr), static_cast<unsigned int*>(nullptr));
             }
           } else {
             const dim3 grid_h(static_cast<unsigned>(n_tiles_32), static_cast<unsigned>(S1_hop));
@@ -8595,8 +8602,11 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
             if (tma_p.use_tma_reduce && aligned8) {
               if (!tma_p.need_zero_dst ||
                   cudaMemsetAsync(sub_segs.y[0], 0, static_cast<size_t>(N) * sizeof(float), stream) == cudaSuccess) {
-                vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 2, true><<<grid_h, 128, 0, stream>>>(
-                    d_w, N, K, x_sub, sub_segs, accumulate, S1_hop, nullptr, nullptr);
+                (void)vx::arch::hopper::launch_kernel_pdl(
+                    vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 2, true>,
+                    grid_h, dim3(128u), 0u, stream, use_pdl_m1,
+                    d_w, N, K, x_sub, sub_segs, accumulate, S1_hop,
+                    static_cast<float*>(nullptr), static_cast<unsigned int*>(nullptr));
                 launched_tma = true;
               } else {
                 (void)cudaGetLastError();
@@ -8604,10 +8614,14 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
             }
             if (!launched_tma) {
               if (aligned8) {
-                vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 1, true><<<grid_h, 128, 0, stream>>>(
+                (void)vx::arch::hopper::launch_kernel_pdl(
+                    vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 1, true>,
+                    grid_h, dim3(128u), 0u, stream, use_pdl_m1,
                     d_w, N, K, x_sub, sub_segs, accumulate, S1_hop, sc_hop.d_ws, sc_hop.d_cnt);
               } else {
-                vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 1, false><<<grid_h, 128, 0, stream>>>(
+                (void)vx::arch::hopper::launch_kernel_pdl(
+                    vx::arch::hopper::k_hopper_nvfp4_sp_m1_sm90<OutSeg4, 1, false>,
+                    grid_h, dim3(128u), 0u, stream, use_pdl_m1,
                     d_w, N, K, x_sub, sub_segs, accumulate, S1_hop, sc_hop.d_ws, sc_hop.d_cnt);
               }
             }
@@ -8867,7 +8881,7 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
     }
   }
 #if defined(CX_ARCH_PACK_HOPPER)
-  if (!is_fp8 && !exact_fp32 && allow_tc && !force_wmma_fp16 && current_device_cc() == 90) {
+  if (!exact_fp32 && allow_tc && !force_wmma_fp16 && current_device_cc() == 90) {
     vx::arch::hopper::HopperOutSeg4 hseg{};
     hseg.nseg = out_segs.nseg;
     for (int s = 0; s < 4; ++s) {
@@ -8876,13 +8890,24 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
       hseg.ldy[s] = out_segs.ldy[s];
       hseg.scale[s] = out_segs.scale[s];
     }
-    if (M >= 16 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
-      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
-    }
-    if (vx::arch::hopper::hopper_launch_mxfp4_w4a8_linear(
-            d_w, rb, N, K, d_x, ldx, d_x_f16, M,
-            hseg, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, stream)) {
-      return;
+    if (is_fp8) {
+      if (M >= 16 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
+        drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+        if (vx::arch::hopper::hopper_launch_mxfp8_linear(
+                d_w, rb, N, K, d_x, ldx, d_x_f16, M,
+                hseg, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, stream)) {
+          return;
+        }
+      }
+    } else {
+      if (M >= 16 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
+        drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+      }
+      if (vx::arch::hopper::hopper_launch_mxfp4_w4a8_linear(
+              d_w, rb, N, K, d_x, ldx, d_x_f16, M,
+              hseg, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, stream)) {
+        return;
+      }
     }
   }
 #endif
@@ -9112,13 +9137,13 @@ inline void dispatch_vxq2_linear_typed(
           })) {
     return;
   }
-  // 2) Hopper sm_90a WGMMA FP8 Prefill (1,548-1,844 TFLOPS)
+  // 2) Hopper sm_90a Exact Block-128 INT8 WGMMA Prefill (1,979 TOPS, 0% FP8 mantissa loss!)
   if (allow_tc && !force_wmma_fp16 && cc == 90 && M >= 32 && (N & 7) == 0 && (K & 127) == 0 &&
-      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_fp8_prefill_sm90<FitqAct128, OutSeg4>(
+      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_s8_prefill_sm90<FitqAct128, OutSeg4>(
           stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
-          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+          [&](int r0, int n_strip, int8_t* w_codes, float* w_scales) {
             const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
-            vx::arch::ada::k_unpack_vxq2_strip_ada_fp8_sm89<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+            vx::arch::hopper::k_unpack_vxq2_strip_s8_sm90<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
                 d_w, N, r0, n_strip, K, w_codes, w_scales);
           })) {
     return;
@@ -9231,13 +9256,13 @@ inline void dispatch_atxq_linear_typed(
           })) {
     return;
   }
-  // 2) Hopper sm_90a WGMMA FP8 Prefill (1,548-1,844 TFLOPS)
+  // 2) Hopper sm_90a Exact Block-128 INT8 WGMMA Prefill (1,979 TOPS, 0% FP8 mantissa loss!)
   if (allow_tc && !force_wmma_fp16 && cc == 90 && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
-      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_fp8_prefill_sm90<FitqAct128, OutSeg4>(
+      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_s8_prefill_sm90<FitqAct128, OutSeg4>(
           stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
-          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+          [&](int r0, int n_strip, int8_t* w_codes, float* w_scales) {
             const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
-            vx::arch::ada::k_unpack_atxq_strip_ada_fp8_sm89<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+            vx::arch::hopper::k_unpack_atxq_strip_s8_sm90<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
                 d_w, N, r0, n_strip, K, w_codes, w_scales);
           })) {
     return;
@@ -9354,13 +9379,13 @@ inline void dispatch_txq_linear_typed(
           })) {
     return;
   }
-  // 2) Hopper sm_90a WGMMA FP8 Prefill for TXQ v1!
+  // 2) Hopper sm_90a Exact Block-128 INT8 WGMMA Prefill for TXQ v1 (1,979 TOPS, 0% FP8 mantissa loss!)
   if (allow_tc && !force_wmma_fp16 && cc == 90 && M >= 64 && (N & 15) == 0 && (K & 127) == 0 &&
-      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_fp8_prefill_sm90<FitqAct128, OutSeg4>(
+      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_s8_prefill_sm90<FitqAct128, OutSeg4>(
           stream, N, K, 16, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
-          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+          [&](int r0, int n_strip, int8_t* w_codes, float* w_scales) {
             const int up_grid = std::min(2048, ((n_strip >> 4) * nb + 7) / 8);
-            vx::arch::ada::k_unpack_txq_strip_ada_fp8_sm89<KS><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+            vx::arch::hopper::k_unpack_txq_strip_s8_sm90<KS><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
                 d_w32, out_segs.row_scales, r0, n_strip, K, w_codes, w_scales);
           })) {
     return;

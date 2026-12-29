@@ -4046,7 +4046,9 @@ bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_de
 #if defined(CX_ARCH_PACK_HOPPER) && defined(CX_ARCH_PACK_AMPERE)
   {
     int dev_h = 0;
-    if (cudaGetDevice(&dev_h) == cudaSuccess && pf_tpep_dev_cc(dev_h) == 90) {
+    const int g_h = (d.kv_heads > 0 && (d.q_heads % d.kv_heads) == 0) ? (d.q_heads / d.kv_heads) : 0;
+    if (cudaGetDevice(&dev_h) == cudaSuccess && pf_tpep_dev_cc(dev_h) == 90 &&
+        (is_dense_causal || vx::prefill::hopper_qsa::hopper_qsa_sparse_wants_hopper(g_h))) {
       pf_tpep_cublas_invalidate_x(dev_h);
       ProfScope ps_h(is_dense_causal ? 6 : 3, is_dense_causal ? "qsa_fa3_hopper" : "qsa_sparse_hopper", s);
       vx::arch::ampere_pf_attn_sm86::QsaSm86Params qp{};

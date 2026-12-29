@@ -29,6 +29,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include "arch/blackwell/bw_tma_reduce.cuh"
+#include "arch/hopper/hopper_pdl.cuh"
+#include "arch/hopper/hopper_wgmma.cuh"
 #include "kern/arch_policy.cuh"
 #endif
 
@@ -49,13 +51,35 @@ inline bool hopper_nvfp4_m1_v2_enabled() {
   return kOn;
 }
 
+inline bool hopper_nvfp4_m1_v3_enabled() {
+  static const bool kOn = []() {
+    const char* e = std::getenv("VX_HOPPER_NVFP4_M1_V3");
+    // Cycle 10 H100 CUPTI A/B proved the wave-aware multi-wave Split-K planner (ctas_per_sm=6,
+    // min_units=8) is -35.75 ms faster on M=1 decode (223.61 ms / 127.77 tok/s vs 259.36 ms /
+    // 119.07 tok/s) than single-wave V3. Keep default OFF for M=1; opt-in VX_HOPPER_NVFP4_M1_V3=1
+    // for A/B while C=16 HGMMA V3 remains independently default ON via VX_HOPPER_NVFP4_TC_V3.
+    if (!e || !*e) return false;
+    return std::atoi(e) != 0;
+  }();
+  return kOn;
+}
+
+inline bool hopper_nvfp4_tc_v3_enabled() {
+  static const bool kOn = []() {
+    const char* e = std::getenv("VX_HOPPER_NVFP4_TC_V3");
+    if (!e || !*e) return true;
+    return std::atoi(e) != 0;
+  }();
+  return kOn;
+}
+
 inline bool hopper_nvfp4_tc_v2_enabled() {
   static const bool kOn = []() {
     const char* e = std::getenv("VX_HOPPER_NVFP4_TC_V2");
     if (!e || !*e) return true;
     return std::atoi(e) != 0;
   }();
-  return kOn;
+  return kOn && hopper_nvfp4_tc_v3_enabled();
 }
 
 inline bool hopper_nvfp4_tma_reduce_enabled() {
@@ -68,8 +92,10 @@ inline bool hopper_nvfp4_tma_reduce_enabled() {
 }
 
 // Wave-aware zero-tail Split-K planner for Hopper sm_90a (132 SMs on H100/H200).
-// Respects actual workspace element capacity (`ws_elems`, up to 52 MiB on 80GB H100!) instead of
-// legacy 16K-row / 8-split caps, and scores exact hardware work units (`nb_pairs` for M=1, `n_chunks` for TC).
+// Uses true hardware CTA residency (`10 CTAs/SM` for M=1 `<=48`-reg GEMV, `8 CTAs/SM` for WGMMA TC NP=1/2)
+// and a physics busiest-SM cost model (`ceil(tot_ctas / sms) * max_slice / occ_eff`) that eliminates
+// Wave-2 tail spills (e.g. `208x7 = 1456 > 1320` -> `208x6 = 1248`) and pointless multi-wave splits
+// on already-wide projections (`624x3` -> `624x1`, saving 15+ MB workspace traffic/layer!).
 inline int plan_hopper_nvfp4_splitk(
     int n_tiles,
     int work_units,
@@ -80,34 +106,81 @@ inline int plan_hopper_nvfp4_splitk(
     size_t elems_per_split,
     size_t ws_elems,
     int max_tiles_cnt) {
-  if (n_tiles <= 0 || work_units < min_units_per_split * 2 || sms <= 0) return 1;
+  if (n_tiles <= 0 || sms <= 0) return 1;
   if (n_tiles > max_tiles_cnt || elems_per_split == 0 || ws_elems < elems_per_split * 2u) return 1;
 
-  const int wave = sms * std::max(1, ctas_per_sm);
-  if (n_tiles >= wave) return 1;
+  const bool is_m1_call = (min_units_per_split >= 4 && max_splits_cap <= 10);
+  const bool use_v3_plan = is_m1_call ? hopper_nvfp4_m1_v3_enabled() : hopper_nvfp4_tc_v3_enabled();
+  if (!use_v3_plan) {
+    if (work_units < min_units_per_split * 2) return 1;
+    const int wave = sms * std::max(1, ctas_per_sm);
+    if (n_tiles >= wave) return 1;
+    const int max_by_k = std::max(1, work_units / std::max(1, min_units_per_split));
+    const int max_by_ws = static_cast<int>(ws_elems / elems_per_split);
+    const int max_s = std::min({max_splits_cap, max_by_k, max_by_ws});
+    if (max_s <= 1) return 1;
+    int best_s = 1;
+    double best_score = 1e30;
+    for (int s = 1; s <= max_s; ++s) {
+      const int tot_ctas = n_tiles * s;
+      const int n_waves = (tot_ctas + wave - 1) / wave;
+      const double ctas_sm = static_cast<double>(tot_ctas) / static_cast<double>(n_waves * sms);
+      const double occ_target = static_cast<double>(ctas_per_sm) * 0.75;
+      const double occ_pen = (ctas_sm >= occ_target) ? 1.0 : (1.0 + 0.08 * (occ_target - ctas_sm));
+      const int max_slice = (work_units + s - 1) / s;
+      const double work_frac = static_cast<double>(max_slice) / static_cast<double>(work_units);
+      const double bar_pen = (s > 1)
+                                 ? (0.012 + 0.065 / std::max(1.0, static_cast<double>(max_slice)))
+                                 : 0.0;
+      const double score = static_cast<double>(n_waves) * work_frac * occ_pen * (1.0 + bar_pen);
+      if (score < best_score) {
+        best_score = score;
+        best_s = s;
+      }
+    }
+    return best_s;
+  }
 
-  const int max_by_k = std::max(1, work_units / std::max(1, min_units_per_split));
+  // True Hopper hardware residency:
+  //   - M=1 (`k_hopper_nvfp4_sp_m1_sm90`, opt-in V3 A/B): 8 CTAs/SM (`1,056` CTAs/wave), min_units=8
+  //   - TC NP=1,2 (`k_hopper_nvfp4_sp_tc_sm90`, 24 KiB SMEM, <=64 regs): 8 CTAs/SM (`1,056` CTAs/wave!)
+  //   - TC NP=4 (`k_hopper_nvfp4_sp_tc_sm90`, 32 KiB SMEM): 6 CTAs/SM (`792` CTAs/wave!)
+  const int eff_ctas_sm = is_m1_call ? 8 : ((ctas_per_sm <= 5) ? 6 : std::max(1, ctas_per_sm));
+  const int eff_min_units = std::max(1, min_units_per_split);
+  if (work_units < eff_min_units * 2) return 1;
+
+  const int wave = sms * eff_ctas_sm;
+  if (n_tiles >= wave) return 1;
+  // Already >= 4 CTAs/SM (>= 16 warps/SM = >1.35x H100 Little's Law!) in a single wave:
+  // splitting would spill into Wave 2 AND add MBs of workspace traffic + atomics for net loss.
+  if (!is_m1_call && n_tiles >= 4 * sms) return 1;
+
+  const int max_by_k = std::max(1, work_units / eff_min_units);
   const int max_by_ws = static_cast<int>(ws_elems / elems_per_split);
   const int max_s = std::min({max_splits_cap, max_by_k, max_by_ws});
   if (max_s <= 1) return 1;
 
+  // Prefer single-wave zero-tail configurations (`tot_ctas <= wave`) whenever occupancy is healthy.
+  const double occ_target = static_cast<double>(eff_ctas_sm) * 0.72;
   int best_s = 1;
   double best_score = 1e30;
   for (int s = 1; s <= max_s; ++s) {
     const int tot_ctas = n_tiles * s;
     const int n_waves = (tot_ctas + wave - 1) / wave;
-    const double ctas_sm = static_cast<double>(tot_ctas) / static_cast<double>(n_waves * sms);
-    // Reward filling >= 75% of target CTAs/SM for full HBM3 Little's Law latency hiding.
-    const double occ_target = static_cast<double>(ctas_per_sm) * 0.75;
-    const double occ_pen = (ctas_sm >= occ_target)
+    // Never spill into Wave 2+ if s=1 already runs in 1 wave and s>1 creates a partial tail wave.
+    if (n_waves > 1 && s > 1) continue;
+    const int max_ctas_sm = (tot_ctas + sms - 1) / sms;
+    const double avg_ctas_sm = static_cast<double>(tot_ctas) / static_cast<double>(sms);
+    const double occ_eff = (avg_ctas_sm >= occ_target)
                                ? 1.0
-                               : (1.0 + 0.08 * (occ_target - ctas_sm));
+                               : (0.48 + 0.52 * (avg_ctas_sm / std::max(1.0, occ_target)));
     const int max_slice = (work_units + s - 1) / s;
-    const double work_frac = static_cast<double>(max_slice) / static_cast<double>(work_units);
+    // True busiest-SM work = max_ctas_sm * max_slice (normalized by total work), divided by Little's-Law BW eff.
+    const double busy_work = static_cast<double>(max_ctas_sm) * static_cast<double>(max_slice);
     const double bar_pen = (s > 1)
-                               ? (0.012 + 0.065 / std::max(1.0, static_cast<double>(max_slice)))
+                               ? (0.014 + 0.065 / std::max(1.0, static_cast<double>(max_slice)))
                                : 0.0;
-    const double score = static_cast<double>(n_waves) * work_frac * occ_pen * (1.0 + bar_pen);
+    const double score = (busy_work / occ_eff) * (1.0 + bar_pen);
     if (score < best_score) {
       best_score = score;
       best_s = s;
@@ -146,7 +219,7 @@ __device__ __forceinline__ void hop_cvt_e2m1x4_to_f16x4_u32x2(
 __device__ __forceinline__ uint16_t hop_ld_stream_u16(const uint16_t* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
   uint16_t v;
-  asm("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+  asm("ld.global.nc.L1::no_allocate.L2::256B.u16 %0, [%1];" : "=h"(v) : "l"(p));
   return v;
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   uint16_t v;
@@ -160,7 +233,7 @@ __device__ __forceinline__ uint16_t hop_ld_stream_u16(const uint16_t* p) {
 __device__ __forceinline__ uint4 hop_ld_stream_u4(const uint4* p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
   uint4 v;
-  asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+  asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
   return v;
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -170,6 +243,56 @@ __device__ __forceinline__ uint4 hop_ld_stream_u4(const uint4* p) {
   return v;
 #else
   return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ void hop_st_cg_f32(float* p, float v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(p), "f"(v) : "memory");
+#else
+  *p = v;
+#endif
+}
+
+__device__ __forceinline__ void hop_fence_proxy_async_shared_cta() {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+#endif
+}
+
+// Native Hopper sm_90a FP16 SS WGMMA (`m64n{8,16,32}k16.f32.f16.f16`, `ScaleD=1, TransA=0, TransB=0`):
+// Operand A = 128B-swizzled `W[64, 64]` FP16 (`desc_a`), Operand B = 128B-swizzled `X[8*NP, 64]` FP16 (`desc_b`).
+template <int NP>
+__device__ __forceinline__ void hop_wgmma_m64nNk16_f32_f16_ss(
+    float (&d)[4 * NP], uint64_t desc_a, uint64_t desc_b) {
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  if constexpr (NP == 1) {
+    asm volatile(
+        "wgmma.mma_async.sync.aligned.m64n8k16.f32.f16.f16 "
+        "{%0, %1, %2, %3}, %4, %5, 1, 1, 1, 0, 0;\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "l"(desc_a), "l"(desc_b));
+  } else if constexpr (NP == 2) {
+    asm volatile(
+        "wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, %8, %9, 1, 1, 1, 0, 0;\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "l"(desc_a), "l"(desc_b));
+  } else {
+    static_assert(NP == 4, "NP must be 1, 2, or 4");
+    asm volatile(
+        "wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7, "
+        " %8, %9, %10, %11, %12, %13, %14, %15}, %16, %17, 1, 1, 1, 0, 0;\n"
+        : "+f"(d[0]),  "+f"(d[1]),  "+f"(d[2]),  "+f"(d[3]),
+          "+f"(d[4]),  "+f"(d[5]),  "+f"(d[6]),  "+f"(d[7]),
+          "+f"(d[8]),  "+f"(d[9]),  "+f"(d[10]), "+f"(d[11]),
+          "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15])
+        : "l"(desc_a), "l"(desc_b));
+  }
+#else
+  (void)d; (void)desc_a; (void)desc_b;
 #endif
 }
 
@@ -225,7 +348,7 @@ __device__ __forceinline__ void hop_nvfp4_blk32_dot_f32(
 template <typename OutSegT, int SPLIT_MODE = 1, bool ALIGNED = true>
 __global__ void __launch_bounds__(128, 10) k_hopper_nvfp4_sp_m1_sm90(
     const uint8_t* __restrict__ weight_sp, int N, int K,
-    const __half* __restrict__ x_f16,
+    const __half* CX_PDL_RESTRICT x_f16,
     OutSegT out_segs, bool accumulate,
     int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
   static_assert(SPLIT_MODE == 0 || SPLIT_MODE == 1 || SPLIT_MODE == 2, "Invalid SPLIT_MODE");
@@ -244,7 +367,10 @@ __global__ void __launch_bounds__(128, 10) k_hopper_nvfp4_sp_m1_sm90(
 
   const int nb = K >> 6;
   const int tile = static_cast<int>(blockIdx.x);
-  if (tile * 32 >= N) return;
+  if (tile * 32 >= N) {
+    pdl_launch_dependents();
+    return;
+  }
 
   const int full_rows = N & ~7;
   const int s = (SPLIT_MODE != 0) ? static_cast<int>(blockIdx.y) : 0;
@@ -274,13 +400,15 @@ __global__ void __launch_bounds__(128, 10) k_hopper_nvfp4_sp_m1_sm90(
                             idx16;
       const uint4* x_ptr = x_u4_base + static_cast<size_t>(b_lane0) * 8 + static_cast<size_t>(half) * 4;
 
-      // 1-ahead register pipeline (`576 B/warp` in flight x 40 warps/SM = `23.0 KB/SM` = 2.87x Little's Law
-      // while staying strictly <= 48 regs -> 10 CTAs/SM = 1,320 CTAs/wave -> 1-wave FFN Gate+Up!).
+      // Issue cold read-only weight fetch BEFORE `pdl_wait()` to overlap 346 ns HBM3 latency with producer!
       const bool v0 = (b_lane0 < b_end);
       uint16_t sc_cur = v0 ? decode_sm90_detail::hop_ld_stream_u16(sc_ptr) : 0u;
       uint4 q_cur = v0 ? decode_sm90_detail::hop_ld_stream_u4(qs_ptr) : make_uint4(0u, 0u, 0u, 0u);
       sc_ptr += 288;
       qs_ptr += 36;
+
+      // Wait for preceding producer kernel (e.g., RMSNorm / GLU) before reading `x_f16`.
+      pdl_wait();
 
       // Branchless steady-state loop: both `blk_p == 0` and `blk_p == 1` are strictly in-bounds
       // for current compute (`b + blk_p`) AND next 2-block prefetch (`b + 2 + blk_p < b_end`)!
@@ -317,6 +445,7 @@ __global__ void __launch_bounds__(128, 10) k_hopper_nvfp4_sp_m1_sm90(
         q_cur = q_nxt;
       }
     } else if constexpr (!ALIGNED) {
+      pdl_wait();
       if (g_row < N) {
         const uint8_t* tail_base = weight_sp + static_cast<size_t>(full_rows >> 3) * static_cast<size_t>(nb) * kHopNvfp4TileBytes;
         const uint8_t* row_p = tail_base + static_cast<size_t>(g_row - full_rows) * static_cast<size_t>(nb) * kHopNvfp4BlockBytes;
@@ -338,8 +467,15 @@ __global__ void __launch_bounds__(128, 10) k_hopper_nvfp4_sp_m1_sm90(
           decode_sm90_detail::hop_nvfp4_blk32_dot_f32(sc2, q4, xp, acc);
         }
       }
+    } else {
+      pdl_wait();
     }
+  } else {
+    pdl_wait();
   }
+
+  // Signal dependent consumer kernels early (PDL overlaps consumer launch + cold weight loads with our epilogue!).
+  pdl_launch_dependents();
 
   // Exact 2-shuffle warp reduction: combine half 0+1 (`^1`) then blk_p 0+1 (`^16`).
   acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
@@ -356,7 +492,8 @@ __global__ void __launch_bounds__(128, 10) k_hopper_nvfp4_sp_m1_sm90(
     }
   } else if constexpr (SPLIT_MODE == 1) {
     if (blk_p == 0 && half == 0 && g_row < N) {
-      split_ws[static_cast<size_t>(s) * static_cast<size_t>(N) + g_row] = acc;
+      decode_sm90_detail::hop_st_cg_f32(
+          split_ws + static_cast<size_t>(s) * static_cast<size_t>(N) + g_row, acc);
     }
     __syncthreads();
     if (tid == 0) {
@@ -366,7 +503,6 @@ __global__ void __launch_bounds__(128, 10) k_hopper_nvfp4_sp_m1_sm90(
     }
     __syncthreads();
     if (s_is_last_split) {
-      __threadfence();
       const int tile_rows = min(32, N - tile * 32);
       if (tid < tile_rows) {
         const int r = tile * 32 + tid;
@@ -405,13 +541,27 @@ __global__ void __launch_bounds__(128, 10) k_hopper_nvfp4_sp_m1_sm90(
 }
 
 // =================================================================================================
-// 2. Hopper sm_90a Full-Rate FP32-Acc Tensor Core `NVFP4-SP` Small-Batch Kernel (`M = 2..32`)
-//    - Direct `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (full datacenter TC rate!)
-//    - Bit-exact FP16 `e2m1 * ue4m3` weight scaling (`max 2,688 << 65,504`, 0 ULP across all 2,032
-//      combos!) eliminates `0.25f` activation pre-scale, 32x F2F, and 32x post-MMA FFMA per 64 cols!
-//    - 7-op `PRMT`-sign E2M1 decode + 1-op `PRMT` byte gather + packed `sc01_h2` shuffle (~2x less ALU!)
-//    - Full 8-block (512-col) chunks for NP=1,2 inside Hopper 228 KiB SMEM (2x fewer barriers!)
+// 2. Hopper sm_90a Native WGMMA FP16-SS `NVFP4-SP` Small-Batch Kernel (`M = 2..32`, V3)
+//    - On `sm_90a` (`VX_ARCH_HAS_HOPPER_WGMMA == 1`):
+//        * 128 threads = 1 exact Hopper Warp-Group (`wgmma.mma_async.sync.aligned.m64n{8,16,32}k16.f32.f16.f16`)!
+//        * ZERO `__shfl_sync` (-20 MIO stalls/block!), ZERO `ldmatrix` (-4 MIO stalls/block!), ZERO `sel_t4` gather!
+//        * Coalesced 128-bit `uint4` + 16-bit `uint16_t` `.L1::no_allocate.L2::256B` weight streaming (2 loads/warp!).
+//        * Double-buffered 128B-swizzled `W[2][64x64]` (`16 KiB`, 0 bank conflicts on `4x STS.128`) overlaps
+//          E2M1->FP16 decode + HBM3 prefetch 100% behind async `4x HGMMA.64x{8,16,32}x16.F32`!
+//        * Exact `24 KiB` SMEM for `NP=1,2` (`8 CTAs/SM = 1,056 CTAs/wave`!) and `32 KiB` for `NP=4` (`6 CTAs/SM`)!
+//        * Bit-exact FP16 `e2m1 * ue4m3` (`max 2,688 << 65,504`, 0 ULP) + FP32 accumulation!
+//    - On non-`sm_90a` builds: falls back cleanly to the `mma.m16n8k16` path.
 // =================================================================================================
+template <int NP>
+struct alignas(1024) HopperNvfp4WgmmaSmem {
+  static constexpr int kChunkBlks = (NP == 1) ? 8 : 4;  // 512 cols (NP=1) or 256 cols (NP=2,4)
+  union {
+    alignas(1024) __half W[2][64 * 64];  // 16 KiB: ping-pong 128B-swizzled [64 rows x 64 half]
+    int is_last_split;
+  };
+  alignas(1024) __half X[kChunkBlks][NP * 8 * 64];      // 8 KiB (NP=1,2) or 16 KiB (NP=4) -> 24/32 KiB total!
+};
+
 template <int NP>
 struct alignas(16) HopperNvfp4TcSmem {
   static constexpr int kChunkBlks = (NP == 4) ? 4 : 8;      // 512 cols (NP=1,2) or 256 cols (NP=4)
@@ -421,13 +571,269 @@ struct alignas(16) HopperNvfp4TcSmem {
 };
 
 template <typename OutSegT, int NP, bool SPLIT_K = true, bool ALIGNED = true>
-__global__ void __launch_bounds__(128, (NP == 4) ? 4 : 8) k_hopper_nvfp4_sp_tc_sm90(
+__global__ void __launch_bounds__(128, (NP == 4) ? 6 : 8) k_hopper_nvfp4_sp_tc_sm90(
     const uint8_t* __restrict__ weight_sp, int N, int K,
     const __half* __restrict__ x_f16, int M,
     OutSegT out_segs, bool accumulate,
     int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
   static_assert(NP == 1 || NP == 2 || NP == 4, "NP must be 1 (M<=8), 2 (M<=16), or 4 (M<=32)");
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if VX_ARCH_HAS_HOPPER_WGMMA
+  static constexpr int kChunkBlks = HopperNvfp4WgmmaSmem<NP>::kChunkBlks;
+  static constexpr int kTokRows = NP * 8;
+  static constexpr int kStageU4Total = kChunkBlks * kTokRows * 8;
+  static constexpr int kStageIters = kStageU4Total / 128;  // 4 (NP=1), 4 (NP=2), 8 (NP=4)
+  __shared__ HopperNvfp4WgmmaSmem<NP> sm;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t4 = lane & 3;
+
+  const int nb = K >> 6;
+  const int tile = static_cast<int>(blockIdx.x);
+  if (tile * 64 >= N) {
+    pdl_launch_dependents();
+    return;
+  }
+  const int full_rows = N & ~7;
+  (void)full_rows;
+
+  const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
+  const int n_chunks = (nb + kChunkBlks - 1) / kChunkBlks;
+  const int b_start = SPLIT_K ? (((s * n_chunks) / S) * kChunkBlks) : 0;
+  const int b_end = SPLIT_K ? min(nb, (((s + 1) * n_chunks) / S) * kChunkBlks) : nb;
+
+  // Per-lane NVFP4-SP 128-bit streaming assignment (zero shuffle, 0% SMEM bank conflicts!):
+  // Each warp owns 2 row-groups (16 rows): lane 0..15 -> rg0, lane 16..31 -> rg1.
+  const int rg_loc = lane >> 4;        // 0 or 1
+  const int idx16 = lane & 15;         // 0..15
+  const int r_in_rg = idx16 >> 1;      // 0..7
+  const int half32 = idx16 & 1;        // 0 (cols 0..31) or 1 (cols 32..63)
+  const int w_row = (warp << 4) + (rg_loc << 3) + r_in_rg;  // 0..63
+  const int w_g_row = tile * 64 + w_row;
+  const int w_rg_row0 = tile * 64 + (warp << 4) + (rg_loc << 3);
+  const bool w_fast_sp = ALIGNED ? (w_rg_row0 < N) : (w_rg_row0 + 8 <= full_rows);
+
+  float acc[4 * NP];
+#pragma unroll
+  for (int i = 0; i < 4 * NP; ++i) acc[i] = 0.0f;
+
+  if (b_start < b_end) {
+    const uint8_t* rg_base = w_fast_sp
+                                 ? (weight_sp + static_cast<size_t>(w_rg_row0 >> 3) *
+                                                    static_cast<size_t>(nb) * kHopNvfp4TileBytes)
+                                 : nullptr;
+    const uint8_t* tail_row_p = (!ALIGNED && !w_fast_sp && w_g_row < N)
+                                    ? (weight_sp +
+                                       static_cast<size_t>(full_rows >> 3) * static_cast<size_t>(nb) * kHopNvfp4TileBytes +
+                                       static_cast<size_t>(w_g_row - full_rows) * static_cast<size_t>(nb) * kHopNvfp4BlockBytes)
+                                    : nullptr;
+    (void)tail_row_p;
+
+    auto load_w_blk = [&](int b, uint16_t& sc_out, uint4& q_out) {
+      if (w_fast_sp) {
+        const uint8_t* tp = rg_base + static_cast<size_t>(b) * kHopNvfp4TileBytes;
+        sc_out = decode_sm90_detail::hop_ld_stream_u16(reinterpret_cast<const uint16_t*>(tp) + idx16);
+        q_out = decode_sm90_detail::hop_ld_stream_u4(reinterpret_cast<const uint4*>(tp + 32) + idx16);
+      } else if constexpr (!ALIGNED) {
+        if (tail_row_p != nullptr) {
+          const uint8_t* blk = tail_row_p + static_cast<size_t>(b) * kHopNvfp4BlockBytes;
+          sc_out = static_cast<uint16_t>(__ldg(blk + half32 * 2)) |
+                   (static_cast<uint16_t>(__ldg(blk + half32 * 2 + 1)) << 8);
+          const uint8_t* qp = blk + 4 + half32 * 16;
+          q_out.x = static_cast<uint32_t>(__ldg(qp + 0)) | (static_cast<uint32_t>(__ldg(qp + 1)) << 8) |
+                    (static_cast<uint32_t>(__ldg(qp + 2)) << 16) | (static_cast<uint32_t>(__ldg(qp + 3)) << 24);
+          q_out.y = static_cast<uint32_t>(__ldg(qp + 4)) | (static_cast<uint32_t>(__ldg(qp + 5)) << 8) |
+                    (static_cast<uint32_t>(__ldg(qp + 6)) << 16) | (static_cast<uint32_t>(__ldg(qp + 7)) << 24);
+          q_out.z = static_cast<uint32_t>(__ldg(qp + 8)) | (static_cast<uint32_t>(__ldg(qp + 9)) << 8) |
+                    (static_cast<uint32_t>(__ldg(qp + 10)) << 16) | (static_cast<uint32_t>(__ldg(qp + 11)) << 24);
+          q_out.w = static_cast<uint32_t>(__ldg(qp + 12)) | (static_cast<uint32_t>(__ldg(qp + 13)) << 8) |
+                    (static_cast<uint32_t>(__ldg(qp + 14)) << 16) | (static_cast<uint32_t>(__ldg(qp + 15)) << 24);
+        } else {
+          sc_out = 0u;
+          q_out = make_uint4(0u, 0u, 0u, 0u);
+        }
+      } else {
+        sc_out = 0u;
+        q_out = make_uint4(0u, 0u, 0u, 0u);
+      }
+    };
+
+    const uint32_t w_row_off = static_cast<uint32_t>(w_row) << 7;
+    const uint32_t w_swz_mask = (static_cast<uint32_t>(w_row) & 7u) << 4;
+    const uint32_t w_c_base = static_cast<uint32_t>(half32) << 6;
+
+    auto unpack_w_to_smem = [&](int st, uint16_t sc2, const uint4& q4) {
+      const uint32_t sc_h2 = vx::gpu::cvt_ue4m3x2_to_f16x2_u32(sc2);
+      const uint32_t sc0_dup = __byte_perm(sc_h2, sc_h2, 0x1010u);
+      const uint32_t sc1_dup = __byte_perm(sc_h2, sc_h2, 0x3232u);
+      uint8_t* w_dst = reinterpret_cast<uint8_t*>(sm.W[st]) + w_row_off;
+      auto emit8 = [&](uint32_t q, uint32_t sc_dup, uint32_t col_b) {
+        uint4 out;
+        decode_sm90_detail::hop_cvt_e2m1x4_to_f16x4_u32x2(q, out.x, out.y);
+        decode_sm90_detail::hop_cvt_e2m1x4_to_f16x4_u32x2(q >> 16, out.z, out.w);
+        out.x = decode_sm90_detail::hop_hmul2_u32(out.x, sc_dup);
+        out.y = decode_sm90_detail::hop_hmul2_u32(out.y, sc_dup);
+        out.z = decode_sm90_detail::hop_hmul2_u32(out.z, sc_dup);
+        out.w = decode_sm90_detail::hop_hmul2_u32(out.w, sc_dup);
+        *reinterpret_cast<uint4*>(w_dst + (col_b ^ w_swz_mask)) = out;
+      };
+      emit8(q4.x, sc0_dup, w_c_base + 0u);
+      emit8(q4.y, sc0_dup, w_c_base + 16u);
+      emit8(q4.z, sc1_dup, w_c_base + 32u);
+      emit8(q4.w, sc1_dup, w_c_base + 48u);
+    };
+
+    const uint64_t desc_w0 = make_gmma_desc_sw128(sm.W[0], 1024u, 16u);
+    const uint64_t desc_w1 = make_gmma_desc_sw128(sm.W[1], 1024u, 16u);
+    const uint64_t desc_x_base = make_gmma_desc_sw128(sm.X[0], 1024u, 16u);
+    constexpr uint64_t kDescXBlkStep = static_cast<uint64_t>(kTokRows * 128u) >> 4;  // 64 (NP=1), 128 (NP=2), 256 (NP=4)
+
+    for (int b0 = b_start; b0 < b_end; b0 += kChunkBlks) {
+      const int chunk_blks = min(kChunkBlks, b_end - b0);
+
+      // Overlap first weight block HBM3 load behind cooperative 128B-swizzled X staging!
+      uint16_t sc_cur = 0u;
+      uint4 q_cur = make_uint4(0u, 0u, 0u, 0u);
+      load_w_blk(b0, sc_cur, q_cur);
+
+#pragma unroll
+      for (int st = 0; st < kStageIters; ++st) {
+        const int idx = st * 128 + tid;
+        const int c8 = idx & 7;
+        const int row_flat = idx >> 3;
+        const int tok = row_flat & (kTokRows - 1);
+        const int bl = row_flat / kTokRows;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (bl < chunk_blks && tok < M) {
+          v = __ldg(reinterpret_cast<const uint4*>(
+                        x_f16 + static_cast<size_t>(tok) * K + static_cast<size_t>(b0 + bl) * 64) +
+                    c8);
+        }
+        *reinterpret_cast<uint4*>(
+            reinterpret_cast<uint8_t*>(sm.X[bl]) +
+            gmma_sw128_2d_byte_offset(static_cast<uint32_t>(tok), static_cast<uint32_t>(c8 << 4))) = v;
+      }
+
+      // Unpack first weight block into sm.W[0] and prefetch block 1 from HBM3 before barrier.
+      unpack_w_to_smem(0, sc_cur, q_cur);
+      uint16_t sc_nxt = 0u;
+      uint4 q_nxt = make_uint4(0u, 0u, 0u, 0u);
+      if (chunk_blks > 1) {
+        load_w_blk(b0 + 1, sc_nxt, q_nxt);
+      }
+      decode_sm90_detail::hop_fence_proxy_async_shared_cta();
+      __syncthreads();
+
+      for (int bl = 0; bl < chunk_blks; ++bl) {
+        const int cur = bl & 1;
+        const int nxt = cur ^ 1;
+        const uint64_t da = (cur == 0) ? desc_w0 : desc_w1;
+        const uint64_t db = desc_x_base + static_cast<uint64_t>(bl) * kDescXBlkStep;
+
+        // Issue 4x async FP16 SS WGMMA (`64 cols = 4 x k16`, zero `ldmatrix`!).
+#pragma unroll
+        for (int i = 0; i < 4 * NP; ++i) warpgroup_fence_f32(acc[i]);
+        wgmma_fence();
+        decode_sm90_detail::hop_wgmma_m64nNk16_f32_f16_ss<NP>(acc, da + 0ull, db + 0ull);
+        decode_sm90_detail::hop_wgmma_m64nNk16_f32_f16_ss<NP>(acc, da + 2ull, db + 2ull);
+        decode_sm90_detail::hop_wgmma_m64nNk16_f32_f16_ss<NP>(acc, da + 4ull, db + 4ull);
+        decode_sm90_detail::hop_wgmma_m64nNk16_f32_f16_ss<NP>(acc, da + 6ull, db + 6ull);
+        wgmma_commit_group();
+
+        // 100% OVERLAPPED behind async WGMMA: prefetch block `bl+2` + unpack block `bl+1` into `sm.W[nxt]`!
+        if (bl + 1 < chunk_blks) {
+          uint16_t sc_2 = 0u;
+          uint4 q_2 = make_uint4(0u, 0u, 0u, 0u);
+          if (bl + 2 < chunk_blks) {
+            load_w_blk(b0 + bl + 2, sc_2, q_2);
+          }
+          unpack_w_to_smem(nxt, sc_nxt, q_nxt);
+          sc_nxt = sc_2;
+          q_nxt = q_2;
+          decode_sm90_detail::hop_fence_proxy_async_shared_cta();
+        }
+
+        wgmma_wait_group<0>();
+#pragma unroll
+        for (int i = 0; i < 4 * NP; ++i) warpgroup_fence_f32(acc[i]);
+        __syncthreads();
+      }
+    }
+  }
+
+  // Signal dependent consumer kernels (RMSNorm / GLU / QKV-prep) early to overlap launch + cold reads!
+  pdl_launch_dependents();
+
+  const int row0 = tile * 64 + warp * 16;
+  const int row1 = row0 + 8;
+  const int r0 = row0 + g;
+  const int r1 = row1 + g;
+  const int c0 = 2 * t4;
+
+  if constexpr (!SPLIT_K) {
+    (void)S;
+    (void)split_ws;
+    (void)split_cnt;
+    const float s0 = (r0 < N) ? out_segs.scale_at(r0) : 1.0f;
+    const float s1 = (r1 < N) ? out_segs.scale_at(r1) : 1.0f;
+    auto wr = [&](int r, int t, float v) {
+      if (r < N && t < M) {
+        float* dst = out_segs.ptr(t, r);
+        *dst = accumulate ? (*dst + v) : v;
+      }
+    };
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+      wr(r0, p * 8 + c0 + 0, acc[4 * p + 0] * s0);
+      wr(r0, p * 8 + c0 + 1, acc[4 * p + 1] * s0);
+      wr(r1, p * 8 + c0 + 0, acc[4 * p + 2] * s1);
+      wr(r1, p * 8 + c0 + 1, acc[4 * p + 3] * s1);
+    }
+  } else {
+    static constexpr size_t kSplitTokStride = static_cast<size_t>(8 * NP);
+    float* ws_base = split_ws + static_cast<size_t>(s) * kSplitTokStride * static_cast<size_t>(N);
+    auto wr_ws = [&](int r, int t, float v) {
+      if (r < N && t < M) {
+        decode_sm90_detail::hop_st_cg_f32(ws_base + static_cast<size_t>(t) * static_cast<size_t>(N) + r, v);
+      }
+    };
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+      wr_ws(r0, p * 8 + c0 + 0, acc[4 * p + 0]);
+      wr_ws(r0, p * 8 + c0 + 1, acc[4 * p + 1]);
+      wr_ws(r1, p * 8 + c0 + 0, acc[4 * p + 2]);
+      wr_ws(r1, p * 8 + c0 + 1, acc[4 * p + 3]);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      __threadfence();
+      sm.is_last_split =
+          (atomicInc(&split_cnt[tile], static_cast<unsigned int>(S - 1)) == static_cast<unsigned int>(S - 1)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sm.is_last_split) {
+      const int tile_rows = min(64, N - tile * 64);
+      const int total_cells = M * tile_rows;
+      for (int e = tid; e < total_cells; e += 128) {
+        const int t = e / tile_rows;
+        const int r_loc = e - t * tile_rows;
+        const int g_row = tile * 64 + r_loc;
+        float sum = 0.0f;
+        for (int ks = 0; ks < S; ++ks) {
+          const float* p_ws = split_ws + (static_cast<size_t>(ks) * kSplitTokStride + t) * static_cast<size_t>(N) + g_row;
+          float val;
+          asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));
+          sum += val;
+        }
+        sum *= out_segs.scale_at(g_row);
+        float* dst = out_segs.ptr(t, g_row);
+        *dst = accumulate ? (*dst + sum) : sum;
+      }
+    }
+  }
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   static constexpr int kChunkBlks = HopperNvfp4TcSmem<NP>::kChunkBlks;
   static constexpr int kChunkU4 = kChunkBlks * 8;
   static constexpr int kChunkU4Shift = (NP == 4) ? 5 : 6;
@@ -442,7 +848,10 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 4 : 8) k_hopper_nvfp4_sp_tc_s
 
   const int nb = K >> 6;
   const int tile = static_cast<int>(blockIdx.x);
-  if (tile * 64 >= N) return;
+  if (tile * 64 >= N) {
+    pdl_launch_dependents();
+    return;
+  }
   const int full_rows = N & ~7;
   (void)full_rows;
 

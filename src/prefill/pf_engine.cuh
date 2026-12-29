@@ -5495,7 +5495,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       const double link_s_per_pass = non_vram_bytes / (eff_link_gbs * 1e9);
       if (!e.tp_dense_active && e.cfg.ep_world <= 1 && e.cfg.max_context >= 524288 && reserve_budget_b < 2.4e9) {
         cfg.sel_rows = std::min(cfg.sel_rows, 64);
-      } else if (e.cfg.card.cc_major == 9 && e.cfg.card.cc_minor == 0 && reserve_budget_b >= 1.5e9) {
+      } else if (e.cfg.card.cc_major == 9 && e.cfg.card.cc_minor == 0 && reserve_budget_b >= 0.8e9) {
         const char* env_hsel = std::getenv("VX_HOPPER_SEL_ROWS");
         const int hop_sel = (env_hsel && *env_hsel) ? std::atoi(env_hsel) : 1024;
         if (hop_sel > cfg.sel_rows) cfg.sel_rows = std::min(hop_sel, std::min(e.cfg.max_context, 2048));
