@@ -4858,6 +4858,7 @@ struct Engine::Impl {
     tp_direct_pushed = false;
     if (!tp_dense_active || R < 1 || R > 4 || w_out.lora_slot >= 0 || w_out.nrows != D.H || w_out.ncols != ncols)
       return false;
+    if (w_out.dense_q8s) return false;
     const int layer = (&w_layer >= L.data() && &w_layer < L.data() + L.size())
                           ? static_cast<int>(&w_layer - L.data())
                           : -1;
@@ -4949,7 +4950,7 @@ struct Engine::Impl {
 #if defined(CX_ARCH_PACK_AMPERE)
     if (!cleared || R != 1 || tp_dense_active || !hc_out_ss4_on() ||
         cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance ||
-        w_out.type != T_Q8_0 || w_out.nrows != D.H || w_out.ncols != ncols ||
+        w_out.dense_q8s || w_out.type != T_Q8_0 || w_out.nrows != D.H || w_out.ncols != ncols ||
         (D.H != 2048 && D.H != 2560) || D.HC != dense::kEpHC ||
         !hc_q8s_will_run(next_hc) || !next_hc.norm || dense::p15::hc_q8s_r1_dp4a_on() ||
         !fusable(Fuse::Inject, w_out, 1))
@@ -5108,7 +5109,7 @@ struct Engine::Impl {
 #if defined(CX_ARCH_PACK_AMPERE)
     if (R == 1 && !tp_dense_active && P.gdn_state_f16 == nullptr && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
         lora_slots.empty() && vx::arch::ampere::r5::r5_qsa_mega_on_for(n_ram == 0) &&
-        !w.q.dense_q8s && !w.k.dense_q8s && !w.v.dense_q8s && !w.o.dense_q8s &&
+        !w.q.dense_q8s && !w.k.dense_q8s && !w.v.dense_q8s && !w.o.dense_q8s && !w.iq.dense_q8s && !w.ik.dense_q8s &&
         w.q.type == T_Q8_0 && w.k.type == T_Q8_0 && w.v.type == T_Q8_0 && w.o.type == T_Q8_0 &&
         w.q.ncols == D.H && w.k.ncols == D.H && w.v.ncols == D.H &&
         w.iq.ncols == D.H && w.ik.ncols == D.H && w.o.nrows == D.H && w.o.ncols == qq &&
@@ -5295,7 +5296,7 @@ struct Engine::Impl {
   }
   int fused_route_prep_gum(const LayerW& w, int l, int R, const uint64_t* vram_ptr) {
     if (!vram_ptr || !kern::dense::p15::fused_rp_on() || cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance ||
-        w.exp_tp || n_ram != 0 || D.n_expert <= 0 || D.n_expert > 512 || R < 1 || R > 16 || !hc3_sc[0].groups ||
+        w.exp_tp || w.fitq_sp_dn || n_ram != 0 || D.n_expert <= 0 || D.n_expert > 512 || R < 1 || R > 16 || !hc3_sc[0].groups ||
         !pick("hc3_expert", kAnyFormat, sel_rows(R)))
       return 0;
     const int C_s1 = R * D.n_used;
@@ -5329,13 +5330,14 @@ struct Engine::Impl {
       ac.hdr = d_hdr;
       ac.rows = R;
       const dense::EpCombine epc{hyper, inj, dbuf, wts, sg, D.H, D.HCH, D.HC, D.n_used};
+      const int dt = w.down_sh.dense_q8s ? static_cast<int>(T_Q8S) : static_cast<int>(w.down_sh.type);
       const int tc_min_r = (fuse_comb_mode >= 2) ? 4 : 2;
-      if (R >= tc_min_r && dense::tc2_16816::supported(static_cast<int>(w.down_sh.type), ac, R)) {
-        dense::tc2_16816::launch_ep(static_cast<int>(w.down_sh.type), ac, R, epc, s);
+      if (!w.down_sh.dense_q8s && R >= tc_min_r && dense::tc2_16816::supported(dt, ac, R)) {
+        dense::tc2_16816::launch_ep(dt, ac, R, epc, s);
         ck();
         combined_done = true;
-      } else if (R <= kGemvRows && dense::gemv2_supported(static_cast<int>(w.down_sh.type), w.down_sh.ncols)) {
-        dense::launch_gemv2_ep(static_cast<int>(w.down_sh.type), ac, R, epc, s);
+      } else if (R <= kGemvRows && dense::gemv2_supported(dt, w.down_sh.ncols)) {
+        dense::launch_gemv2_ep(dt, ac, R, epc, s);
         ck();
         combined_done = true;
       }
@@ -5361,7 +5363,8 @@ struct Engine::Impl {
     bool gu_fused = false;
 #if defined(CX_ARCH_PACK_AMPERE)
     if (R == 1 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
-        w.gate_sh.lora_slot < 0 && w.up_sh.lora_slot < 0) {
+        w.gate_sh.lora_slot < 0 && w.up_sh.lora_slot < 0 &&
+        !w.gate_sh.dense_q8s && !w.up_sh.dense_q8s) {
       gu_fused = dense::try_launch_shared_gu_silu_q8_r1(
           d_hdr, static_cast<int>(w.gate_sh.type), static_cast<int>(w.up_sh.type),
           w.gate_sh.d, w.up_sh.d, w.gate_sh.row_bytes, w.up_sh.row_bytes,
@@ -5534,7 +5537,7 @@ struct Engine::Impl {
         (nl3 || need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), R)->impl == "dense2") &&
         kern::hc3::serves(static_cast<int>(w.t_gu), de, C, layer)) {
       const Entry* dn_e = need("expert_down", w.t_down, R);
-      if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
+      if (!w.fitq_sp_dn && dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         hc3_active = true;
         const void* xq_ov = (xq_ready && cells != nullptr) ? static_cast<const void*>(hc3_sc[0].xq) : nullptr;
         const bool allow_fused_gu_swiglu =

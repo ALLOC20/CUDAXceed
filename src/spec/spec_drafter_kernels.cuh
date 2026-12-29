@@ -425,7 +425,7 @@
         kern::hc3::serves(static_cast<int>(w.t_gu), de, C, layer)) {
       const auto* dn_e = E->need("expert_down", w.t_down, rb);
       const bool all_vram = (s3 && s3->all_vram_static()) || (E && E->n_ram == 0);
-      if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
+      if (!w.fitq_sp_dn && dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         E->hc3_active = true;
         if (E->cfg.sel.mode != kern::Mode::Exact) E->record_lossy("hc3-int8");
         const bool allow_fused_gu_swiglu =
@@ -1041,7 +1041,7 @@
       const int ep_n = E->tp_ep_hi - E->tp_ep_lo;
       const int rp_gum =
           (dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
-           sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && R <= 16 &&
+           sc.diag_s1 == 0 && !w.exp_tp && !w.fitq_sp_dn && E->n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && R <= 16 &&
            hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, std::min(R, kGemvRows)) &&
            (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
             E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
@@ -1422,6 +1422,7 @@
     if (fs > 640 * 4) fail("spec: shared expert width {} exceeds the buffer", fs);
 #if defined(CX_ARCH_PACK_AMPERE)
     if (R >= 1 && R <= 16 && E && w.gate_sh.lora_slot < 0 && w.up_sh.lora_slot < 0 &&
+        !w.gate_sh.dense_q8s && !w.up_sh.dense_q8s &&
         E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
         dense::try_launch_shared_gu_silu_q8_r1(
             d_hdr, static_cast<int>(w.gate_sh.type), static_cast<int>(w.up_sh.type),

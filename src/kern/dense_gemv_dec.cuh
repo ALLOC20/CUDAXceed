@@ -1272,18 +1272,26 @@ inline Shape gemv2_shape(int ncols, int total_rows, int T) {
     if (ncols % Dec<F>::SC == 0) {
       const int steps = ncols / Dec<F>::SC;
 #if defined(CX_ARCH_PACK_AMPERE)
-      // Ampere 108-SM GA100 occupancy & MLP targeting:
-      // For Q8_0 with M>=2048 at R<=2, RW=2 doubles per-warp memory-level parallelism and reuses float4 x across 2 rows
-      // (raising Q8_0 effective HBM BW from ~500-630 GB/s toward ~1200+ GB/s on A100, controlled by VX_GEMV_R1_RW2).
-      static const bool q8_r1_rw2 = [] {
-        const char* e = std::getenv("VX_GEMV_R1_RW2");
-        return !(e && e[0] == '0');
-      }();
-      s.rw = T >= 4 ? 2 : (total_rows >= 12288 ? 2 : ((F == T_Q8_0 && q8_r1_rw2 && total_rows >= 2048) ? 2 : 1));
-      const long warps1 = total_rows;  // independent of R bucket so KS fixes the summation order
-      const int max_ks = (total_rows >= 1024 && steps >= 4) ? (steps / 2) : steps;
-      s.ks = 1;
-      while (s.ks < 8 && s.ks * 2 <= max_ks && warps1 * s.ks < 6144) s.ks *= 2;
+      if constexpr (F != T_Q8S) {
+        // Ampere 108-SM GA100 occupancy & MLP targeting:
+        // For Q8_0 with M>=2048 at R<=2, RW=2 doubles per-warp memory-level parallelism and reuses float4 x across 2 rows
+        // (raising Q8_0 effective HBM BW from ~500-630 GB/s toward ~1200+ GB/s on A100, controlled by VX_GEMV_R1_RW2).
+        static const bool q8_r1_rw2 = [] {
+          const char* e = std::getenv("VX_GEMV_R1_RW2");
+          return !(e && e[0] == '0');
+        }();
+        s.rw = T >= 4 ? 2 : (total_rows >= 12288 ? 2 : ((F == T_Q8_0 && q8_r1_rw2 && total_rows >= 2048) ? 2 : 1));
+        const long warps1 = total_rows;  // independent of R bucket so KS fixes the summation order
+        const int max_ks = (total_rows >= 1024 && steps >= 4) ? (steps / 2) : steps;
+        s.ks = 1;
+        while (s.ks < 8 && s.ks * 2 <= max_ks && warps1 * s.ks < 6144) s.ks *= 2;
+      } else {
+        s.rw = T >= 8 ? 2 : (T >= 4 ? 2 : (total_rows >= 4096 ? 2 : 1));
+        // enough warps to fill 80 SMs x ~24 resident warps: split the steps when the matrix has few rows
+        const long warps1 = total_rows;  // independent of R bucket so KS fixes the summation order
+        s.ks = 1;
+        while (s.ks < 8 && s.ks * 2 <= steps && warps1 * s.ks < 2048) s.ks *= 2;
+      }
 #else
       s.rw = T >= 8 ? 2 : (T >= 4 ? 2 : (total_rows >= 4096 ? 2 : 1));
       // enough warps to fill 80 SMs x ~24 resident warps: split the steps when the matrix has few rows
