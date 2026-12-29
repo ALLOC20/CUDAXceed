@@ -1214,6 +1214,7 @@ class Ds41StagePipeline {
   int max_ctx() const { return cfg_.max_ctx; }
   int max_chunk() const { return cfg_.max_chunk; }
   int resident_kv_slots() const { return resident_kv_slots_; }
+  uint64_t kv_global_reset_epoch() const { return kv_global_reset_epoch_; }
   bool has_dspark() const { return (dspark_ && dspark_->is_loaded()) || (pp_peer_active_ && pp_remote_has_dspark_); }
   bool actual_exact_head() const { return pp_peer_active_ ? pp_remote_exact_head_ : actual_exact_head_; }
   bool is_remote_pp() const { return pp_peer_active_; }
@@ -1894,6 +1895,7 @@ class Ds41StagePipeline {
   std::vector<int32_t> h_topk_xfer_;
   std::vector<uint8_t> h_cand_xfer_;
   int resident_kv_slots_ = 1;
+  uint64_t kv_global_reset_epoch_ = 0;
   int committed_pos_[Config::kMaxSpecWindow] = {};
   int last_kv_len_[Config::kMaxSpecWindow][4] = {};
   int last_prefill_seqlen_ = 0;

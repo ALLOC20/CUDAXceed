@@ -777,6 +777,7 @@ class Ds41Backend final : public Backend {
     }
 
     resident_kv_slots_ = std::clamp(pipeline_.resident_kv_slots(), 1, ds41::Config::kMaxSpecWindow);
+    seen_kv_global_reset_epoch_ = pipeline_.kv_global_reset_epoch();
     for (int h = 0; h < ds41::Config::kMaxSpecWindow; ++h) hw_slot_owner_[h] = -1;
     dspark_owner_slot_ = -1;
     lru_clock_ = 0;
@@ -1244,14 +1245,7 @@ class Ds41Backend final : public Backend {
     }
     if (free_slot < 0) return -1;
     auto& sl = slots_[static_cast<size_t>(free_slot)];
-    if (sl.hw_slot >= 0 && sl.hw_slot < resident_kv_slots_) {
-      const int old_hw = sl.hw_slot;
-      if (hw_slot_owner_[old_hw] == free_slot) {
-        (void)pipeline_.reset_kv_slot(old_hw);
-        hw_slot_owner_[old_hw] = -1;
-      }
-    }
-    if (dspark_owner_slot_ == free_slot) dspark_owner_slot_ = -1;
+    unbind_hw_slot_locked(free_slot, /*reset_hw=*/true);
     sl.open = true;
     sl.pos = 0;
     sl.hw_slot = -1;
@@ -1278,14 +1272,7 @@ class Ds41Backend final : public Backend {
     std::lock_guard lk(mu_);
     if (!valid_open_slot(slot)) return;
     auto& sl = slots_[static_cast<size_t>(slot)];
-    if (sl.hw_slot >= 0 && sl.hw_slot < resident_kv_slots_) {
-      const int old_hw = sl.hw_slot;
-      if (hw_slot_owner_[old_hw] == slot) {
-        (void)pipeline_.reset_kv_slot(old_hw);
-        hw_slot_owner_[old_hw] = -1;
-      }
-    }
-    if (dspark_owner_slot_ == slot) dspark_owner_slot_ = -1;
+    unbind_hw_slot_locked(slot, /*reset_hw=*/true);
     sl.open = false;
     sl.pos = 0;
     sl.hw_slot = -1;
@@ -2534,6 +2521,8 @@ class Ds41Backend final : public Backend {
                                 (ferr.find("cudaMalloc") != std::string::npos);
             const int err_status = is_oom ? 503 : 500;
             const std::string err_msg = std::format("deepseek_v41 decode_batch failed: {}", ferr);
+            // If a collective partial-launch abort triggered a full GPU KV reset, invalidate all affected resident slots.
+            sync_global_kv_reset_epoch_locked();
             // Cleanly invalidate ONLY the B participating slots; non-participating resident slots stay intact!
             for (int b = 0; b < B; ++b) {
               auto& it = items[active_indices[static_cast<size_t>(b)]];
@@ -2749,23 +2738,41 @@ class Ds41Backend final : public Backend {
     if (dspark_owner_slot_ == slot) dspark_owner_slot_ = -1;
   }
 
+  void sync_global_kv_reset_epoch_locked() {
+    const uint64_t cur_epoch = pipeline_.kv_global_reset_epoch();
+    if (cur_epoch == seen_kv_global_reset_epoch_) return;
+    seen_kv_global_reset_epoch_ = cur_epoch;
+    dspark_owner_slot_ = -1;
+    for (int h = 0; h < resident_kv_slots_; ++h) {
+      const int owner = hw_slot_owner_[h];
+      hw_slot_owner_[h] = -1;
+      if (owner >= 0 && owner < max_slots_) {
+        invalidate_slot_kv_locked(owner);
+        slots_[static_cast<size_t>(owner)].hw_slot = -1;
+        slots_[static_cast<size_t>(owner)].pos = 0;
+      }
+    }
+  }
+
   void unbind_hw_slot_locked(int slot, bool reset_hw) {
     if (slot < 0 || slot >= max_slots_) return;
     auto& sl = slots_[static_cast<size_t>(slot)];
     const int hw = sl.hw_slot;
-    if (hw >= 0 && hw < resident_kv_slots_) {
-      if (hw_slot_owner_[hw] == slot) {
-        if (reset_hw) (void)pipeline_.reset_kv_slot(hw);
-        hw_slot_owner_[hw] = -1;
-      }
-      sl.hw_slot = -1;
-    }
+    sl.hw_slot = -1;
     if (dspark_owner_slot_ == slot) dspark_owner_slot_ = -1;
+    if (hw >= 0 && hw < resident_kv_slots_ && hw_slot_owner_[hw] == slot) {
+      hw_slot_owner_[hw] = -1;
+      if (reset_hw) {
+        (void)pipeline_.reset_kv_slot(hw);
+        sync_global_kv_reset_epoch_locked();
+      }
+    }
   }
 
   void handle_snapshot_kv_failure_locked(int failed_slot, ds41::Ds41SnapshotKvStatus snap_st) {
     const cudaError_t ce = cudaPeekAtLastError();
     const bool sticky = ds41_is_sticky_cuda_fault(ce);
+    sync_global_kv_reset_epoch_locked();
     if (snap_st == ds41::Ds41SnapshotKvStatus::FailedKvMutated) {
       invalidate_slot_kv_locked(failed_slot);
       if (!sticky) {
@@ -2786,8 +2793,10 @@ class Ds41Backend final : public Backend {
       fail_device(-1, "deepseek_v41 {} fatal CUDA fault ({}): {}", op, cudaGetErrorString(ce), ferr);
     }
     (void)cudaGetLastError();
+    sync_global_kv_reset_epoch_locked();
     if (dirty_hw_slot >= 0 && dirty_hw_slot < resident_kv_slots_ && hw_slot_owner_[dirty_hw_slot] < 0) {
       (void)pipeline_.reset_kv_slot(dirty_hw_slot);
+      sync_global_kv_reset_epoch_locked();
       if (dirty_hw_slot == 0) dspark_owner_slot_ = -1;
     }
     const bool is_oom = (ce == cudaErrorMemoryAllocation) ||
@@ -2849,11 +2858,12 @@ class Ds41Backend final : public Backend {
       if (victim_needs_save) {
         const auto snap_st =
             pipeline_.snapshot_kv_slot(target_hw, &victim.saved_kv, victim.pos, out_err, prefer_gpu_evict);
-        if (snap_st == ds41::Ds41SnapshotKvStatus::FailedUnmutated) {
-          *out_hw = -1;
-          return SlotAcquireStatus::EvictFailedUnmutated;
-        }
         if (snap_st != ds41::Ds41SnapshotKvStatus::Ok) {
+          sync_global_kv_reset_epoch_locked();
+          if (snap_st == ds41::Ds41SnapshotKvStatus::FailedUnmutated) {
+            *out_hw = -1;
+            return SlotAcquireStatus::EvictFailedUnmutated;
+          }
           invalidate_slot_kv_locked(victim_slot);
           victim.hw_slot = -1;
           hw_slot_owner_[target_hw] = -1;
@@ -2872,6 +2882,7 @@ class Ds41Backend final : public Backend {
   }
 
   int ensure_slot_resident_locked(int logical_slot, const std::vector<int>* pinned_logical_slots = nullptr) {
+    sync_global_kv_reset_epoch_locked();
     auto& cur = slots_[static_cast<size_t>(logical_slot)];
     if (cur.kv_invalidated) {
       throw RequestError(
@@ -2942,6 +2953,7 @@ class Ds41Backend final : public Backend {
   }
 
   bool capture_slot_snapshot_locked(int slot, StoredSnap* out, bool require_complete_for_reuse) {
+    sync_global_kv_reset_epoch_locked();
     auto& sl = slots_[static_cast<size_t>(slot)];
     if (sl.kv_invalidated) return false;
     out->pos = sl.pos;
@@ -3009,6 +3021,7 @@ class Ds41Backend final : public Backend {
   }
 
   bool restore_slot_snapshot_locked(int slot, const StoredSnap& ss) {
+    sync_global_kv_reset_epoch_locked();
     if (!ss.kv.is_complete_for_reuse()) return false;
     auto& sl = slots_[static_cast<size_t>(slot)];
     int target_hw = -1;
@@ -3077,8 +3090,10 @@ class Ds41Backend final : public Backend {
       fail_device(-1, "deepseek_v41 {} fatal CUDA fault ({}): {}", op, cudaGetErrorString(ce), ferr);
     }
     // Recoverable / non-sticky error: clear transient CUDA state and invalidate+reset ONLY this slot's KV
-    // so Scheduler fails ONLY this request without clobbering other resident slots.
+    // so Scheduler fails ONLY this request without clobbering other resident slots (unless a global collective
+    // recovery bumped kv_global_reset_epoch_, in which case all affected resident slots are invalidated too).
     (void)cudaGetLastError();
+    sync_global_kv_reset_epoch_locked();
     int hw_to_reset = extra_dirty_hw;
     if (slot >= 0 && slot < max_slots_) {
       auto& sl = slots_[static_cast<size_t>(slot)];
@@ -3089,6 +3104,7 @@ class Ds41Backend final : public Backend {
     }
     if (hw_to_reset >= 0 && hw_to_reset < resident_kv_slots_ && hw_slot_owner_[hw_to_reset] < 0) {
       (void)pipeline_.reset_kv_slot(hw_to_reset);
+      sync_global_kv_reset_epoch_locked();
       if (hw_to_reset == 0) dspark_owner_slot_ = -1;
     }
     const bool is_oom = (ce == cudaErrorMemoryAllocation) ||
@@ -3719,6 +3735,7 @@ class Ds41Backend final : public Backend {
       -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
   int dspark_owner_slot_ = -1;
   uint64_t lru_clock_ = 0;
+  uint64_t seen_kv_global_reset_epoch_ = 0;
   std::unordered_map<SnapshotId, StoredSnap> snapshots_;
   SnapshotId next_snap_id_ = 1;
   std::unordered_map<PrefixId, StoredSnap> prefixes_;

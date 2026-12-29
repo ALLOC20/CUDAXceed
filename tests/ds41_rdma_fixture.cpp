@@ -1232,6 +1232,7 @@ void test_bundled_asset_and_ds41_plan() {
                "P1-01(R3/R5): --slots 8 with resident_kv_slots=1 budgets 7 steady + 1 swap host RAM snapshots");
   Ds41PlanRequest req_large_s16 = req_large;
   req_large_s16.slots = 16;
+  req_large_s16.resident_kv_slots_override = 0;
   const Ds41PlanResult res_large_s16 = plan_deepseek_v41(req_large_s16);
   require_true(res_large_s16.ok && res_large_s16.resident_kv_slots == 16 &&
                    res_large_s16.gpus[0].kv_bytes > res_large.gpus[0].kv_bytes &&
@@ -6692,6 +6693,7 @@ void test_ds41_resident_kv_slots_and_batching_plan() {
   req_h200.ram_avail_bytes = 512ULL * kGiB;
   req_h200.ctx = 32768;
   req_h200.slots = 16;
+  req_h200.resident_kv_slots_override = 0;
   req_h200.what_if_cards = true;
   const Ds41PlanResult res_h200 = plan_deepseek_v41(req_h200);
   require_true(res_h200.ok && res_h200.feasible && res_h200.resident_kv_slots == 16 &&
@@ -6705,6 +6707,7 @@ void test_ds41_resident_kv_slots_and_batching_plan() {
   req_h100_4k.ram_avail_bytes = 512ULL * kGiB;
   req_h100_4k.ctx = 4096;
   req_h100_4k.slots = 16;
+  req_h100_4k.resident_kv_slots_override = 0;
   req_h100_4k.what_if_cards = true;
   const Ds41PlanResult res_h100_4k = plan_deepseek_v41(req_h100_4k);
   require_true(res_h100_4k.ok && res_h100_4k.feasible && res_h100_4k.resident_kv_slots == 16 &&
@@ -6718,6 +6721,7 @@ void test_ds41_resident_kv_slots_and_batching_plan() {
   req_16g_32k.ram_avail_bytes = 512ULL * kGiB;
   req_16g_32k.ctx = 32768;
   req_16g_32k.slots = 16;
+  req_16g_32k.resident_kv_slots_override = 0;
   req_16g_32k.include_dspark = false;
   req_16g_32k.what_if_cards = true;
   const Ds41PlanResult res_16g_32k = plan_deepseek_v41(req_16g_32k);

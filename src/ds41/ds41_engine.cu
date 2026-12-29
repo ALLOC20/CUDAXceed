@@ -10427,6 +10427,7 @@ cudaError_t Ds41StagePipeline::ensure_ll8_headroom(uint32_t need_flags) {
 
 void Ds41StagePipeline::recover_after_partial_launch_failure() {
   abort_decoder_pp_wave();
+  ++kv_global_reset_epoch_;
   // Codex R2 P0-B + R3 P0-1 + R5 P1-3: Separate partial-launch recovery from normal reset_kv()!
   // Raise abort_gen atomically (preserving commit_gen) BEFORE touching any stream so launched sibling ranks exit cleanly.
   // Keep failure/abort flags ARMED until EVERY drain, async KV zeroing on consumer streams, and sync succeeds!
@@ -10608,6 +10609,7 @@ void Ds41StagePipeline::reset_kv() {
     return;
   }
   if (pipeline_poisoned_) return;
+  if (resident_kv_slots_ > 1) ++kv_global_reset_epoch_;
   decode_acc_ema_ = 4.5;
   decode_acc_steps_ = 0;
   if (dspark_ && dspark_->is_loaded()) dspark_->set_default_tree_max_m(base_tree_max_m_);
@@ -24921,7 +24923,7 @@ bool Ds41StagePipeline::run_pp_pipelined_prefill(
     if (coll_launch_aborted_) {
       recover_after_partial_launch_failure();
     } else if (!pipeline_poisoned_) {
-      reset_kv();
+      (void)reset_kv_slot(0);
     }
     return false;
   }
@@ -25117,7 +25119,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
   for (int i = 0; i < M_tot; ++i) {
     if (toks[i] < 0 || toks[i] >= Config::kVocabSize) {
       if (err) *err = "run_super_chunk_prefill: token_id out of range: " + std::to_string(toks[i]);
-      reset_kv();
+      (void)reset_kv_slot(0);
       return false;
     }
   }
@@ -25480,7 +25482,7 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
     if (coll_launch_aborted_ || (dspark_ && dspark_->needs_recovery())) {
       recover_after_partial_launch_failure();
     } else if (!pipeline_poisoned_) {
-      reset_kv();
+      (void)reset_kv_slot(0);
     }
     return false;
   };
@@ -28066,12 +28068,10 @@ bool Ds41StagePipeline::forward_single_node(const int32_t* token_ids, int seqlen
   // Wave G.2: Layer-First Super-Chunk Prefill (`VXDS_PF_SUPER_CHUNK`, default 2048 when T >= 1024):
   // Transparently coalesces sequential prefill chunks (e.g. 512-tok chunks from vx-prefill / serve) OR handles
   // direct large prefill calls, keeping Attention/CSA2 sub-chunked at <=512 while running ONE layer-wide MoE FFN!
-  if (!in_super_flush_) {
-    if (sid != 0 && !pf_pending_toks_.empty()) {
-      if (!flush_pending_prefill(err)) return false;
-    }
+  // Only `sid == 0` owns `pf_pending_toks_`; other resident hardware slots (`sid != 0`) have disjoint KV buffers
+  // and must never flush slot 0's pending prefill (prevents cross-slot error attribution).
+  if (!in_super_flush_ && sid == 0) {
     const bool super_eligible =
-        (sid == 0) &&
         (pf_super_chunk_ > cfg_.max_chunk) && is_prefill &&
         (image_mask == nullptr) && (vision_override_f16 == nullptr) &&
         !cfg_.collect_imatrix && (out_prof == nullptr) && (in_tree == nullptr) &&
@@ -29658,7 +29658,14 @@ bool Ds41StagePipeline::forward_decode_batch(const int32_t* hw_slots, const int3
     }
   }
 
-  if (!pf_pending_toks_.empty()) {
+  bool batch_has_slot0 = false;
+  for (int b = 0; b < batch_size; ++b) {
+    if (hw_slots[b] == 0) {
+      batch_has_slot0 = true;
+      break;
+    }
+  }
+  if (batch_has_slot0 && !pf_pending_toks_.empty()) {
     if (!flush_pending_prefill(err)) return false;
   }
 
