@@ -16,6 +16,9 @@
 #if defined(CX_ARCH_PACK_BLACKWELL)
 #include "arch/blackwell/bw_ds41_sm120.h"
 #endif
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_ds41_sm90.h"
+#endif
 
 namespace vx::ds41::kern {
 
@@ -4297,7 +4300,7 @@ __global__ void k_csa2_sparse_attn_merge_splitk(const float* __restrict__ part_o
   const int mh = blockIdx.x;
   const int h = mh % H;
   const int stride = M * H;
-  __shared__ float s_w[8];
+  __shared__ float s_w[32];
   __shared__ float s_inv;
   if (threadIdx.x == 0) {
     float gmax = -1e30f;
@@ -5196,6 +5199,7 @@ struct DevQ8Scratch {
 
 static std::atomic<uint64_t> g_q8_scratch_gen[16] = {};
 static std::atomic<int> g_coll_gate_active_depth[16] = {};
+static std::atomic<int> g_strict_lossless_depth[16] = {};
 
 static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
                                   size_t need_attn_rows, bool need_argmax,
@@ -5351,8 +5355,8 @@ static bool ensure_dev_q8_scratch(size_t need_x_blks, size_t need_mid_blks,
     float* av = nullptr;
     int32_t* ai = nullptr;
     int32_t* vc = nullptr;
-    if (cudaMalloc(&av, 8192 * sizeof(float)) == cudaSuccess && av != nullptr &&
-        cudaMalloc(&ai, 8192 * sizeof(int32_t)) == cudaSuccess && ai != nullptr &&
+    if (cudaMalloc(&av, 16384 * sizeof(float)) == cudaSuccess && av != nullptr &&
+        cudaMalloc(&ai, 16384 * sizeof(int32_t)) == cudaSuccess && ai != nullptr &&
         cudaMalloc(&vc, 16384 * sizeof(int32_t)) == cudaSuccess && vc != nullptr) {
       s.argmax_val = av;
       s.argmax_idx = ai;
@@ -7606,8 +7610,17 @@ static inline bool use_volta_tc_dense() {
 
 void launch_linear_fp8_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
                             __half* C, int M, int N, int K, cudaStream_t stream,
-                            bool allow_cublas, bool* cublas_failed_out) {
+                            bool allow_cublas, bool* cublas_failed_out, bool strict_lossless) {
   if (M <= 0 || N <= 0 || K <= 0) return;
+#if defined(CX_ARCH_PACK_HOPPER)
+  const bool eff_strict = strict_lossless || ds41_strict_lossless_is_active();
+  if (!eff_strict &&
+      vx::arch::hopper::hopper_ds41_try_linear_fp8(A, W_fp8, S_e8m0, C, nullptr, M, N, K, stream, eff_strict)) {
+    return;
+  }
+#else
+  (void)strict_lossless;
+#endif
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (vx::arch::blackwell::bw_ds41_try_linear_fp8(A, W_fp8, S_e8m0, C, nullptr, M, N, K, stream)) {
     return;
@@ -7704,8 +7717,17 @@ void launch_linear_fp8_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t
 
 void launch_linear_fp8_to_f32_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
                                    float* C, int M, int N, int K, cudaStream_t stream,
-                                   bool allow_cublas, bool* cublas_failed_out) {
+                                   bool allow_cublas, bool* cublas_failed_out, bool strict_lossless) {
   if (M <= 0 || N <= 0 || K <= 0) return;
+#if defined(CX_ARCH_PACK_HOPPER)
+  const bool eff_strict = strict_lossless || ds41_strict_lossless_is_active();
+  if (!eff_strict &&
+      vx::arch::hopper::hopper_ds41_try_linear_fp8(A, W_fp8, S_e8m0, nullptr, C, M, N, K, stream, eff_strict)) {
+    return;
+  }
+#else
+  (void)strict_lossless;
+#endif
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (vx::arch::blackwell::bw_ds41_try_linear_fp8(A, W_fp8, S_e8m0, nullptr, C, M, N, K, stream)) {
     return;
@@ -7970,7 +7992,7 @@ void launch_fused_gate_up_swiglu_fp8_sm70(const __half* A,
                                           const uint8_t* W_up, const uint8_t* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
                                           int M, int N, int K, float limit, cudaStream_t stream,
-                                          bool allow_cublas, bool* cublas_failed_out) {
+                                          bool allow_cublas, bool* cublas_failed_out, bool strict_lossless) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (vx::arch::blackwell::bw_ds41_try_fused_gate_up_swiglu_fp8(
           A, W_gate, S_gate, W_up, S_up, out, M, N, K, limit, stream)) {
@@ -8019,9 +8041,9 @@ void launch_fused_gate_up_swiglu_fp8_sm70(const __half* A,
     }
     return;
   }
-  launch_linear_fp8_sm70(A, W_gate, S_gate, tmp_g, M, N, K, stream, allow_cublas, cublas_failed_out);
+  launch_linear_fp8_sm70(A, W_gate, S_gate, tmp_g, M, N, K, stream, allow_cublas, cublas_failed_out, strict_lossless);
   if (cublas_failed_out && *cublas_failed_out) return;
-  launch_linear_fp8_sm70(A, W_up, S_up, tmp_u, M, N, K, stream, allow_cublas, cublas_failed_out);
+  launch_linear_fp8_sm70(A, W_up, S_up, tmp_u, M, N, K, stream, allow_cublas, cublas_failed_out, strict_lossless);
   if (cublas_failed_out && *cublas_failed_out) return;
   launch_swiglu_clamp_f16(tmp_g, tmp_u, out, M, N, limit, stream);
 }
@@ -8157,8 +8179,20 @@ void launch_reduce_moe_slots_indexed_f32(const float* det_y_slots, const int32_t
 void launch_csa2_indexer_score(const __half* q_idx, const __half* k_cache, const float* weights,
                                const uint8_t* candidate_mask, float* scores_out,
                                int seqlen, int start_pos, int compress_len, int compress_ratio,
-                               int n_local_heads, int head_dim, cudaStream_t stream) {
+                               int n_local_heads, int head_dim, cudaStream_t stream,
+                               bool strict_lossless) {
   if (seqlen <= 0 || compress_len <= 0) return;
+#if defined(CX_ARCH_PACK_HOPPER)
+  const bool eff_strict = strict_lossless || ds41_strict_lossless_is_active();
+  if (!eff_strict &&
+      vx::arch::hopper::hopper_ds41_try_csa2_indexer_score(
+          q_idx, k_cache, weights, candidate_mask, scores_out,
+          seqlen, start_pos, compress_len, compress_ratio, n_local_heads, head_dim, stream, eff_strict)) {
+    return;
+  }
+#else
+  (void)strict_lossless;
+#endif
   if (use_volta_tc_dense() && seqlen >= 16 && head_dim == 128 &&
       (n_local_heads == 32 || n_local_heads == 16 || n_local_heads == 8)) {
     auto launch_prefill = [&]<int BM, int NH>() {
@@ -8237,18 +8271,25 @@ void launch_csa2_indexer_topk(const float* scores, int32_t* topk_idxs,
 int csa2_sparse_attn_splitk(int M, int H, int total_topk) {
   static const bool use_mqa8 = (std::getenv("VXDS_NO_MQA_ATTN") == nullptr);
   if (!use_mqa8 || (H & 7) != 0 || total_topk <= 0) return 1;
-  static const int target_blks = []() {
+  static const int env_target_blks = []() {
     const char* e = std::getenv("VXDS_ATTN_TARGET_BLKS");
-    return (e && *e) ? std::atoi(e) : 160;
+    return (e && *e) ? std::atoi(e) : 0;
   }();
+  const auto info = vx::gpu::query_device_exec_info();
+  const bool is_hopper_plus = (info.cc >= 90);
+  const int target_blks = (env_target_blks > 0)
+                              ? env_target_blks
+                              : (is_hopper_plus ? std::max(160, info.sm_count * 2) : 160);
+  const int max_sk = is_hopper_plus ? 32 : 8;
+  const int min_k_per_split = is_hopper_plus ? 16 : 24;
   const int hg = H >> 3;
   const int base_blocks = M * hg;
   int SK = 1;
   if (total_topk >= 96 && base_blocks < target_blks) {
     SK = target_blks / base_blocks;
     if (SK < 1) SK = 1;
-    if (SK > 8) SK = 8;
-    if (SK > total_topk / 24) SK = total_topk / 24;
+    if (SK > max_sk) SK = max_sk;
+    if (SK > total_topk / min_k_per_split) SK = total_topk / min_k_per_split;
     if (SK < 1) SK = 1;
   }
   return SK;
@@ -8258,7 +8299,8 @@ void launch_csa2_sparse_attn_sm70(const __half* q, const __half* window_kv, int 
                                   const __half* compress_kv, int comp_len,
                                   const float* attn_sink, const int32_t* topk_idxs,
                                   __half* out, int M, int H, int head_dim, int total_topk,
-                                  float softmax_scale, cudaStream_t stream) {
+                                  float softmax_scale, cudaStream_t stream,
+                                  bool strict_lossless) {
   (void)head_dim;  // DeepSeek-V4.1-Flash is fixed head_dim = 512
   static const bool use_mqa8 = (std::getenv("VXDS_NO_MQA_ATTN") == nullptr);
   static const bool use_tc_attn = (std::getenv("VXDS_NO_TC_ATTN") == nullptr);
@@ -8269,6 +8311,16 @@ void launch_csa2_sparse_attn_sm70(const __half* q, const __half* window_kv, int 
       DevQ8Scratch* scr = nullptr;
       if (ensure_dev_q8_scratch(0ULL, 0ULL, static_cast<size_t>(SK) * M * H, false, &scr) &&
           scr && scr->attn_part_o && scr->attn_part_max && scr->attn_part_sum) {
+#if defined(CX_ARCH_PACK_HOPPER)
+        const bool eff_strict_sk = strict_lossless || ds41_strict_lossless_is_active();
+        if (!eff_strict_sk &&
+            vx::arch::hopper::hopper_ds41_try_csa2_sparse_attn_d512(
+                q, window_kv, win_len, compress_kv, comp_len, attn_sink, topk_idxs, out,
+                scr->attn_part_o, scr->attn_part_max, scr->attn_part_sum,
+                M, H, total_topk, SK, softmax_scale, stream, eff_strict_sk)) {
+          return;
+        }
+#endif
         dim3 grd(hg, M, SK);
         if (use_tc_attn) {
           k_csa2_sparse_attn_mqa8_tc_d512<true><<<grd, 256, 0, stream>>>(
@@ -8287,6 +8339,17 @@ void launch_csa2_sparse_attn_sm70(const __half* q, const __half* window_kv, int 
       (void)cudaGetLastError();
     }
     {
+#if defined(CX_ARCH_PACK_HOPPER)
+      const bool eff_strict_s1 = strict_lossless || ds41_strict_lossless_is_active();
+      if (!eff_strict_s1 &&
+          vx::arch::hopper::hopper_ds41_try_csa2_sparse_attn_d512(
+              q, window_kv, win_len, compress_kv, comp_len, attn_sink, topk_idxs, out,
+              nullptr, nullptr, nullptr, M, H, total_topk, 1, softmax_scale, stream, eff_strict_s1)) {
+        return;
+      }
+#else
+      (void)strict_lossless;
+#endif
       dim3 grd(hg, M, 1);
       if (use_tc_attn) {
         k_csa2_sparse_attn_mqa8_tc_d512<false><<<grd, 256, 0, stream>>>(
@@ -8313,17 +8376,28 @@ void launch_csa2_sparse_attn_sm70_dev(const __half* q, const __half* window_kv,
                                       const float* attn_sink, const int32_t* topk_idxs,
                                       __half* out, int M, int H, int head_dim,
                                       const int* d_total_topk, int fixed_sk,
-                                      float softmax_scale, cudaStream_t stream) {
+                                      float softmax_scale, cudaStream_t stream,
+                                      bool strict_lossless) {
   (void)head_dim;
   static const bool use_mqa8 = (std::getenv("VXDS_NO_MQA_ATTN") == nullptr);
   static const bool use_tc_attn = (std::getenv("VXDS_NO_TC_ATTN") == nullptr);
   if (use_mqa8 && (H & 7) == 0) {
     const int hg = H >> 3;
-    const int SK = std::clamp(fixed_sk, 1, 8);
+    const int SK = std::clamp(fixed_sk, 1, 32);
     if (SK > 1) {
       DevQ8Scratch* scr = nullptr;
       if (ensure_dev_q8_scratch(0ULL, 0ULL, static_cast<size_t>(SK) * M * H, false, &scr) &&
           scr && scr->attn_part_o && scr->attn_part_max && scr->attn_part_sum) {
+#if defined(CX_ARCH_PACK_HOPPER)
+        const bool eff_strict_dsk = strict_lossless || ds41_strict_lossless_is_active();
+        if (!eff_strict_dsk &&
+            vx::arch::hopper::hopper_ds41_try_csa2_sparse_attn_d512_dev(
+                q, window_kv, d_win_len, fixed_win_len, compress_kv, d_comp_len, fixed_comp_len,
+                attn_sink, topk_idxs, out, scr->attn_part_o, scr->attn_part_max, scr->attn_part_sum,
+                M, H, d_total_topk, SK, softmax_scale, stream, eff_strict_dsk)) {
+          return;
+        }
+#endif
         dim3 grd(hg, M, SK);
         if (use_tc_attn) {
           k_csa2_sparse_attn_mqa8_tc_d512<true><<<grd, 256, 0, stream>>>(
@@ -8342,6 +8416,18 @@ void launch_csa2_sparse_attn_sm70_dev(const __half* q, const __half* window_kv,
       }
       (void)cudaGetLastError();
     }
+#if defined(CX_ARCH_PACK_HOPPER)
+    const bool eff_strict_ds1 = strict_lossless || ds41_strict_lossless_is_active();
+    if (!eff_strict_ds1 &&
+        vx::arch::hopper::hopper_ds41_try_csa2_sparse_attn_d512_dev(
+            q, window_kv, d_win_len, fixed_win_len, compress_kv, d_comp_len, fixed_comp_len,
+            attn_sink, topk_idxs, out, nullptr, nullptr, nullptr,
+            M, H, d_total_topk, 1, softmax_scale, stream, eff_strict_ds1)) {
+      return;
+    }
+#else
+    (void)strict_lossless;
+#endif
     dim3 grd(hg, M, 1);
     if (use_tc_attn) {
       k_csa2_sparse_attn_mqa8_tc_d512<false><<<grd, 256, 0, stream>>>(
@@ -12441,11 +12527,9 @@ __global__ void k_top2_f32_stage2(const float* __restrict__ blk_val, const int32
   const int tid = threadIdx.x;
   float v1 = -1e30f, v2 = -1e30f;
   int32_t i1 = -1, i2 = -1;
-  if (tid < n_blks) {
-    v1 = blk_val[tid * 2 + 0];
-    i1 = blk_idx[tid * 2 + 0];
-    v2 = blk_val[tid * 2 + 1];
-    i2 = blk_idx[tid * 2 + 1];
+  for (int b = tid; b < n_blks; b += 256) {
+    top2_push(v1, i1, v2, i2, blk_val[b * 2 + 0], blk_idx[b * 2 + 0]);
+    top2_push(v1, i1, v2, i2, blk_val[b * 2 + 1], blk_idx[b * 2 + 1]);
   }
   const int lane = tid & 31;
   const int wid = tid >> 5;
@@ -13169,6 +13253,14 @@ __global__ void k_verify_tree_relaxed_p2p4_merge(const VerifyShardPart* __restri
   out_tok[pos] = (best_tk >= 0) ? best_tk : am;
 }
 
+static int ds41_markov_n_blks_f32(int vocab_size) {
+  const auto info = vx::gpu::query_device_exec_info();
+  if (info.cc >= 90) {
+    return std::min(512, std::max(160, info.sm_count * 2));
+  }
+  return (vocab_size <= 40960) ? 80 : 160;
+}
+
 bool launch_dspark_markov_top2_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,
                                         const uint8_t* w_fp8, const uint8_t* s_e8m0,
                                         const float* logits_in, Top2Out* out_top2, int32_t* out_id1,
@@ -13180,8 +13272,8 @@ bool launch_dspark_markov_top2_fp8_sm70(const int32_t* d_prev_tok, const __half*
     return false;
   }
   if (markov_rank == 256) {
-    // Wave 8E: 1 exact wave of 80 CTAs across 80 V100 SMs for 4-way sharded vocab (32320 rows)!
-    const int n_blks = (vocab_size <= 40960) ? 80 : 160;
+    // Scale dynamically with SM count on Hopper (`sm_cnt * 2` <= 512) while keeping 80/160 on V100/Ampere!
+    const int n_blks = ds41_markov_n_blks_f32(vocab_size);
     k_dspark_markov_top2_fp8_k256_stage1<<<n_blks, 256, 0, stream>>>(
         d_prev_tok, markov_embed, w_fp8, s_e8m0, logits_in, scr->argmax_val, scr->argmax_idx, vocab_size, vocab_offset);
     k_top2_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_top2, out_id1, n_blks);
@@ -13202,7 +13294,7 @@ bool launch_dspark_markov_top2_f16_sm70(const int32_t* d_prev_tok, const __half*
       !scr || !scr->argmax_val || !scr->argmax_idx) {
     return false;
   }
-  const int n_blks = (vocab_size <= 40960) ? 80 : 160;
+  const int n_blks = ds41_markov_n_blks_f32(vocab_size);
   k_dspark_markov_top2_f16_k256_stage1<<<n_blks, 256, 0, stream>>>(
       d_prev_tok, markov_embed, w_f16, logits_in, scr->argmax_val, scr->argmax_idx, vocab_size, vocab_offset);
   k_top2_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_top2, out_id1, n_blks);
@@ -13743,14 +13835,12 @@ __global__ void k_top4z_f32_stage2(const float* __restrict__ blk_val6, const int
   int32_t id[4] = {-1, -1, -1, -1};
   float lm = -1e30f;
   float ls = 0.0f;
-  if (tid < n_blks) {
+  for (int b = tid; b < n_blks; b += 256) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      v[k] = blk_val6[tid * 6 + k];
-      id[k] = blk_idx4[tid * 4 + k];
+      top4_push_dev(v, id, blk_val6[b * 6 + k], blk_idx4[b * 4 + k]);
     }
-    lm = blk_val6[tid * 6 + 4];
-    ls = blk_val6[tid * 6 + 5];
+    lse_combine_dev(lm, ls, blk_val6[b * 6 + 4], blk_val6[b * 6 + 5]);
   }
   const int lane = tid & 31;
   const int wid = tid >> 5;
@@ -14275,8 +14365,8 @@ k_top32_f32_stage2(const float* __restrict__ blk_val32, const int32_t* __restric
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int wid = tid >> 5;
-  const int total = n_blks * 32;  // <= 5120 -> <= 20 items/thread
-  uint32_t used_mask = 0u;
+  const int total = n_blks * 32;  // <= 16384 (512 blocks) -> <= 64 items/thread
+  uint64_t used_mask = 0ULL;
 
   for (int k = 0; k < 32; ++k) {
     float bv = -1e30f;
@@ -14284,7 +14374,7 @@ k_top32_f32_stage2(const float* __restrict__ blk_val32, const int32_t* __restric
     int32_t bp = -1;
     int slot = 0;
     for (int p = tid; p < total; p += 256, ++slot) {
-      if ((used_mask & (1u << slot)) != 0u) continue;
+      if ((used_mask & (1ULL << slot)) != 0ULL) continue;
       const float v = blk_val32[p];
       const int32_t id = blk_idx32[p];
       if (topk_better_dev(v, id, bv, bi)) {
@@ -14325,7 +14415,7 @@ k_top32_f32_stage2(const float* __restrict__ blk_val32, const int32_t* __restric
     const int win_p = s_win_pos;
     if (win_p >= 0 && (win_p & 255) == tid) {
       const int win_slot = win_p >> 8;
-      if (win_slot < 32) used_mask |= (1u << win_slot);
+      if (win_slot < 64) used_mask |= (1ULL << win_slot);
     }
   }
 }
@@ -14380,7 +14470,7 @@ bool launch_dspark_markov_top4z_fp8_sm70(const GpuTreeSparkState* st, const __ha
       !scr || !scr->argmax_val || !scr->argmax_idx) {
     return false;
   }
-  const int n_blks = (vocab_size <= 40960) ? 80 : 160;
+  const int n_blks = ds41_markov_n_blks_f32(vocab_size);
   k_dspark_markov_top4z_fp8_k256_stage1<<<n_blks, 256, 0, stream>>>(
       st, markov_embed, w_fp8, s_e8m0, logits_all, scr->argmax_val, scr->argmax_idx,
       vocab_size, inv_temp, vocab_offset);
@@ -14399,7 +14489,7 @@ bool launch_dspark_markov_top4z_f16_sm70(const GpuTreeSparkState* st, const __ha
       !scr || !scr->argmax_val || !scr->argmax_idx) {
     return false;
   }
-  const int n_blks = (vocab_size <= 40960) ? 80 : 160;
+  const int n_blks = ds41_markov_n_blks_f32(vocab_size);
   k_dspark_markov_top4z_f16_k256_stage1<<<n_blks, 256, 0, stream>>>(
       st, markov_embed, w_f16, logits_all, scr->argmax_val, scr->argmax_idx,
       vocab_size, inv_temp, vocab_offset);
@@ -14487,7 +14577,7 @@ bool launch_dspark_markov_top32_fp8_sm70(const int32_t* d_prev_tok, const __half
       !scr || !scr->argmax_val || !scr->argmax_idx) {
     return false;
   }
-  const int n_blks = (vocab_size <= 40960) ? 80 : 160;
+  const int n_blks = ds41_markov_n_blks_f32(vocab_size);
   k_dspark_markov_top32_fp8_k256_stage1<<<n_blks, 256, 0, stream>>>(
       d_prev_tok, markov_embed, w_fp8, s_e8m0, logits_in, scr->argmax_val, scr->argmax_idx, vocab_size, vocab_offset);
   k_top32_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_top32, n_blks);
@@ -14505,7 +14595,7 @@ bool launch_dspark_markov_top32_f16_sm70(const int32_t* d_prev_tok, const __half
       !scr || !scr->argmax_val || !scr->argmax_idx) {
     return false;
   }
-  const int n_blks = (vocab_size <= 40960) ? 80 : 160;
+  const int n_blks = ds41_markov_n_blks_f32(vocab_size);
   k_dspark_markov_top32_f16_k256_stage1<<<n_blks, 256, 0, stream>>>(
       d_prev_tok, markov_embed, w_f16, logits_in, scr->argmax_val, scr->argmax_idx, vocab_size, vocab_offset);
   k_top32_f32_stage2<<<1, 256, 0, stream>>>(scr->argmax_val, scr->argmax_idx, out_top32, n_blks);
@@ -14568,8 +14658,30 @@ cudaError_t preload_ds41_coll_kernels(int dev) {
   chk(preload_ds41_coll_kernels_rank<1>());
   chk(preload_ds41_coll_kernels_rank<2>());
   chk(preload_ds41_coll_kernels_rank<3>());
+#if defined(CX_ARCH_PACK_HOPPER)
+  vx::arch::hopper::hopper_ds41_preload_kernels(dev);
+#endif
   if (first_err != cudaSuccess) (void)cudaGetLastError();
   return first_err;
+}
+
+void ds41_strict_lossless_begin(int dev) {
+  if (dev >= 0) g_strict_lossless_depth[dev & 15].fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ds41_strict_lossless_end(int dev) {
+  if (dev >= 0) {
+    int prev = g_strict_lossless_depth[dev & 15].fetch_sub(1, std::memory_order_acq_rel);
+    if (prev <= 0) g_strict_lossless_depth[dev & 15].store(0, std::memory_order_release);
+  }
+}
+
+bool ds41_strict_lossless_is_active(int dev) {
+  int d = dev;
+  if (d < 0) {
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0) return false;
+  }
+  return g_strict_lossless_depth[d & 15].load(std::memory_order_acquire) > 0;
 }
 
 }  // namespace vx::ds41::kern

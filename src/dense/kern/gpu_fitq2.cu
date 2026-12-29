@@ -4125,9 +4125,10 @@ __device__ __forceinline__ void fq2_wgmma_m64n16k32_s32_s8_ss(
 }
 #endif
 
+#if defined(CX_ARCH_PACK_HOPPER)
 // Tiny compile-time probe proving this TU contains real `sm_90a` WGMMA SASS (`sharedSizeBytes >= 2048`).
 __global__ void k_probe_fitq2_wgmma_sm90a(int32_t* out) {
-#if defined(CX_ARCH_PACK_HOPPER) && VX_ARCH_HAS_HOPPER_WGMMA
+#if VX_ARCH_HAS_HOPPER_WGMMA
   __shared__ alignas(1024) int8_t s_a[64 * 32];
   const uint32_t idx = (threadIdx.x + blockIdx.x) & 2047u;
   s_a[idx] = static_cast<int8_t>(idx);
@@ -4138,6 +4139,7 @@ __global__ void k_probe_fitq2_wgmma_sm90a(int32_t* out) {
   (void)out;
 #endif
 }
+#endif
 
 // 3d-sm90-wgmma. Native Hopper `sm_90a` `BM=16, BN=128, BK=128` 2-WG INT8 WGMMA (`m64n16k32.s32.s8.s8`)
 // Small-Batch Split-K Kernel (`R = 3..32`, `b_a8 == 128`, all 15 FITQ 2.0 codes, 0 B spills!):
@@ -5294,8 +5296,8 @@ bool fitq2_sm80_imma_available() {
       fitq2_packed_gemm_imma_r16_splitk_kernel<static_cast<uint8_t>(Fitq2Code::FQ2)>, s_sm80_ok);
 }
 
-bool fitq2_sm90a_wgmma_available() {
 #if defined(CX_ARCH_PACK_HOPPER)
+bool fitq2_sm90a_wgmma_available() {
   if (current_device_cc() != 90) return false;
   static std::atomic<int> s_sm90a_ok[vx::gpu::kMaxDeviceContexts]{};
   const int dev = vx::gpu::current_device_ordinal();
@@ -5310,10 +5312,8 @@ bool fitq2_sm90a_wgmma_available() {
   if (!ok) (void)cudaGetLastError();
   s_sm90a_ok[dev].store(ok ? 1 : -1, std::memory_order_release);
   return ok;
-#else
-  return false;
-#endif
 }
+#endif
 
 // Runtime A/B override for Hopper M=1 256-thread in-CTA Split-K GEMV:
 //   0 = off, 1 (default) = active on Hopper cc==90, 2 = force-enable on any cc>=70 (for cross-GPU unit tests).

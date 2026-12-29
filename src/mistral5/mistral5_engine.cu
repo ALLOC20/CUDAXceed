@@ -68,10 +68,12 @@
 #endif
 
 namespace vx::mistral5::kern {
-// Hopper Cycle 6 kernel extensions defined in src/mistral5/mistral5_kernels.cu (zero edits to unowned headers).
+// Hopper Cycle 6+ kernel extensions defined in src/mistral5/mistral5_kernels.cu (zero edits to unowned headers).
 bool m5_hopper_fuse_q8_enabled();
 bool m5_hopper_moe_r1_enabled();
 bool m5_hopper_moe_atomic_r1_enabled();
+bool m5_q8_dp4a_active_for_r(int R);
+void m5_hopper_prewarm_q8_smem(int dev, cudaStream_t s);
 void launch_m5_linear_preq8(CublasCtx* cb, uint32_t w_type, const void* W, const float* X, float* Y,
                             int R, int M, int K, int ld_x, int ld_y, bool add_to_y, bool exact_mode,
                             bool det_mode, void* q8_x_scratch, cudaStream_t s);
@@ -2272,15 +2274,16 @@ struct Mistral5Engine::Impl {
     if (ll8_want) {
       ll8_stride = (static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(D_lat + D) + 3ULL) & ~3ULL;
       const size_t ring_bytes = 4ULL * static_cast<size_t>(W) * ll8_stride * sizeof(uint2);
+      const size_t ring_total_bytes = ring_bytes + kern::kM5Ll8WrapBarBytes;
       if (p2p_all) {
         ll8_enabled = true;
         ll8_is_host = false;
         for (int r = 0; r < W; ++r) {
           RankCtx& Rk = ranks[static_cast<size_t>(r)];
           VX_CK(cudaSetDevice(Rk.dev));
-          VX_CK_ALLOC(cudaMalloc(&Rk.d_ll8_ring, ring_bytes));
+          VX_CK_ALLOC(cudaMalloc(&Rk.d_ll8_ring, ring_total_bytes));
           Rk.owns_ll8_ring = true;
-          VX_CK(cudaMemset(Rk.d_ll8_ring, 0, ring_bytes));
+          VX_CK(cudaMemset(Rk.d_ll8_ring, 0, ring_total_bytes));
           ll8_peers.ptr[r] = Rk.d_ll8_ring;
         }
       } else {
@@ -2291,8 +2294,8 @@ struct Mistral5Engine::Impl {
             all_map = false;
           }
         }
-        if (all_map && cudaHostAlloc(&h_ll8_ring, ring_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
-          std::memset(h_ll8_ring, 0, ring_bytes);
+        if (all_map && cudaHostAlloc(&h_ll8_ring, ring_total_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
+          std::memset(h_ll8_ring, 0, ring_total_bytes);
           ll8_enabled = true;
           ll8_is_host = true;
           for (int r = 0; r < W; ++r) {
@@ -2532,7 +2535,7 @@ struct Mistral5Engine::Impl {
         }
       }
     }
-    // Clean-Room A9: Blackwell 96 MiB L2 Persistence pinning hot GDP recurrent state `d_gdp_S`
+    // Clean-Room A9: L2 Persistence pinning hot GDP recurrent state `d_gdp_S` (A100 40 MiB / H100 50 MiB / H200 60 MiB / Blackwell 96 MiB)
     // so MoE weight streaming never evicts recurrent states out of L2 (opt-out: VX_M5_L2_PERSIST=0).
     {
       const char* l2e = std::getenv("VX_M5_L2_PERSIST");
@@ -2544,7 +2547,7 @@ struct Mistral5Engine::Impl {
           VX_CK(cudaSetDevice(Rk.dev));
           cudaDeviceProp prop{};
           if (cudaGetDeviceProperties(&prop, Rk.dev) == cudaSuccess &&
-              prop.l2CacheSize >= 64 * 1024 * 1024 && prop.persistingL2CacheMaxSize > 0) {
+              prop.l2CacheSize >= 40 * 1024 * 1024 && prop.persistingL2CacheMaxSize > 0) {
             const size_t gdp_b = static_cast<size_t>(cfg.max_requests) * static_cast<size_t>(n_gdp) *
                                  static_cast<size_t>(Rk.H_l) * 64ULL * 128ULL * sizeof(float);
             const size_t persist_cap = std::min<size_t>(static_cast<size_t>(prop.persistingL2CacheMaxSize),
@@ -3825,7 +3828,7 @@ struct Mistral5Engine::Impl {
           mat.fitq1_out_signs, mat.fitq1_rot_out,
           Rk.fitq1_act.x_i8, Rk.fitq1_act.x_scale, Rk.fitq1_act.x_sum, Rk.fitq1_act.x_rot_f32,
           R, M, K, ld_y, add_to_y, use_a16, det, y, Rk.fitq1_act.y_tmp, Rk.stream);
-    } else if (x_q8_ready && allow_q8_act && !cfg.exact_mode && !det && R < 16 &&
+    } else if (x_q8_ready && allow_q8_act && !cfg.exact_mode && !det && kern::m5_q8_dp4a_active_for_r(R) &&
                mat.type == static_cast<uint32_t>(GgmlType::Q8_0) && Rk.d_q8_x != nullptr) {
       kern::launch_m5_linear_preq8(&Rk.cublas, mat.type, mat.ptr, x, y,
                                    R, M, K, ld_x, ld_y, add_to_y, cfg.exact_mode, det,
@@ -4909,6 +4912,7 @@ struct Mistral5Engine::Impl {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_temp_se, static_cast<size_t>(kLl8MaxRows) * sizeof(double)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_temp_pval, static_cast<size_t>(kLl8MaxRows) * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_trace7, 7 * sizeof(float)));
+    kern::m5_hopper_prewarm_q8_smem(Rk.dev, Rk.stream);
 
     cudaDeviceProp map_prop{};
     Rk.can_map_host =
@@ -6576,7 +6580,7 @@ struct Mistral5Engine::Impl {
     const int eff_pack_mode = (ll8_f16_policy == M5P2pPolicy::ForceOff) ? 0 : (p2p_nvlink ? 4 : 3);
     return plan_m5_fused_collective(tp_topo, op, R, D, D_lat, ll8_enabled, ll8_is_host,
                                     eff_pack_mode, det_mode(), /*has_hier=*/false, ll16_fused_env,
-                                    /*force_ll8=*/false, /*allow_tail_ll16=*/p2p_nvlink);
+                                    /*force_ll8=*/false, /*allow_tail_ll16=*/p2p_nvlink, ll8_stride);
   }
 
   void begin_ll8_pass() {
@@ -6585,7 +6589,7 @@ struct Mistral5Engine::Impl {
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
-      kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+      kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
     }
   }
 
@@ -6721,7 +6725,7 @@ struct Mistral5Engine::Impl {
     const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::WideResSingleNorm, R);
     if (!plan.is_fused()) return false;
     if (sync_id >= 256) {
-      kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+      kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
       sync_id = 0;
     }
     const int sid = sync_id++;
@@ -6745,7 +6749,7 @@ struct Mistral5Engine::Impl {
         next_is_moe ? M5CollectiveOp::WideResDualNorm : M5CollectiveOp::WideResSingleNorm, R);
     if (!plan.is_fused()) return false;
     if (sync_id >= 256) {
-      kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+      kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
       sync_id = 0;
     }
     const int sid = sync_id++;
@@ -7044,7 +7048,8 @@ struct Mistral5Engine::Impl {
 
   void run_gdp_projs(RankCtx& Rk, const GdpLayerWeights& g, int R, int conv_C, bool det,
                      bool x_q8_ready = false) {
-    bool q8_mix_ready = x_q8_ready && !det && !cfg.exact_mode && (R < 16) && (Rk.d_q8_x != nullptr);
+    const bool r_q8_ok = kern::m5_q8_dp4a_active_for_r(R);
+    bool q8_mix_ready = x_q8_ready && !det && !cfg.exact_mode && r_q8_ok && (Rk.d_q8_x != nullptr);
     if (g.qkv_gate_fused) {
       if (g.qkv_w.fitq1_kind == 1) {
         prepare_fitq1_input(Rk, g.qkv_w, Rk.d_x_mix, R, false);
@@ -7089,7 +7094,7 @@ struct Mistral5Engine::Impl {
             kern::launch_m5_linear_split2(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix,
                                           Rk.d_qkv, conv_C, Rk.d_z_gate, Rk.H_l * 64,
                                           R, conv_C, Rk.H_l * 768, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-            if (!det && !cfg.exact_mode && R < 16 && Rk.d_q8_x != nullptr &&
+            if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
                 g.qkv_w.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
               q8_mix_ready = true;
             }
@@ -7100,7 +7105,7 @@ struct Mistral5Engine::Impl {
       const DevMatrix* last_in = nullptr;
       auto run_mix_q8 = [&](const DevMatrix& mat, float* y, int M, int ldy, bool reuse_f1) {
         run_linear_mat(Rk, mat, Rk.d_x_mix, y, R, M, D, D, ldy, false, det, reuse_f1, true, q8_mix_ready);
-        if (!det && !cfg.exact_mode && R < 16 && Rk.d_q8_x != nullptr &&
+        if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
             mat.fitq1_kind == 0 && mat.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
           q8_mix_ready = true;
         }
@@ -7132,7 +7137,7 @@ struct Mistral5Engine::Impl {
       }
     } else {
       run_linear_mat(Rk, g.ssm_alpha, Rk.d_x_mix, Rk.d_a_buf, R, Rk.H_l, D, D, Rk.H_l, false, det, false, true, q8_mix_ready);
-      if (!det && !cfg.exact_mode && R < 16 && Rk.d_q8_x != nullptr &&
+      if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
           g.ssm_alpha.fitq1_kind == 0 && g.ssm_alpha.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
         q8_mix_ready = true;
       }
@@ -7147,7 +7152,7 @@ struct Mistral5Engine::Impl {
     if (down.fitq1_kind != 0) {
       prepare_fitq1_input(Rk, down, Rk.d_ff_h, R, /*apply_relu2=*/true);
       run_linear_mat(Rk, down, Rk.d_ff_h, y_out, R, D, inter, inter, D, false, det, /*reuse_fitq1_input=*/true);
-    } else if (!det && !cfg.exact_mode && R < 16 && Rk.d_q8_x != nullptr &&
+    } else if (!det && !cfg.exact_mode && kern::m5_q8_dp4a_active_for_r(R) && Rk.d_q8_x != nullptr &&
                down.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
                kern::m5_hopper_fuse_q8_enabled() && ((static_cast<int64_t>(R) * inter) & 31) == 0) {
       kern::launch_m5_clamped_relu2_q8(Rk.d_ff_h, Rk.d_q8_x, static_cast<int64_t>(R) * inter, clamp_c, Rk.stream);
@@ -7606,7 +7611,7 @@ struct Mistral5Engine::Impl {
       bool norm_fused = false;
       if (W > 1) {
         if (sync_id >= 256) {
-          kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+          kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
           sync_id = 0;
         }
         const int sid = sync_id++;
@@ -7624,7 +7629,7 @@ struct Mistral5Engine::Impl {
       }
       bool routed_q8_ready = false;
       if (!norm_fused) {
-        if (!det_reduce && !cfg.exact_mode && R < 16 && Rk.d_q8_x != nullptr &&
+        if (!det_reduce && !cfg.exact_mode && kern::m5_q8_dp4a_active_for_r(R) && Rk.d_q8_x != nullptr &&
             (D_lat & 31) == 0 && D_lat <= 8192 &&
             m.routed_up.fitq1_kind == 0 && m.routed_up.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
             kern::m5_hopper_fuse_q8_enabled()) {
@@ -12012,7 +12017,7 @@ struct Mistral5Engine::Impl {
                                        int next_l, int R, bool* out_next_q8_ready = nullptr) {
     if (out_next_q8_ready) *out_next_q8_ready = false;
     const bool allow_fuse_q8 = (out_next_q8_ready != nullptr) && !det_mode() && !cfg.exact_mode &&
-                               (R < 16) && ((D & 31) == 0) && (D <= 8192) &&
+                               kern::m5_q8_dp4a_active_for_r(R) && ((D & 31) == 0) && (D <= 8192) &&
                                (Rk.d_q8_x != nullptr) && kern::m5_hopper_fuse_q8_enabled();
     if (next_l < hp.n_layer) {
       const LayerWeights& nlw = Rk.layers[static_cast<size_t>(next_l)];
@@ -13185,9 +13190,10 @@ struct Mistral5Engine::Impl {
 
     const bool det = det_mode();
     const DevMatrix* last_in = nullptr;
-    bool q8_mix_ready = x_q8_ready && !det && !cfg.exact_mode && (R < 16) && (Rk.d_q8_x != nullptr);
+    const bool r_q8_ok = kern::m5_q8_dp4a_active_for_r(R);
+    bool q8_mix_ready = x_q8_ready && !det && !cfg.exact_mode && r_q8_ok && (Rk.d_q8_x != nullptr);
     auto mark_q8 = [&](const DevMatrix& mat) {
-      if (!det && !cfg.exact_mode && R < 16 && Rk.d_q8_x != nullptr &&
+      if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
           mat.fitq1_kind == 0 && mat.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
         q8_mix_ready = true;
       }
@@ -13240,7 +13246,7 @@ struct Mistral5Engine::Impl {
     const bool det = det_mode();
     int sync_id = 0;
     bool final_q8_ready = false;
-    if (W > 1) kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+    if (W > 1) kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
 
     if (kind == FastPassKind::MtpTrunk || kind == FastPassKind::MtpSelf) {
       const float* h_pool = (kind == FastPassKind::MtpTrunk) ? Rk.d_slot_h_final : Rk.d_slot_h_mtp;
@@ -13256,7 +13262,7 @@ struct Mistral5Engine::Impl {
           (W > 1) ? plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, R) : M5CollectivePlan{};
       if (W > 1 && Rk.mtp.moe.sc_norm != nullptr && mtp_ar_plan.is_fused()) {
         if (sync_id >= 256) {
-          kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+          kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
           sync_id = 0;
         }
         const int sid = sync_id++;
@@ -13269,7 +13275,7 @@ struct Mistral5Engine::Impl {
       } else {
         if (W > 1) {
           if (sync_id >= 256) {
-            kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+            kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
             sync_id = 0;
           }
           const int sid = sync_id++;
@@ -13295,7 +13301,7 @@ struct Mistral5Engine::Impl {
       kern::launch_m5_scatter_rows(Rk.d_h_final, Rk.d_slot_ids, Rk.d_slot_h_mtp, R, D, Rk.stream);
     } else {
       const bool is_verify = (kind == FastPassKind::Verify);
-      const bool fuse_q8_ok = !det && !cfg.exact_mode && (R < 16) && ((D & 31) == 0) && (D <= 8192) &&
+      const bool fuse_q8_ok = !det && !cfg.exact_mode && kern::m5_q8_dp4a_active_for_r(R) && ((D & 31) == 0) && (D <= 8192) &&
                               (Rk.d_q8_x != nullptr) && kern::m5_hopper_fuse_q8_enabled();
       kern::launch_m5_init_streams(Rk.d_emb, Rk.d_streams, R, D, Rk.stream);
 
@@ -13391,7 +13397,7 @@ struct Mistral5Engine::Impl {
               ffn_in_ready = true;
             } else {
               if (sync_id >= 256) {
-                kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+                kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
                 sync_id = 0;
               }
               const int sid = sync_id++;
@@ -13408,7 +13414,7 @@ struct Mistral5Engine::Impl {
               else final_ready = true;
             } else {
               if (sync_id >= 256) {
-                kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+                kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
                 sync_id = 0;
               }
               const int sid = sync_id++;
@@ -13482,7 +13488,7 @@ struct Mistral5Engine::Impl {
               else final_ready = true;
             } else {
               if (sync_id >= 256) {
-                kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+                kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
                 sync_id = 0;
               }
               const int sid = sync_id++;

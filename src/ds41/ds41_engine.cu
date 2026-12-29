@@ -34,6 +34,7 @@
 #include "ds41/ds41_gpu_sampler.cuh"
 #include "ds41/ds41_kernels.cuh"
 #include "ds41/ds41_plan.h"
+#include "gpu/device_ctx.cuh"
 #include "plan/super_chunk_policy.h"
 #include "quant/nl3.h"
 #include "quant/nvfp4.h"
@@ -788,6 +789,80 @@ bool load_quant_mat(const VxdsShard& shard, const std::string& base_name,
   *out_s = ds;
   *out_q8p = false;
   return true;
+}
+
+inline int ds41_stage_graph_attn_splitk(int dev, int M, int H, bool has_comp, int total_topk) {
+  const auto info = vx::gpu::query_device_exec_info(dev);
+  if (info.cc >= 90) {
+    if (M <= 0 || H <= 0 || (H & 7) != 0) return 1;
+    // Two-regime Hopper Split-K bucket (<192 vs >=192 -> <= 2 graph keys across 0..32K) unlocking SK up to 32!
+    const int cap_topk = has_comp ? ((total_topk < 192) ? 160 : 640) : std::max(1, total_topk);
+    const int target_blks = std::max(160, info.sm_count * 2);
+    const int base_blocks = M * (H >> 3);
+    if (cap_topk >= 96 && base_blocks > 0 && base_blocks < target_blks) {
+      return std::clamp(std::min(target_blks / base_blocks, cap_topk / 16), 1, 32);
+    }
+    return 1;
+  }
+  return ds41_graph_attn_splitk(M, H, has_comp, total_topk);
+}
+
+template <typename StageT>
+inline void ds41_upload_engram_to_tp_ranks(StageT* const* stp, int tp_n, int eng_i,
+                                           const uint16_t* eng_buf, size_t eng_bytes,
+                                           bool p2p_direct, cudaError_t ce_out[4]) {
+  for (int r = 0; r < 4; ++r) ce_out[r] = cudaSuccess;
+  if (!eng_buf || eng_bytes == 0 || eng_i < 0 || eng_i >= Config::kNumEngramLayers || tp_n <= 0) return;
+  static const bool p2p_bcast_en = []() {
+    const char* e = std::getenv("VXDS_ENGRAM_P2P_BCAST");
+    return !(e && *e && std::atoi(e) == 0);
+  }();
+  if (p2p_bcast_en && p2p_direct && tp_n > 1 &&
+      stp[0]->eng_bcast_ev[eng_i] != nullptr && stp[0]->d_eng_in[eng_i] != nullptr) {
+    // 1x H2D to rank 0 + NVLink P2P broadcast to peers (4x less PCIe traffic on TP4!).
+    cudaSetDevice(stp[0]->dev);
+    cudaError_t c0 = cudaSuccess;
+    for (int r = 1; r < tp_n && c0 == cudaSuccess; ++r) {
+      if (stp[r]->eng_bcast_done_pending[eng_i] && stp[r]->eng_bcast_done_ev[eng_i] != nullptr) {
+        c0 = cudaStreamWaitEvent(stp[0]->stream, stp[r]->eng_bcast_done_ev[eng_i], 0);
+        if (c0 == cudaSuccess) stp[r]->eng_bcast_done_pending[eng_i] = false;
+      }
+    }
+    if (c0 == cudaSuccess) {
+      c0 = cudaMemcpyAsync(stp[0]->d_eng_in[eng_i], eng_buf, eng_bytes, cudaMemcpyHostToDevice, stp[0]->stream);
+    }
+    if (c0 == cudaSuccess) {
+      c0 = cudaEventRecord(stp[0]->eng_bcast_ev[eng_i], stp[0]->stream);
+    }
+    const cudaError_t l0 = cudaGetLastError();
+    if (c0 == cudaSuccess) c0 = l0;
+    ce_out[0] = c0;
+    if (c0 != cudaSuccess) return;
+    for (int r = 1; r < tp_n; ++r) {
+      cudaSetDevice(stp[r]->dev);
+      cudaError_t cr = cudaStreamWaitEvent(stp[r]->stream, stp[0]->eng_bcast_ev[eng_i], 0);
+      if (cr == cudaSuccess) {
+        cr = cudaMemcpyPeerAsync(stp[r]->d_eng_in[eng_i], stp[r]->dev,
+                                 stp[0]->d_eng_in[eng_i], stp[0]->dev, eng_bytes, stp[r]->stream);
+      }
+      if (cr == cudaSuccess && stp[r]->eng_bcast_done_ev[eng_i] != nullptr) {
+        cr = cudaEventRecord(stp[r]->eng_bcast_done_ev[eng_i], stp[r]->stream);
+        if (cr == cudaSuccess) stp[r]->eng_bcast_done_pending[eng_i] = true;
+      }
+      const cudaError_t lr = cudaGetLastError();
+      if (cr == cudaSuccess) cr = lr;
+      ce_out[r] = cr;
+    }
+    return;
+  }
+  for (int r = 0; r < tp_n; ++r) {
+    cudaSetDevice(stp[r]->dev);
+    cudaError_t cr = cudaMemcpyAsync(stp[r]->d_eng_in[eng_i], eng_buf, eng_bytes,
+                                     cudaMemcpyHostToDevice, stp[r]->stream);
+    const cudaError_t lr = cudaGetLastError();
+    if (cr == cudaSuccess) cr = lr;
+    ce_out[r] = cr;
+  }
 }
 
 inline void dispatch_linear_quant(bool is_q8p, const __half* x, const uint8_t* w, const uint8_t* s,
@@ -3216,7 +3291,7 @@ int DsparkEngine::draft_block(int32_t last_token_id, const __half* main_hidden_d
           d_graph_args_single_ != nullptr && h_graph_args_single_ring_ != nullptr);
   if (can_graph) {
     const int seed_cap = (seed_take <= 1) ? 1 : ((seed_take <= 8 && n_seed == seed_take) ? 8 : seed_take);
-    const int fixed_sk = ds41_graph_attn_splitk(B, Config::kNumHeads, /*has_comp=*/false, total_k);
+    const int fixed_sk = ds41_stage_graph_attn_splitk(dev_, B, Config::kNumHeads, /*has_comp=*/false, total_k);
     const size_t need_attn_rows = (fixed_sk > 1) ? (static_cast<size_t>(fixed_sk) * B * Config::kNumHeads) : 0ULL;
     const int total_moe = B * Config::kDsparkExpertsPerTok;
     const int max_m_vtq = (B <= 1) ? 1 : ((B == 2) ? 2 : ((B <= 8) ? 8 : std::min(B, 16)));
@@ -3793,7 +3868,7 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
           d_graph_args_single_ != nullptr && h_graph_args_single_ring_ != nullptr);
   if (can_graph) {
     const int seed_cap = (seed_take <= 1) ? 1 : ((seed_take <= 8 && n_seed == seed_take) ? 8 : seed_take);
-    const int fixed_sk = ds41_graph_attn_splitk(B, Config::kNumHeads, /*has_comp=*/false, total_k);
+    const int fixed_sk = ds41_stage_graph_attn_splitk(dev_, B, Config::kNumHeads, /*has_comp=*/false, total_k);
     const size_t need_attn_rows = (fixed_sk > 1) ? (static_cast<size_t>(fixed_sk) * B * Config::kNumHeads) : 0ULL;
     const int total_moe = B * Config::kDsparkExpertsPerTok;
     const int max_m_vtq = (B <= 1) ? 1 : ((B == 2) ? 2 : ((B <= 8) ? 8 : std::min(B, 16)));
@@ -6772,6 +6847,16 @@ void Ds41StagePipeline::destroy_stage_gpu(StageGpu& st) {
   if (st.kv_ready_ev) { cudaEventDestroy(st.kv_ready_ev); st.kv_ready_ev = nullptr; }
   if (st.router_done_ev) { cudaEventDestroy(st.router_done_ev); st.router_done_ev = nullptr; }
   if (st.x_d2h_ev) { cudaEventDestroy(st.x_d2h_ev); st.x_d2h_ev = nullptr; }
+  for (int ei = 0; ei < Config::kNumEngramLayers; ++ei) {
+    if (st.eng_bcast_ev[ei]) { cudaEventDestroy(st.eng_bcast_ev[ei]); st.eng_bcast_ev[ei] = nullptr; }
+    if (st.eng_bcast_done_ev[ei]) { cudaEventDestroy(st.eng_bcast_done_ev[ei]); st.eng_bcast_done_ev[ei] = nullptr; }
+    st.eng_bcast_done_pending[ei] = false;
+    st.d_eng_in[ei] = nullptr;
+  }
+  if (st.strict_lossless_registered) {
+    kern::ds41_strict_lossless_end(st.dev);
+    st.strict_lossless_registered = false;
+  }
   st.all_vram_gpu_moe = false;
   st.gpu_moe_tables_bound = false;
   st.runtime_prewarmed = false;
@@ -7170,6 +7255,10 @@ bool Ds41StagePipeline::init_stage_gpu(StageGpu& st, int dev, int l_begin, int l
   if (cudaSetDevice(st.dev) != cudaSuccess) {
     return fail_stage("cudaSetDevice failed for GPU " + std::to_string(st.dev));
   }
+  if (cfg_.strict_lossless && !st.strict_lossless_registered) {
+    kern::ds41_strict_lossless_begin(st.dev);
+    st.strict_lossless_registered = true;
+  }
   if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
       cudaStreamCreateWithFlags(&st.aux_stream, cudaStreamNonBlocking) != cudaSuccess ||
       ((tp_size == 1 || tp_rank == 0) && cudaStreamCreateWithFlags(&st.d2h_stream, cudaStreamNonBlocking) != cudaSuccess) ||
@@ -7278,13 +7367,24 @@ bool Ds41StagePipeline::init_stage_gpu(StageGpu& st, int dev, int l_begin, int l
   st.d_sh_u = dev_alloc_zero<__half>(MC * local_sh_inter, st.dev_allocs);
   st.d_sh_m = dev_alloc_zero<__half>(MC * local_sh_inter, st.dev_allocs);
   bool stage_has_engram_layer = false;
-  for (int el : Config::kEngramLayerIds) {
+  bool eng_slot_ok = true;
+  for (int ei = 0; ei < Config::kNumEngramLayers; ++ei) {
+    const int el = Config::kEngramLayerIds[ei];
     if (el >= l_begin && el < l_end) {
       stage_has_engram_layer = true;
-      break;
+      st.d_eng_in[ei] = dev_alloc_zero<__half>(MC * EngramHostRuntime::kOutDim, st.dev_allocs);
+      if (!st.d_eng_in[ei]) eng_slot_ok = false;
+      if (tp_size > 1) {
+        if (cudaEventCreateWithFlags(&st.eng_bcast_ev[ei], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&st.eng_bcast_done_ev[ei], cudaEventDisableTiming) != cudaSuccess) {
+          eng_slot_ok = false;
+        }
+      }
+    } else {
+      st.d_eng_in[ei] = nullptr;
     }
+    st.eng_bcast_done_pending[ei] = false;
   }
-  st.d_eng_in = stage_has_engram_layer ? dev_alloc_zero<__half>(MC * EngramHostRuntime::kOutDim, st.dev_allocs) : nullptr;
   st.d_eng_kv = stage_has_engram_layer ? dev_alloc_zero<__half>(MC * 5 * Config::kDim, st.dev_allocs) : nullptr;
   st.d_idx_q = dev_alloc_zero<__half>(MC * Config::kIndexNumHeads * Config::kIndexHeadDim, st.dev_allocs);
   st.d_comp_lat = dev_alloc_zero<__half>(MC * Config::kHeadDim, st.dev_allocs);
@@ -7308,7 +7408,7 @@ bool Ds41StagePipeline::init_stage_gpu(StageGpu& st, int dev, int l_begin, int l
   st.d_eng_mask = dev_alloc_zero<uint8_t>(MC, st.dev_allocs);
   if (!st.shared_topk_idxs || !st.d_h4 || !st.d_h4_alt || !st.d_x || !st.d_qr || !st.d_q || !st.d_kv ||
       !st.d_win_cat || !st.d_attn_o || !st.d_woa_o || !st.d_sub || !st.d_sh_g || !st.d_sh_u || !st.d_sh_m ||
-      (stage_has_engram_layer && (!st.d_eng_in || !st.d_eng_kv)) ||
+      (stage_has_engram_layer && (!eng_slot_ok || !st.d_eng_kv)) ||
       !st.d_idx_q || !st.d_comp_lat || !st.d_comp_kv_f32 || !st.d_comp_sc_f32 ||
       !st.d_idx_w || !st.d_idx_scores || !st.d_pre_mix || !st.d_next_pre || !st.d_post || !st.d_comb ||
       !st.d_y_accum_buf[0] || !st.d_mhc_scratch || !st.d_router_scores || !st.d_win_idxs || !st.d_full_idxs ||
@@ -11463,7 +11563,7 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
       const int topk_k_g = (ratio > 0) ? (is_idx_src_g ? std::min(Config::kIndexTopK, comp_len_g) : (*active_topk_k)) : 0;
       const bool has_comp_g = (ratio > 0 && comp_len_g > 0 && topk_k_g > 0 && kv_slot_g >= 0);
       const int total_topk_g = has_comp_g ? (win_cols_g + topk_k_g) : win_cols_g;
-      const int attn_sk_g = ds41_graph_attn_splitk(seqlen, Config::kNumHeads, has_comp_g, total_topk_g);
+      const int attn_sk_g = ds41_stage_graph_attn_splitk(st.dev, seqlen, Config::kNumHeads, has_comp_g, total_topk_g);
       const bool has_mh_g = (l >= 37 && l <= 39 && st.d_main_hiddens != nullptr);
       // Wave 6B P0-2: Lazy `h_x_pin` D2H on static partial-VRAM TP=1 stages (e.g. epyc2 GPU 2 with S3-FIFO=OFF):
       // skip unconditional D2H inside Pre-MoE Graph (~88% zero-cold steps never need it!), copying lazily on cold_cnt > 0.
@@ -11963,10 +12063,10 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
       engram_host_.gather_dequant_f16(eng_i, engram_hashes_host, seqlen, eng_dst);
       eng_buf = eng_dst;
     }
-    cudaMemcpyAsync(st.d_eng_in, eng_buf,
+    cudaMemcpyAsync(st.d_eng_in[eng_i], eng_buf,
                     static_cast<size_t>(seqlen) * EngramHostRuntime::kOutDim * sizeof(uint16_t),
                     cudaMemcpyHostToDevice, sm);
-    dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in, ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
+    dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in[eng_i], ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
                           seqlen, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm);
     kern::launch_engram_gate_add_sm70(st.d_h4, st.d_eng_kv, ly.eng_q_w, ly.eng_k_w,
                                       img_mask_host ? st.d_eng_mask : nullptr,
@@ -13243,7 +13343,7 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         ratio, Config::is_index_source(l), win_cols, comp_len_p, *active_topk_k, Config::kIndexTopK);
     const int exact_sk = kern::csa2_sparse_attn_splitk(seqlen, kLocalHeads, exact_total_topk);
     const int graph_sk = (seqlen <= Config::kMaxSpecWindow)
-                             ? ds41_graph_attn_splitk(seqlen, kLocalHeads, exact_total_topk > win_cols, exact_total_topk)
+                             ? ds41_stage_graph_attn_splitk(stp[0]->dev, seqlen, kLocalHeads, exact_total_topk > win_cols, exact_total_topk)
                              : 1;
     const int max_sk = std::max(exact_sk, graph_sk);
     const size_t need_attn_rows = (max_sk > 1) ? (static_cast<size_t>(max_sk) * seqlen * kLocalHeads) : 0ULL;
@@ -13433,9 +13533,9 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
     const int new_comp_g = (ratio > 0 && !skip_kv_src) ? (comp_len_g - prev_comp_g) : 0;
     const bool is_kv_src_g = (ratio > 0 && Config::is_kv_source(l) && !skip_kv_src);
     const bool has_eng_g = (eng_buf != nullptr);
-    bool all_eng_in_ok = true;
-    for (int r = 0; r < TP_N; ++r) {
-      if (stp[r]->d_eng_in == nullptr) { all_eng_in_ok = false; break; }
+    bool all_eng_in_ok = (eng_i >= 0 && eng_i < Config::kNumEngramLayers);
+    for (int r = 0; r < TP_N && all_eng_in_ok; ++r) {
+      if (stp[r]->d_eng_in[eng_i] == nullptr) { all_eng_in_ok = false; break; }
     }
     const bool eng_pin_ready_g =
         has_eng_g && (eng_i >= 0) && (h_engram_pin_[eng_i] != nullptr) &&
@@ -13450,8 +13550,8 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
     const int topk_k_g = (ratio > 0) ? (is_idx_src_g ? std::min(Config::kIndexTopK, comp_len_g) : (*active_topk_k)) : 0;
     const bool has_comp_g = (ratio > 0 && comp_len_g > 0 && topk_k_g > 0 && kv_slot_g >= 0);
     const int total_topk_g = has_comp_g ? (win_cols + topk_k_g) : win_cols;
-    // Wave 6B P0-2: Two-regime fixed attn_sk (<192 vs >=192) -> at most 2 graph keys across 0..32K!
-    const int attn_sk_g = ds41_graph_attn_splitk(seqlen, kLocalHeads, has_comp_g, total_topk_g);
+    // Wave 6B P0-2 + Hopper Track D: Two-regime fixed attn_sk (<192 vs >=192, SK <= 32 on Hopper)!
+    const int attn_sk_g = ds41_stage_graph_attn_splitk(stp[0]->dev, seqlen, kLocalHeads, has_comp_g, total_topk_g);
     Ds41BackboneGraphEligibilityInput g_in{};
     g_in.graph_enabled = cuda_graph_enabled_;
     g_in.tp_n = TP_N;
@@ -13619,9 +13719,9 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
             bool* const g_f32_cb_fail = allow_cublas_f32 ? &tp_f32_cb_fail[r] : nullptr;
             const bool g_kv_allow_cb = use_dual_qkv_g ? allow_cublas_dense_aux : allow_cublas_dense_sm;
 
-            // Pillar 3: L1/L14 Engram captured inside Pre-MoE Graph (`st.d_eng_in` pre-uploaded in Phase A!).
+            // Pillar 3: L1/L14 Engram captured inside Pre-MoE Graph (`st.d_eng_in[eng_i]` pre-uploaded in Phase A!).
             if (has_eng_g) {
-              dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in, ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
+              dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in[eng_i], ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
                                     seqlen, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm,
                                     allow_cublas_dense_sm, g_sm_cb_fail);
               kern::launch_engram_gate_add_sm70(st.d_h4, st.d_eng_kv, ly.eng_q_w, ly.eng_k_w,
@@ -14025,14 +14125,16 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
             // P0-3 + P0-8 + Pillar 3: Phase A — prepare & H2D graph args (+ pinned Engram input on L1/L14) on all ranks!
             cudaError_t prep_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
             run_ranks([&](int r) {
-              cudaError_t ce = copy_backbone_graph_args_async(*stp[r], bga);
-              if (ce == cudaSuccess && has_eng_g) {
-                ce = cudaMemcpyAsync(stp[r]->d_eng_in, eng_buf, eng_bytes, cudaMemcpyHostToDevice, stp[r]->stream);
-                const cudaError_t elce = cudaGetLastError();
-                if (ce == cudaSuccess) ce = elce;
-              }
-              prep_ce[r] = ce;
+              prep_ce[r] = copy_backbone_graph_args_async(*stp[r], bga);
             });
+            if (has_eng_g) {
+              cudaError_t eng_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
+              ds41_upload_engram_to_tp_ranks(stp, TP_N, eng_i, eng_buf, eng_bytes,
+                                             (TP_N == 4) ? true : pre_p2p_direct_, eng_ce);
+              for (int r = 0; r < TP_N; ++r) {
+                if (prep_ce[r] == cudaSuccess) prep_ce[r] = eng_ce[r];
+              }
+            }
             int prep_codes[4] = {static_cast<int>(prep_ce[0]), static_cast<int>(prep_ce[1]),
                                  static_cast<int>(prep_ce[2]), static_cast<int>(prep_ce[3])};
             int fail_r = -1;
@@ -14210,15 +14312,18 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         for (int attempt = 0; attempt < 2; ++attempt) {
           clear_tp_phase_ce();
           for (int r = 0; r < 4; ++r) tp_dense_sm_cb_fail[r] = false;
+          if (attempt == 0) {
+            cudaError_t eng_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
+            ds41_upload_engram_to_tp_ranks(stp, TP_N, eng_i, eng_buf, eng_bytes,
+                                           (TP_N == 4) ? true : pre_p2p_direct_, eng_ce);
+            for (int r = 0; r < TP_N; ++r) rec_tp_ce(r, eng_ce[r]);
+          }
           run_ranks([&](int r) {
             auto& st = *stp[r];
             auto& ly = st.layers[static_cast<size_t>(layer_idx)];
             cudaStream_t sm = st.stream;
-            if (attempt == 0) {
-              rec_tp_ce(r, cudaMemcpyAsync(st.d_eng_in, eng_buf, eng_bytes, cudaMemcpyHostToDevice, sm));
-            }
             if (tp_phase_ce[r] == cudaSuccess) {
-              dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in, ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
+              dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in[eng_i], ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
                                     seqlen, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm,
                                     allow_cublas_dense_sm,
                                     (TP_N == 4 && allow_cublas_dense_sm) ? &tp_dense_sm_cb_fail[r] : nullptr);
@@ -17093,11 +17198,11 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
   if (!group_gate_h || !group_gate_d[0]) return true;
 
   // Verify zero local/remote aux and VTQ bit-exact graph eligibility across every layer in this stage.
+  // Supports up to 48 layers (all 40 DS4.1 layers on 4x H100!) with dual Engram buffers `d_eng_in[2]` (L1 + L14)!
   const bool is_tree = (tree != nullptr && tree->M == seqlen);
   const bool vtq_pf16 = kern::vtq_prefill_f16_enabled();
   const int vtq_cb_min = kern::vtq_cublas_min_nt();
-  int stage_eng_li = -1;
-  int stage_eng_idx = -1;
+  int stage_eng_li[Config::kNumEngramLayers] = {-1, -1};
   for (int li = 0; li < n_layers; ++li) {
     const int l = stp[0]->layers[static_cast<size_t>(li)].layer_id;
     const int gl_idx = l - cfg_.l_begin;
@@ -17109,9 +17214,8 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
     }
     const int ei = has_engram_ ? Config::engram_index(l) : -1;
     if (ei >= 0) {
-      if (stage_eng_li >= 0) return true;  // At most 1 Engram layer per stage (`d_eng_in` holds 1 layer)
-      stage_eng_li = li;
-      stage_eng_idx = ei;
+      if (ei >= Config::kNumEngramLayers || stage_eng_li[ei] >= 0) return true;
+      stage_eng_li[ei] = li;
     }
     for (int r = 0; r < TP_N; ++r) {
       const auto& st = *stp[r];
@@ -17127,34 +17231,34 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
     }
   }
 
-  // Ensure pinned Engram host buffer is ready if this stage contains L1 or L14.
-  const uint16_t* eng_buf = nullptr;
-  size_t eng_bytes = 0ULL;
-  if (stage_eng_idx >= 0) {
+  // Ensure pinned Engram host buffer(s) are ready if this stage contains L1 and/or L14.
+  const uint16_t* eng_buf[Config::kNumEngramLayers] = {nullptr, nullptr};
+  const size_t eng_bytes = static_cast<size_t>(seqlen) * EngramHostRuntime::kOutDim * sizeof(uint16_t);
+  for (int ei = 0; ei < Config::kNumEngramLayers; ++ei) {
+    if (stage_eng_li[ei] < 0) continue;
     for (int r = 0; r < TP_N; ++r) {
-      if (!stp[r]->d_eng_in) return true;
+      if (!stp[r]->d_eng_in[ei]) return true;
     }
-    if (!h_engram_pin_[stage_eng_idx] || seqlen > h_engram_pin_cap_) return true;
+    if (!h_engram_pin_[ei] || seqlen > h_engram_pin_cap_) return true;
     if (engram_prefetched_ && engram_pool_) {
       const auto t_e0 = micro_prof_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      engram_pool_->wait_layer(stage_eng_idx);
+      engram_pool_->wait_layer(ei);
       if (micro_prof_enabled_) {
         micro_prof_.decode.engram_us +=
             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_e0).count();
       }
-      eng_buf = h_engram_pin_[stage_eng_idx];
+      eng_buf[ei] = h_engram_pin_[ei];
     } else if (engram_hashes_host != nullptr) {
       const auto t_e0 = micro_prof_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      engram_host_.gather_dequant_f16(stage_eng_idx, engram_hashes_host, seqlen, h_engram_pin_[stage_eng_idx]);
+      engram_host_.gather_dequant_f16(ei, engram_hashes_host, seqlen, h_engram_pin_[ei]);
       if (micro_prof_enabled_) {
         micro_prof_.decode.engram_us +=
             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_e0).count();
       }
-      eng_buf = h_engram_pin_[stage_eng_idx];
+      eng_buf[ei] = h_engram_pin_[ei];
     } else {
       return true;
     }
-    eng_bytes = static_cast<size_t>(seqlen) * EngramHostRuntime::kOutDim * sizeof(uint16_t);
   }
 
   // Precompute exact per-layer BackboneLayerGraphArgs + eligibility + StageGraphKey hashes on host (~1 us).
@@ -17181,10 +17285,11 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
     bool has_cmask = false;
     bool use_tc_idx = false;
     bool has_eng = false;
+    int eng_idx = -1;
     bool has_mh = false;
     kern::BackboneLayerGraphArgs bga{};
   };
-  LayerPlan plans[StageGpu::kMaxStageGraphLayers];
+  std::vector<LayerPlan> plans(static_cast<size_t>(n_layers));
   int cur_kv_slot = *active_kv_slot;
   int cur_comp_len = *active_comp_len;
   int cur_topk_k = *active_topk_k;
@@ -17212,8 +17317,15 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
     const auto& ly0 = stp[0]->layers[static_cast<size_t>(li)];
     const int l = ly0.layer_id;
     const int ratio = Config::compress_ratio(l);
-    auto& pl = plans[li];
-    pl.has_eng = (li == stage_eng_li);
+    auto& pl = plans[static_cast<size_t>(li)];
+    pl.eng_idx = -1;
+    for (int ei = 0; ei < Config::kNumEngramLayers; ++ei) {
+      if (li == stage_eng_li[ei]) {
+        pl.eng_idx = ei;
+        break;
+      }
+    }
+    pl.has_eng = (pl.eng_idx >= 0);
     pl.has_mh = (l >= 37 && l <= 39 && stp[0]->d_main_hiddens != nullptr);
 
     kern::TreeCompR2Meta r2m{};
@@ -17244,7 +17356,7 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
     pl.topk_k = (ratio > 0) ? (pl.is_idx_src ? std::min(Config::kIndexTopK, pl.comp_len) : cur_topk_k) : 0;
     pl.has_comp = (ratio > 0 && pl.comp_len > 0 && pl.topk_k > 0 && pl.kv_slot >= 0);
     const int total_topk = pl.has_comp ? (win_cols + pl.topk_k) : win_cols;
-    pl.attn_sk = ds41_graph_attn_splitk(seqlen, kLocalHeads, pl.has_comp, total_topk);
+    pl.attn_sk = ds41_stage_graph_attn_splitk(stp[0]->dev, seqlen, kLocalHeads, pl.has_comp, total_topk);
     if (pl.attn_sk > max_attn_sk) max_attn_sk = pl.attn_sk;
 
     Ds41BackboneGraphEligibilityInput gin{};
@@ -17521,7 +17633,7 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
         const kern::BackboneLayerGraphArgs* d_ga = &st.d_stage_graph_args[li];
 
         if (pl.has_eng) {
-          dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in, ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
+          dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in[pl.eng_idx], ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
                                 seqlen, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm, allow_cb_sm, g_sm_cb);
           kern::launch_engram_gate_add_sm70(st.d_h4, st.d_eng_kv, ly.eng_q_w, ly.eng_k_w,
                                             nullptr, seqlen, Config::kDim, Config::kRmsNormEps,
@@ -17893,13 +18005,19 @@ bool Ds41StagePipeline::try_run_stage_tpep_graph(std::vector<std::unique_ptr<Sta
       ce = cudaEventRecord(st.stage_graph_args_ev[aslot], st.stream);
       if (ce == cudaSuccess) st.stage_graph_args_in_use[aslot] = true;
     }
-    if (ce == cudaSuccess && eng_buf != nullptr) {
-      ce = cudaMemcpyAsync(st.d_eng_in, eng_buf, eng_bytes, cudaMemcpyHostToDevice, st.stream);
-    }
     const cudaError_t lce = cudaGetLastError();
     if (ce == cudaSuccess) ce = lce;
     prep_ce[r] = ce;
   });
+  for (int ei = 0; ei < Config::kNumEngramLayers; ++ei) {
+    if (eng_buf[ei] == nullptr) continue;
+    cudaError_t eng_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
+    ds41_upload_engram_to_tp_ranks(stp, TP_N, ei, eng_buf[ei], eng_bytes,
+                                   (TP_N == 4) ? true : pre_p2p_direct_, eng_ce);
+    for (int r = 0; r < TP_N; ++r) {
+      if (prep_ce[r] == cudaSuccess) prep_ce[r] = eng_ce[r];
+    }
+  }
   {
     int prep_codes[4] = {static_cast<int>(prep_ce[0]), static_cast<int>(prep_ce[1]),
                          static_cast<int>(prep_ce[2]), static_cast<int>(prep_ce[3])};
@@ -18053,7 +18171,7 @@ bool Ds41StagePipeline::try_run_stage_tp1_graph(StageGpu& st, int seqlen, int st
     bool has_mh = false;
     kern::BackboneLayerGraphArgs bga{};
   };
-  Tp1Plan plans[StageGpu::kMaxStageGraphLayers];
+  std::vector<Tp1Plan> plans(static_cast<size_t>(n_layers));
   int cur_kv_slot = *active_kv_slot;
   int cur_comp_len = *active_comp_len;
   int cur_topk_k = *active_topk_k;
@@ -18099,7 +18217,7 @@ bool Ds41StagePipeline::try_run_stage_tp1_graph(StageGpu& st, int seqlen, int st
     pl.topk_k = (ratio > 0) ? (pl.is_idx_src ? std::min(Config::kIndexTopK, pl.comp_len) : cur_topk_k) : 0;
     pl.has_comp = (ratio > 0 && pl.comp_len > 0 && pl.topk_k > 0 && pl.kv_slot >= 0);
     const int total_topk = pl.has_comp ? (win_cols + pl.topk_k) : win_cols;
-    pl.attn_sk = ds41_graph_attn_splitk(seqlen, Config::kNumHeads, pl.has_comp, total_topk);
+    pl.attn_sk = ds41_stage_graph_attn_splitk(st.dev, seqlen, Config::kNumHeads, pl.has_comp, total_topk);
     if (pl.attn_sk > max_attn_sk) max_attn_sk = pl.attn_sk;
 
     pl.bga.start_pos = start_pos;
@@ -21630,13 +21748,18 @@ bool Ds41StagePipeline::run_pp_super_mb_layer(
       for (int attempt = 0; attempt < 2; ++attempt) {
         clear_r_ce();
         for (int r = 0; r < 4; ++r) sm_cb_fail[r] = false;
+        if (attempt == 0) {
+          cudaError_t eng_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
+          ds41_upload_engram_to_tp_ranks(stp, TP_N, eng_i, eng_buf, eng_bytes,
+                                         (TP_N == 4) ? true : pre_p2p_direct_, eng_ce);
+          for (int r = 0; r < TP_N; ++r) rec_ce(r, eng_ce[r]);
+        }
         run_r([&](int r) {
           auto& st = *stp[r];
           auto& ly = st.layers[static_cast<size_t>(layer_idx)];
           cudaStream_t sm = st.stream;
-          if (attempt == 0) rec_ce(r, cudaMemcpyAsync(st.d_eng_in, eng_buf, eng_bytes, cudaMemcpyHostToDevice, sm));
           if (r_ce[r] == cudaSuccess) {
-            dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in, ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
+            dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in[eng_i], ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
                                   mc, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm, allow_cb_sm,
                                   (TP_N == 4 && allow_cb_sm) ? &sm_cb_fail[r] : nullptr);
           }
@@ -24983,15 +25106,18 @@ bool Ds41StagePipeline::run_super_chunk_prefill(
           for (int attempt = 0; attempt < 2; ++attempt) {
             clear_sc_rank_ce();
             for (int r = 0; r < 4; ++r) sc_sm_cb_fail[r] = false;
+            if (attempt == 0) {
+              cudaError_t eng_ce[4] = {cudaSuccess, cudaSuccess, cudaSuccess, cudaSuccess};
+              ds41_upload_engram_to_tp_ranks(stp, tp_n, eng_i, eng_buf, eng_bytes,
+                                             (tp_n == 4) ? true : pre_p2p_direct_, eng_ce);
+              for (int r = 0; r < tp_n; ++r) rec_sc_ce(r, eng_ce[r]);
+            }
             run_r([&](int r) {
               auto& st = *stp[r];
               auto& ly = st.layers[static_cast<size_t>(li)];
               cudaStream_t sm = st.stream;
-              if (attempt == 0) {
-                rec_sc_ce(r, cudaMemcpyAsync(st.d_eng_in, eng_buf, eng_bytes, cudaMemcpyHostToDevice, sm));
-              }
               if (sc_rank_ce[r] == cudaSuccess) {
-                dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in, ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
+                dispatch_linear_quant(ly.eng_wkv_q8p, st.d_eng_in[eng_i], ly.eng_wkv_w, ly.eng_wkv_s, st.d_eng_kv,
                                       mc, 5 * Config::kDim, EngramHostRuntime::kOutDim, sm, sc_allow_cb_sm,
                                       (tp_n == 4 && sc_allow_cb_sm) ? &sc_sm_cb_fail[r] : nullptr);
               }

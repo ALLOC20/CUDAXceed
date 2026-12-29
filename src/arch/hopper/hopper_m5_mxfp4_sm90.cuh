@@ -117,10 +117,13 @@ __global__ void __launch_bounds__(128) k_hopper_m5_quant_act_e4m3(
     int K,
     float clamp_c,
     const int* CX_PDL_RESTRICT d_counts,
-    HopperE4m3Act128* __restrict__ dst_q) {
+    HopperE4m3Act128* __restrict__ dst_q,
+    int ng_max = 0,
+    const int* CX_PDL_RESTRICT starts = nullptr,
+    const int* CX_PDL_RESTRICT exp_ff_opt = nullptr) {
   pdl_wait();
   const int n_rows = d_counts ? min(n_rows_max, d_counts[1]) : n_rows_max;
-  const int nb = K >> 7;
+  const int nb = (K + 127) >> 7;
   const int total_blks = n_rows * nb;
   const int wid = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   if (wid >= total_blks) {
@@ -131,24 +134,64 @@ __global__ void __launch_bounds__(128) k_hopper_m5_quant_act_e4m3(
   const int r = wid / nb;
   const int b = wid - r * nb;
 
-  const float* xp = src_f32 + static_cast<int64_t>(r) * src_stride + (b << 7) + (lane << 2);
-  float4 fv;
-  if ((src_stride & 3) == 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
-                 : "=f"(fv.x), "=f"(fv.y), "=f"(fv.z), "=f"(fv.w)
-                 : "l"(xp));
-#else
-    fv = __ldg(reinterpret_cast<const float4*>(xp));
-#endif
-  } else {
-    fv = make_float4(xp[0], xp[1], xp[2], xp[3]);
+  // Ragged expert clamp: binary-search starts[0..ng] to get this cell's exact eff_k so
+  // uninitialized/stale tail columns [eff_k .. K) NEVER leak into warp amax or E4M3 payload!
+  int row_k = K;
+  if (exp_ff_opt != nullptr && starts != nullptr) {
+    const int ng = d_counts ? min(ng_max, d_counts[0]) : ng_max;
+    if (ng <= 0 || r >= starts[ng]) {
+      row_k = 0;
+    } else {
+      int lo = 0;
+      int hi = ng;
+      while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (starts[mid] <= r) lo = mid;
+        else hi = mid;
+      }
+      row_k = min(K, exp_ff_opt[lo]);
+    }
   }
-  if constexpr (FUSE_RELU2) {
-    fv.x = hop_m5_clamped_relu2(fv.x, clamp_c);
-    fv.y = hop_m5_clamped_relu2(fv.y, clamp_c);
-    fv.z = hop_m5_clamped_relu2(fv.z, clamp_c);
-    fv.w = hop_m5_clamped_relu2(fv.w, clamp_c);
+  if ((b << 7) >= row_k) {
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int col = (b << 7) + (lane << 2);
+  const float* xp = src_f32 + static_cast<int64_t>(r) * src_stride + col;
+  float4 fv;
+  if (col + 4 <= row_k) {
+    if ((src_stride & 3) == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+      asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+                   : "=f"(fv.x), "=f"(fv.y), "=f"(fv.z), "=f"(fv.w)
+                   : "l"(xp));
+#else
+      fv = __ldg(reinterpret_cast<const float4*>(xp));
+#endif
+    } else {
+      fv = make_float4(xp[0], xp[1], xp[2], xp[3]);
+    }
+    if constexpr (FUSE_RELU2) {
+      fv.x = hop_m5_clamped_relu2(fv.x, clamp_c);
+      fv.y = hop_m5_clamped_relu2(fv.y, clamp_c);
+      fv.z = hop_m5_clamped_relu2(fv.z, clamp_c);
+      fv.w = hop_m5_clamped_relu2(fv.w, clamp_c);
+    }
+  } else {
+    fv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (col < row_k) {
+      fv.x = xp[0];
+      if (col + 1 < row_k) fv.y = xp[1];
+      if (col + 2 < row_k) fv.z = xp[2];
+      if (col + 3 < row_k) fv.w = xp[3];
+      if constexpr (FUSE_RELU2) {
+        fv.x = hop_m5_clamped_relu2(fv.x, clamp_c);
+        if (col + 1 < row_k) fv.y = hop_m5_clamped_relu2(fv.y, clamp_c);
+        if (col + 2 < row_k) fv.z = hop_m5_clamped_relu2(fv.z, clamp_c);
+        if (col + 3 < row_k) fv.w = hop_m5_clamped_relu2(fv.w, clamp_c);
+      }
+    }
   }
   float amax = fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)), fmaxf(fabsf(fv.z), fabsf(fv.w)));
 #pragma unroll
@@ -177,7 +220,10 @@ __global__ void __launch_bounds__(128) k_hopper_m5_quant_act_q8(
     int K,
     float clamp_c,
     const int* CX_PDL_RESTRICT d_counts,
-    HopperQ8Act32* __restrict__ dst_q8) {
+    HopperQ8Act32* __restrict__ dst_q8,
+    int ng_max = 0,
+    const int* CX_PDL_RESTRICT starts = nullptr,
+    const int* CX_PDL_RESTRICT exp_ff_opt = nullptr) {
   pdl_wait();
   const int n_rows = d_counts ? min(n_rows_max, d_counts[1]) : n_rows_max;
   const int nb = K >> 5;
@@ -190,9 +236,32 @@ __global__ void __launch_bounds__(128) k_hopper_m5_quant_act_q8(
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int r = wid / nb;
   const int b = wid - r * nb;
-  float v = src_f32[static_cast<int64_t>(r) * src_stride + (b << 5) + lane];
+
+  int row_k = K;
+  if (exp_ff_opt != nullptr && starts != nullptr) {
+    const int ng = d_counts ? min(ng_max, d_counts[0]) : ng_max;
+    if (ng <= 0 || r >= starts[ng]) {
+      row_k = 0;
+    } else {
+      int lo = 0;
+      int hi = ng;
+      while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (starts[mid] <= r) lo = mid;
+        else hi = mid;
+      }
+      row_k = min(K, exp_ff_opt[lo]);
+    }
+  }
+  if ((b << 5) >= row_k) {
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int col = (b << 5) + lane;
+  float v = (col < row_k) ? src_f32[static_cast<int64_t>(r) * src_stride + col] : 0.0f;
   if constexpr (FUSE_RELU2) {
-    v = hop_m5_clamped_relu2(v, clamp_c);
+    if (col < row_k) v = hop_m5_clamped_relu2(v, clamp_c);
   }
   float mx = fabsf(v);
 #pragma unroll
@@ -220,10 +289,11 @@ __device__ __forceinline__ void hop_m5_unpack_mxfp4_row128_sw128(
     int g_row,
     int kt,
     int nkt,
+    int valid_sbs,
     int sm_r,
     uint8_t* smem_b_tile,
     float* smem_sfb_row) {
-  if (g_row >= eff_m) {
+  if (g_row >= eff_m || valid_sbs <= 0) {
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
     for (int c16 = 0; c16 < 8; ++c16) {
@@ -237,11 +307,11 @@ __device__ __forceinline__ void hop_m5_unpack_mxfp4_row128_sw128(
 
   const uint8_t* blk_base = wbase + static_cast<size_t>(g_row) * row_stride_bytes +
                             static_cast<size_t>(kt << 2) * kHopperMxfp4BlockBytes;
-  // Pass 1: Read 4 UE8M0 exponents -> e_max (4 bytes, zero register buffering!)
-  const uint8_t eu0 = __ldg(blk_base + 0);
-  const uint8_t eu1 = __ldg(blk_base + 17);
-  const uint8_t eu2 = __ldg(blk_base + 34);
-  const uint8_t eu3 = __ldg(blk_base + 51);
+  // Pass 1: Read up to 4 UE8M0 exponents -> e_max (4 bytes, zero register buffering, OOB-safe on ragged half-tiles!)
+  const uint8_t eu0 = (0 < valid_sbs) ? __ldg(blk_base + 0) : 0xFFu;
+  const uint8_t eu1 = (1 < valid_sbs) ? __ldg(blk_base + 17) : 0xFFu;
+  const uint8_t eu2 = (2 < valid_sbs) ? __ldg(blk_base + 34) : 0xFFu;
+  const uint8_t eu3 = (3 < valid_sbs) ? __ldg(blk_base + 51) : 0xFFu;
   const int e0 = (eu0 == 0xFFu) ? -1 : static_cast<int>(eu0);
   const int e1 = (eu1 == 0xFFu) ? -1 : static_cast<int>(eu1);
   const int e2 = (eu2 == 0xFFu) ? -1 : static_cast<int>(eu2);
@@ -254,6 +324,15 @@ __device__ __forceinline__ void hop_m5_unpack_mxfp4_row128_sw128(
   // Pass 2: Stream one 17-byte MXFP4 block at a time (peak 7 live regs -> STRICT 0 B local stack spills!)
   const bool tail_safe = (kt + 1 < nkt) || (g_row + 1 < eff_m);
   auto emit_sb = [&](int sb, int e_sb) {
+    const uint32_t col_off = static_cast<uint32_t>(sb << 5);
+    if (sb >= valid_sbs) {
+      const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(
+          smem_b_tile + gmma_sw128_2d_byte_offset(static_cast<uint32_t>(sm_r), col_off)) = z4;
+      *reinterpret_cast<uint4*>(
+          smem_b_tile + gmma_sw128_2d_byte_offset(static_cast<uint32_t>(sm_r), col_off + 16u)) = z4;
+      return;
+    }
     uint32_t lut_lo = 0u, lut_hi = 0u;
     if (e_max >= 0 && e_sb >= 0) {
       hopper_mxfp4_shifted_e4m3_lut(e_max - e_sb, lut_lo, lut_hi);
@@ -268,7 +347,7 @@ __device__ __forceinline__ void hop_m5_unpack_mxfp4_row128_sw128(
       w1 = hop_ld_cs_u32(wp + 1);
       w2 = hop_ld_cs_u32(wp + 2);
       w3 = hop_ld_cs_u32(wp + 3);
-    } else if (tail_safe || sb < 3) {
+    } else if (tail_safe || (sb + 1 < valid_sbs)) {
       const uint32_t* wp = reinterpret_cast<const uint32_t*>(qaddr & ~uintptr_t(3));
       const uint32_t u0 = hop_ld_cs_u32(wp + 0);
       const uint32_t u1 = hop_ld_cs_u32(wp + 1);
@@ -296,7 +375,6 @@ __device__ __forceinline__ void hop_m5_unpack_mxfp4_row128_sw128(
     hi16.z = hop_e2m1x4_lut_to_e4m3x4(hop_pack_4_hi_nibbles(w2), lut_lo, lut_hi);
     hi16.w = hop_e2m1x4_lut_to_e4m3x4(hop_pack_4_hi_nibbles(w3), lut_lo, lut_hi);
 
-    const uint32_t col_off = static_cast<uint32_t>(sb << 5);
     *reinterpret_cast<uint4*>(
         smem_b_tile + gmma_sw128_2d_byte_offset(static_cast<uint32_t>(sm_r), col_off)) = lo16;
     *reinterpret_cast<uint4*>(
@@ -364,7 +442,23 @@ __global__ void __launch_bounds__(128, 3) k_hopper_m5_moe_mxfp4_wgmma_sm90(
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
     const int eff_k = IS_DOWN ? (exp_ff_opt ? exp_ff_opt[g] : K_max) : K_max;
     const int eff_m = IS_DOWN ? M_max : (exp_ff_opt ? exp_ff_opt[g] : M_max);
-    if (eff_k <= 0 || (eff_k & 127) != 0 || row_begin >= eff_m) continue;
+    if (eff_k <= 0) {
+      if constexpr (IS_DOWN && !ATOMIC_OUT) {
+        const int e0 = starts[g];
+        const int e1 = starts[g + 1];
+        for (int eb = e0 + static_cast<int>(blockIdx.z) * kBM; eb < e1; eb += static_cast<int>(gridDim.z) * kBM) {
+          const int cnt = min(kBM, e1 - eb);
+          const int c = row_begin + tid;
+          if (c < M_max) {
+            for (int r = 0; r < cnt; ++r) {
+              out_f32[static_cast<int64_t>(eb + r) * out_stride + c] = 0.0f;
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if ((IS_DOWN ? ((eff_k & 31) != 0) : ((eff_k & 127) != 0)) || row_begin >= eff_m) continue;
     const uint64_t waddr = ptrs[g];
     if (waddr == 0ull) continue;
 
@@ -373,8 +467,9 @@ __global__ void __launch_bounds__(128, 3) k_hopper_m5_moe_mxfp4_wgmma_sm90(
     if (e0 >= e1) continue;
 
     const uint8_t* wbase = reinterpret_cast<const uint8_t*>(waddr);
-    const size_t rb = static_cast<size_t>(eff_k >> 5) * kHopperMxfp4BlockBytes;
-    const int nkt = eff_k >> 7;
+    const int nb32 = eff_k >> 5;
+    const size_t rb = static_cast<size_t>(nb32) * kHopperMxfp4BlockBytes;
+    const int nkt = (eff_k + 127) >> 7;
 
     for (int eb = e0 + static_cast<int>(blockIdx.z) * kBM; eb < e1; eb += static_cast<int>(gridDim.z) * kBM) {
       const int cnt = min(kBM, e1 - eb);
@@ -404,9 +499,10 @@ __global__ void __launch_bounds__(128, 3) k_hopper_m5_moe_mxfp4_wgmma_sm90(
           if (st_half == 0) sm.sfa[buf][st_r] = 0.0f;
         }
 
-        // 2) 128-row MXFP4 -> 128B-swizzled E4M3 unpack (1 thread per row, zero shuffles, streaming cs loads!)
+        // 2) 128-row MXFP4 -> 128B-swizzled E4M3 unpack (1 thread per row, zero shuffles, ragged half-tile zeroing!)
+        const int valid_sbs = min(4, nb32 - (kt << 2));
         hop_m5_unpack_mxfp4_row128_sw128(
-            wbase, rb, eff_m, row_begin + tid, kt, nkt, tid, sm.B[buf], sm.sfb[buf]);
+            wbase, rb, eff_m, row_begin + tid, kt, nkt, valid_sbs, tid, sm.B[buf], sm.sfb[buf]);
       };
 
       float acc[64];
@@ -536,6 +632,7 @@ __device__ __forceinline__ void hop_m5_unpack_mxfp4_sb32_sw128(
     int g_row,
     int kt,
     int nkt,
+    int valid_sbs,
     int sm_r,
     int sb,
     uint8_t* smem_b_tile,
@@ -543,11 +640,12 @@ __device__ __forceinline__ void hop_m5_unpack_mxfp4_sb32_sw128(
   (void)nkt;
   const uint32_t col_off = static_cast<uint32_t>(sb << 5);
   const bool row_valid = (g_row < eff_m);
+  const bool sb_valid = row_valid && (sb < valid_sbs);
   const uint8_t* blk_base = row_valid
                                 ? (wbase + static_cast<size_t>(g_row) * row_stride_bytes +
                                    static_cast<size_t>(kt << 2) * kHopperMxfp4BlockBytes)
                                 : nullptr;
-  const bool aligned4 = row_valid && ((reinterpret_cast<uintptr_t>(blk_base) & 3u) == 0u);
+  const bool aligned4 = row_valid && (valid_sbs == 4) && ((reinterpret_cast<uintptr_t>(blk_base) & 3u) == 0u);
 
   uint32_t u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
   if (aligned4) {
@@ -577,7 +675,7 @@ __device__ __forceinline__ void hop_m5_unpack_mxfp4_sb32_sw128(
     w1 = hop_shf_r_clamp(u1, u2, sh_c);
     w2 = hop_shf_r_clamp(u2, u3, sh_c);
     w3 = hop_shf_r_clamp(u3, u4, sh_c);
-  } else if (row_valid) {
+  } else if (sb_valid) {
     const uint8_t* qp = blk_base + sb * 17;
     eu = __ldg(qp);
     w0 = hop_ld_u32_unaligned(qp + 1);
@@ -586,22 +684,22 @@ __device__ __forceinline__ void hop_m5_unpack_mxfp4_sb32_sw128(
     w3 = hop_ld_u32_unaligned(qp + 13);
   }
 
-  const int e_sb = (row_valid && eu != 0xFFu) ? static_cast<int>(eu) : -1;
+  const int e_sb = (sb_valid && eu != 0xFFu) ? static_cast<int>(eu) : -1;
   int e_max = max(e_sb, __shfl_xor_sync(0xFFFFFFFFu, e_sb, 1));
   e_max = max(e_max, __shfl_xor_sync(0xFFFFFFFFu, e_max, 2));
-  if (!row_valid) {
+  if (sb == 0) {
+    smem_sfb_row[sm_r] = (row_valid && e_max >= 0)
+                             ? (hopper_ue8m0_to_f32(static_cast<uint8_t>(e_max)) *
+                                (1.0f / kHopperFp4WgtScaleNorm))
+                             : 0.0f;
+  }
+  if (!sb_valid) {
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
     *reinterpret_cast<uint4*>(
         smem_b_tile + gmma_sw128_2d_byte_offset(static_cast<uint32_t>(sm_r), col_off)) = z4;
     *reinterpret_cast<uint4*>(
         smem_b_tile + gmma_sw128_2d_byte_offset(static_cast<uint32_t>(sm_r), col_off + 16u)) = z4;
-    if (sb == 0) smem_sfb_row[sm_r] = 0.0f;
     return;
-  }
-  if (sb == 0) {
-    smem_sfb_row[sm_r] = (e_max >= 0) ? (hopper_ue8m0_to_f32(static_cast<uint8_t>(e_max)) *
-                                         (1.0f / kHopperFp4WgtScaleNorm))
-                                      : 0.0f;
   }
 
   uint32_t lut_lo = 0u, lut_hi = 0u;
@@ -693,7 +791,23 @@ __global__ void __launch_bounds__(256, 2) k_hopper_m5_moe_mxfp4_wgmma_2wg_sm90(
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
     const int eff_k = IS_DOWN ? (exp_ff_opt ? exp_ff_opt[g] : K_max) : K_max;
     const int eff_m = IS_DOWN ? M_max : (exp_ff_opt ? exp_ff_opt[g] : M_max);
-    if (eff_k <= 0 || (eff_k & 127) != 0 || row_begin >= eff_m) continue;
+    if (eff_k <= 0) {
+      if constexpr (IS_DOWN && !ATOMIC_OUT) {
+        const int e0 = starts[g];
+        const int e1 = starts[g + 1];
+        for (int eb = e0 + static_cast<int>(blockIdx.z) * kBM; eb < e1; eb += static_cast<int>(gridDim.z) * kBM) {
+          const int cnt = min(kBM, e1 - eb);
+          const int c = row_begin + (tid & 63);
+          if (c < M_max) {
+            for (int r = (tid >> 6); r < cnt; r += 4) {
+              out_f32[static_cast<int64_t>(eb + r) * out_stride + c] = 0.0f;
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if ((IS_DOWN ? ((eff_k & 31) != 0) : ((eff_k & 127) != 0)) || row_begin >= eff_m) continue;
     const uint64_t waddr = ptrs[g];
     if (waddr == 0ull) continue;
 
@@ -702,8 +816,9 @@ __global__ void __launch_bounds__(256, 2) k_hopper_m5_moe_mxfp4_wgmma_2wg_sm90(
     if (e0 >= e1) continue;
 
     const uint8_t* wbase = reinterpret_cast<const uint8_t*>(waddr);
-    const size_t rb = static_cast<size_t>(eff_k >> 5) * kHopperMxfp4BlockBytes;
-    const int nkt = eff_k >> 7;
+    const int nb32 = eff_k >> 5;
+    const size_t rb = static_cast<size_t>(nb32) * kHopperMxfp4BlockBytes;
+    const int nkt = (eff_k + 127) >> 7;
 
     for (int eb = e0 + static_cast<int>(blockIdx.z) * kBM; eb < e1; eb += static_cast<int>(gridDim.z) * kBM) {
       const int cnt = min(kBM, e1 - eb);
@@ -746,9 +861,10 @@ __global__ void __launch_bounds__(256, 2) k_hopper_m5_moe_mxfp4_wgmma_2wg_sm90(
           }
         }
 
-        // 2) 4-thread/row coalesced MXFP4 -> 128B-swizzled E4M3 unpack
+        // 2) 4-thread/row coalesced MXFP4 -> 128B-swizzled E4M3 unpack (with ragged half-tile zeroing!)
+        const int valid_sbs = min(4, nb32 - (kt << 2));
         hop_m5_unpack_mxfp4_sb32_sw128(
-            wbase, rb, eff_m, row_begin + b_r, kt, nkt, b_r, b_sb, sm.B[buf], sm.sfb[buf]);
+            wbase, rb, eff_m, row_begin + b_r, kt, nkt, valid_sbs, b_r, b_sb, sm.B[buf], sm.sfb[buf]);
       };
 
       float acc[32];
@@ -901,10 +1017,11 @@ __global__ void __launch_bounds__(256) k_hopper_m5_moe_mxfp4_lowm_up_sm90(
     const uint64_t* CX_PDL_RESTRICT ptrs, const int* CX_PDL_RESTRICT starts,
     const int* CX_PDL_RESTRICT cell_row, const HopperQ8Act32* CX_PDL_RESTRICT x_q8,
     float* __restrict__ out, int out_stride, int ng_max, int K, int M,
-    const int* CX_PDL_RESTRICT d_counts) {
+    const int* CX_PDL_RESTRICT d_counts,
+    const int* CX_PDL_RESTRICT exp_ff_opt = nullptr) {
   constexpr int kBatchC = 8;
-  constexpr int kMaxSmemX = 256;    // 256 * 36 B = 9,216 B (covers 8 tokens x K<=1024)
-  constexpr int kMaxTileU32 = 3268; // 32 rows x 24 blks x 17 B = 13,056 B + pad = 13,072 B
+  constexpr int kMaxSmemX = 384;    // 384 * 36 B = 13,824 B (covers 8 tokens x D_lat=1536, nb=48!)
+  constexpr int kMaxTileU32 = 6532; // 32 rows x 48 blks x 17 B = 26,112 B + 16 B pad = 26,128 B (total SMEM 39.0 KiB < 48 KiB!)
   __shared__ HopperQ8Act32 sm_x[kMaxSmemX];
   __shared__ alignas(16) uint32_t sm_w[kMaxTileU32];
 
@@ -919,19 +1036,20 @@ __global__ void __launch_bounds__(256) k_hopper_m5_moe_mxfp4_lowm_up_sm90(
   }
   const int c0 = starts[g];
   const int c1 = starts[g + 1];
+  const int eff_m = exp_ff_opt ? exp_ff_opt[g] : M;
   const int o0 = static_cast<int>(blockIdx.x) * 32;
-  if (c0 >= c1 || o0 >= M) {
+  const uint8_t* wbase = reinterpret_cast<const uint8_t*>(ptrs[g]);
+  if (c0 >= c1 || eff_m <= 0 || o0 >= eff_m || !wbase) {
     pdl_launch_dependents();
     return;
   }
 
   const int nb = K >> 5;
   const int row_bytes = nb * 17;
-  const int rows_cta = min(32, M - o0);
-  const uint8_t* wbase = reinterpret_cast<const uint8_t*>(ptrs[g]);
+  const int rows_cta = min(32, eff_m - o0);
   const uint8_t* tile_ptr = wbase + static_cast<int64_t>(o0) * row_bytes;
   const int tile_bytes = rows_cta * row_bytes;
-  const bool use_smem_w = (nb <= 24) && ((reinterpret_cast<uintptr_t>(tile_ptr) & 15u) == 0u) &&
+  const bool use_smem_w = (nb <= 48) && ((reinterpret_cast<uintptr_t>(tile_ptr) & 15u) == 0u) &&
                           ((tile_bytes & 15u) == 0u) && (tile_bytes <= (kMaxTileU32 - 4) * 4);
 
   // Load ALL `rows_cta` MXFP4 weight rows ONCE into SMEM via 128-bit coalesced `ld.global.cs.v4.u32`!
@@ -966,7 +1084,7 @@ __global__ void __launch_bounds__(256) k_hopper_m5_moe_mxfp4_lowm_up_sm90(
     if (nc == 1) {
       const int ar0 = use_smem_x ? 0 : cell_row[ec];
       float acc0 = 0.0f;
-      if (o < M) {
+      if (o < eff_m) {
         const uint8_t* wrow = wbase + static_cast<int64_t>(o) * row_bytes;
         for (int b = lane8; b < nb; b += 8) {
           float dw;
@@ -1000,14 +1118,14 @@ __global__ void __launch_bounds__(256) k_hopper_m5_moe_mxfp4_lowm_up_sm90(
       acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 4);
       acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
       acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
-      if (lane8 == 0 && o < M) {
+      if (lane8 == 0 && o < eff_m) {
         out[static_cast<int64_t>(ec) * out_stride + o] = acc0;
       }
     } else {
       float acc[kBatchC];
 #pragma unroll
       for (int c = 0; c < kBatchC; ++c) acc[c] = 0.0f;
-      if (o < M) {
+      if (o < eff_m) {
         const uint8_t* wrow = wbase + static_cast<int64_t>(o) * row_bytes;
         for (int b = lane8; b < nb; b += 8) {
           float dw;
@@ -1050,7 +1168,7 @@ __global__ void __launch_bounds__(256) k_hopper_m5_moe_mxfp4_lowm_up_sm90(
           acc[c] += __shfl_xor_sync(0xFFFFFFFFu, acc[c], 4);
           acc[c] += __shfl_xor_sync(0xFFFFFFFFu, acc[c], 2);
           acc[c] += __shfl_xor_sync(0xFFFFFFFFu, acc[c], 1);
-          if (lane8 == 0 && o < M) {
+          if (lane8 == 0 && o < eff_m) {
             out[static_cast<int64_t>(ec + c) * out_stride + o] = acc[c];
           }
         }
@@ -1065,8 +1183,9 @@ template <bool ATOMIC_OUT>
 __global__ void __launch_bounds__(256) k_hopper_m5_moe_mxfp4_lowm_down_sm90(
     const uint64_t* CX_PDL_RESTRICT ptrs, const int* CX_PDL_RESTRICT starts,
     const int* CX_PDL_RESTRICT cell_row, const float* CX_PDL_RESTRICT cell_w,
-    const HopperQ8Act32* CX_PDL_RESTRICT x_q8, float* __restrict__ out,
-    int ng_max, int K, int M, const int* CX_PDL_RESTRICT d_counts) {
+    const HopperQ8Act32* CX_PDL_RESTRICT x_q8, int x_stride_k, float* __restrict__ out,
+    int ng_max, int K, int M, const int* CX_PDL_RESTRICT d_counts,
+    const int* CX_PDL_RESTRICT exp_ff_opt = nullptr) {
   constexpr int kBatchC = 8;
   constexpr int kMaxSmemX = 512;  // 512 * 36 B = 18,432 B (covers 4 tokens x K=4096)
   __shared__ HopperQ8Act32 sm_x[kMaxSmemX];
@@ -1091,20 +1210,48 @@ __global__ void __launch_bounds__(256) k_hopper_m5_moe_mxfp4_lowm_down_sm90(
     return;
   }
 
-  const int nb = K >> 5;
+  const int eff_k = exp_ff_opt ? exp_ff_opt[g] : K;
+  if (eff_k <= 0) {
+    if constexpr (!ATOMIC_OUT) {
+      if (lane == 0 && o < M) {
+        for (int ec = c0; ec < c1; ++ec) {
+          out[static_cast<int64_t>(ec) * M + o] = 0.0f;
+        }
+      }
+    }
+    pdl_launch_dependents();
+    return;
+  }
+  const uint8_t* wbase = reinterpret_cast<const uint8_t*>(ptrs[g]);
+  if (!wbase || (eff_k & 31) != 0) {
+    pdl_launch_dependents();
+    return;
+  }
+
+  const int nb = eff_k >> 5;
+  const int x_stride_nb = (x_stride_k > 0 ? x_stride_k : K) >> 5;
   const int64_t row_bytes = static_cast<int64_t>(nb) * 17;
-  const uint8_t* wrow = (o < M) ? (reinterpret_cast<const uint8_t*>(ptrs[g]) + static_cast<int64_t>(o) * row_bytes)
-                                : nullptr;
+  const uint8_t* wrow = (o < M) ? (wbase + static_cast<int64_t>(o) * row_bytes) : nullptr;
 
   for (int ec = c0; ec < c1; ec += kBatchC) {
     const int nc = min(kBatchC, c1 - ec);
     const int x_blks = nc * nb;
     const bool use_smem_x = (x_blks <= kMaxSmemX);
     if (use_smem_x) {
-      const int n_u32 = x_blks * 9;
-      const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(x_q8 + static_cast<int64_t>(ec) * nb);
-      uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(sm_x);
-      for (int i = tid; i < n_u32; i += 256) dst_u32[i] = src_u32[i];
+      if (x_stride_nb == nb) {
+        const int n_u32 = x_blks * 9;
+        const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(x_q8 + static_cast<int64_t>(ec) * x_stride_nb);
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(sm_x);
+        for (int i = tid; i < n_u32; i += 256) dst_u32[i] = src_u32[i];
+      } else {
+        const int row_u32 = nb * 9;
+        for (int c = 0; c < nc; ++c) {
+          const uint32_t* src_u32 =
+              reinterpret_cast<const uint32_t*>(x_q8 + static_cast<int64_t>(ec + c) * x_stride_nb);
+          uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(sm_x + c * nb);
+          for (int i = tid; i < row_u32; i += 256) dst_u32[i] = src_u32[i];
+        }
+      }
       __syncthreads();
     }
 
@@ -1145,7 +1292,8 @@ __global__ void __launch_bounds__(256) k_hopper_m5_moe_mxfp4_lowm_down_sm90(
               qw[3] = static_cast<int32_t>(vx::quant::nvfp::e2m1_nibbles4_to_i8x4(w3 & 0x0F0F0F0Fu));
               qw[7] = static_cast<int32_t>(vx::quant::nvfp::e2m1_nibbles4_to_i8x4((w3 >> 4) & 0x0F0F0F0Fu));
             }
-            const HopperQ8Act32* ax = use_smem_x ? (sm_x + b) : (x_q8 + static_cast<int64_t>(ec) * nb + b);
+            const HopperQ8Act32* ax =
+                use_smem_x ? (sm_x + b) : (x_q8 + static_cast<int64_t>(ec) * x_stride_nb + b);
             const float dx = ax->d;
             int32_t isum = 0;
 #pragma unroll
@@ -1204,7 +1352,8 @@ __global__ void __launch_bounds__(256) k_hopper_m5_moe_mxfp4_lowm_down_sm90(
 #pragma unroll
             for (int c = 0; c < kBatchC; ++c) {
               if (c < nc) {
-                const HopperQ8Act32* ax = use_smem_x ? (sm_x + c * nb + b) : (x_q8 + static_cast<int64_t>(ec + c) * nb + b);
+                const HopperQ8Act32* ax =
+                    use_smem_x ? (sm_x + c * nb + b) : (x_q8 + static_cast<int64_t>(ec + c) * x_stride_nb + b);
                 const float dx = ax->d;
                 int32_t isum = 0;
 #pragma unroll
@@ -1294,19 +1443,20 @@ inline bool hopper_launch_m5_moe_mxfp4_up_2wg(
 
   const bool pdl = hopper_pdl_enabled(dev);
   const int lowm_max_avg = hopper_m5_moe_lowm_max_avg();
-  if (!skip_quant && exp_ff_opt == nullptr && lowm_max_avg > 0 &&
+  if (!skip_quant && lowm_max_avg > 0 &&
       n_cells_hint > 0 && n_cells_hint <= ng_max * lowm_max_avg) {
     auto* x_q8 = static_cast<HopperQ8Act32*>(act_q_scratch);
     const int nb_q8 = K >> 5;
     const int total_q8 = R_hint * nb_q8;
     (void)launch_kernel_pdl(k_hopper_m5_quant_act_q8<false>,
                             dim3(static_cast<unsigned>((total_q8 + 3) >> 2)), dim3(128u), 0u, stream, pdl,
-                            x_f32, K, R_hint, K, 0.0f, static_cast<const int*>(nullptr), x_q8);
+                            x_f32, K, R_hint, K, 0.0f, static_cast<const int*>(nullptr), x_q8,
+                            0, static_cast<const int*>(nullptr), static_cast<const int*>(nullptr));
     const dim3 lowm_grid(static_cast<unsigned>((M + 31) >> 5), static_cast<unsigned>(ng_max));
     return launch_kernel_pdl(k_hopper_m5_moe_mxfp4_lowm_up_sm90<0>,
                              lowm_grid, dim3(256u), 0u, stream, pdl,
                              ptr_up, starts, cell_row, x_q8, h_out, h_stride > 0 ? h_stride : M,
-                             ng_max, K, M, d_counts) == cudaSuccess;
+                             ng_max, K, M, d_counts, exp_ff_opt) == cudaSuccess;
   }
 
   constexpr size_t kSmem = sizeof(M5Mx2WgSmem);
@@ -1322,7 +1472,8 @@ inline bool hopper_launch_m5_moe_mxfp4_up_2wg(
     const int total_blks = R_hint * nb_k;
     (void)launch_kernel_pdl(k_hopper_m5_quant_act_e4m3<false>,
                             dim3(static_cast<unsigned>((total_blks + 3) >> 2)), dim3(128u), 0u, stream, pdl,
-                            x_f32, K, R_hint, K, 0.0f, static_cast<const int*>(nullptr), act_q);
+                            x_f32, K, R_hint, K, 0.0f, static_cast<const int*>(nullptr), act_q,
+                            0, static_cast<const int*>(nullptr), static_cast<const int*>(nullptr));
   }
 
   const int avg_cells = (n_cells_hint > 0) ? ((n_cells_hint + ng_max - 1) / ng_max) : 64;
@@ -1344,11 +1495,10 @@ inline bool hopper_launch_m5_moe_mxfp4_down_2wg(
     cudaStream_t stream, const int* d_counts, int R_hint, int n_cells_hint,
     bool fuse_relu2, float clamp_c) {
   if (!hopper_m5_moe_2wg_env_enabled()) return false;
-  if (ng_max <= 0 || K <= 0 || M <= 0 || (K & 127) != 0 ||
+  if (ng_max <= 0 || K <= 0 || M <= 0 || (K & 63) != 0 ||
       !ptr_down || !starts || !cell_row || !h_f32 || !act_q_scratch || !z_out) {
     return false;
   }
-  if (exp_ff_opt != nullptr) return false;
   if (R_hint <= 0 || R_hint < 32 || n_cells_hint <= 0) return false;
   const int dev = vx::gpu::current_device_ordinal();
   const auto info = vx::gpu::query_device_exec_info(dev);
@@ -1364,21 +1514,25 @@ inline bool hopper_launch_m5_moe_mxfp4_down_2wg(
     if (fuse_relu2) {
       (void)launch_kernel_pdl(k_hopper_m5_quant_act_q8<true>,
                               dim3(static_cast<unsigned>((total_q8 + 3) >> 2)), dim3(128u), 0u, stream, pdl,
-                              h_f32, act_ld, n_cells_hint, K, clamp_c, d_counts, h_q8);
+                              h_f32, act_ld, n_cells_hint, K, clamp_c, d_counts, h_q8,
+                              ng_max, starts, exp_ff_opt);
     } else {
       (void)launch_kernel_pdl(k_hopper_m5_quant_act_q8<false>,
                               dim3(static_cast<unsigned>((total_q8 + 3) >> 2)), dim3(128u), 0u, stream, pdl,
-                              h_f32, act_ld, n_cells_hint, K, 0.0f, d_counts, h_q8);
+                              h_f32, act_ld, n_cells_hint, K, 0.0f, d_counts, h_q8,
+                              ng_max, starts, exp_ff_opt);
     }
     const dim3 lowm_grid(static_cast<unsigned>((M + 7) >> 3), static_cast<unsigned>(ng_max));
     if (atomic_out) {
       return launch_kernel_pdl(k_hopper_m5_moe_mxfp4_lowm_down_sm90<true>,
                                lowm_grid, dim3(256u), 0u, stream, pdl,
-                               ptr_down, starts, cell_row, cell_w, h_q8, z_out, ng_max, K, M, d_counts) == cudaSuccess;
+                               ptr_down, starts, cell_row, cell_w, h_q8, K, z_out, ng_max, K, M, d_counts,
+                               exp_ff_opt) == cudaSuccess;
     }
     return launch_kernel_pdl(k_hopper_m5_moe_mxfp4_lowm_down_sm90<false>,
                              lowm_grid, dim3(256u), 0u, stream, pdl,
-                             ptr_down, starts, cell_row, cell_w, h_q8, z_out, ng_max, K, M, d_counts) == cudaSuccess;
+                             ptr_down, starts, cell_row, cell_w, h_q8, K, z_out, ng_max, K, M, d_counts,
+                             exp_ff_opt) == cudaSuccess;
   }
 
   constexpr size_t kSmem = sizeof(M5Mx2WgSmem);
@@ -1396,17 +1550,19 @@ inline bool hopper_launch_m5_moe_mxfp4_down_2wg(
   }
 
   auto* act_q = static_cast<HopperE4m3Act128*>(act_q_scratch);
-  const int nb_k = K >> 7;
+  const int nb_k = (K + 127) >> 7;
   const int act_ld = h_stride > 0 ? h_stride : K;
   const int total_blks = n_cells_hint * nb_k;
   if (fuse_relu2) {
     (void)launch_kernel_pdl(k_hopper_m5_quant_act_e4m3<true>,
                             dim3(static_cast<unsigned>((total_blks + 3) >> 2)), dim3(128u), 0u, stream, pdl,
-                            h_f32, act_ld, n_cells_hint, K, clamp_c, d_counts, act_q);
+                            h_f32, act_ld, n_cells_hint, K, clamp_c, d_counts, act_q,
+                            ng_max, starts, exp_ff_opt);
   } else {
     (void)launch_kernel_pdl(k_hopper_m5_quant_act_e4m3<false>,
                             dim3(static_cast<unsigned>((total_blks + 3) >> 2)), dim3(128u), 0u, stream, pdl,
-                            h_f32, act_ld, n_cells_hint, K, 0.0f, d_counts, act_q);
+                            h_f32, act_ld, n_cells_hint, K, 0.0f, d_counts, act_q,
+                            ng_max, starts, exp_ff_opt);
   }
 
   const int avg_cells = (n_cells_hint + ng_max - 1) / ng_max;

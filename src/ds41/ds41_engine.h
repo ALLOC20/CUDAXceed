@@ -1234,7 +1234,11 @@ class Ds41StagePipeline {
     __half* d_sh_g = nullptr;
     __half* d_sh_u = nullptr;
     __half* d_sh_m = nullptr;
-    __half* d_eng_in = nullptr;
+    __half* d_eng_in[Config::kNumEngramLayers] = {};
+    cudaEvent_t eng_bcast_ev[Config::kNumEngramLayers] = {};
+    cudaEvent_t eng_bcast_done_ev[Config::kNumEngramLayers] = {};
+    bool eng_bcast_done_pending[Config::kNumEngramLayers] = {};
+    bool strict_lossless_registered = false;
     __half* d_eng_kv = nullptr;
     __half* d_idx_q = nullptr;
     __half* d_comp_lat = nullptr;
@@ -1400,8 +1404,8 @@ class Ds41StagePipeline {
     std::vector<Tp1LayerGraphEntry> tp1_pre_moe_graphs;
     std::vector<Tp1LayerGraphEntry> tp1_moe_post_graphs;
 
-    // Wave 6C Lever 4: Multi-layer Stage-level CUDA Graphs (1 graph for L0..7, 1 for L8..23, 1 for L24..27/L28..31).
-    static constexpr int kMaxStageGraphLayers = 24;
+    // Wave 6C Lever 4 + Hopper Track D: Multi-layer Stage-level CUDA Graphs (up to 48 layers -> 1 single 40L graph on 4x H100!).
+    static constexpr int kMaxStageGraphLayers = 48;
     static constexpr int kStageGraphArgsRing = 8;
     kern::BackboneLayerGraphArgs* d_stage_graph_args = nullptr;      // [kMaxStageGraphLayers] contiguous on device
     kern::BackboneLayerGraphArgs* h_stage_graph_args_ring = nullptr; // [kStageGraphArgsRing * kMaxStageGraphLayers] pinned

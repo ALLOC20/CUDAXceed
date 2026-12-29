@@ -276,7 +276,15 @@ struct Ll8Peers8 {
   uint2* ptr[8] = {};
 };
 
+constexpr size_t kM5Ll8WrapBarBytes = 256ULL;  // trailing [arrive[8], cleared[8], wrap_gen] barrier block
+
 void launch_m5_bump_epoch(uint32_t* d_epoch, cudaStream_t s);
+
+// Increments *d_ll8_epoch by 1 (CUDA-Graph-safe) and on every 255-epoch LL16 ep8 wrap boundary
+// (255->256, 510->511, ..., 0x00FFFFFF->1) runs a 2-phase all-rank barrier + full LL16 upper-ring
+// zeroing pass before publishing the wrapped epoch.
+void launch_m5_bump_ll8_epoch(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
+                              uint32_t* d_epoch, size_t ll8_stride, cudaStream_t s);
 
 void launch_m5_ll8_allreduce(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                              const uint32_t* d_epoch, int sync_id, size_t ll8_stride,

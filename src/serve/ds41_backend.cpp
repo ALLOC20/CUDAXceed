@@ -774,6 +774,14 @@ class Ds41Backend final : public Backend {
     }
     if (const char* eab = std::getenv("VXDS_DSPARK_ADAPT_B")) {
       dspark_adapt_b_ = std::clamp(std::atoi(eab), 0, ds41::Config::kMaxDsparkBlock);
+    } else {
+      const int dev0 = pcfg.gpu_ids.empty() ? 0 : pcfg.gpu_ids[0];
+      cudaDeviceProp p0 {};
+      if (cudaGetDeviceProperties(&p0, dev0) == cudaSuccess &&
+          p0.major == 9 && p0.minor == 0) {
+        // Hopper sm_90 (132 SMs, WGMMA/TC): no Volta M=8->M=9 HMMA.884 2x tile cliff; allow B_adapt=9 (M=10).
+        dspark_adapt_b_ = 9;
+      }
     }
     if (const char* emd = std::getenv("VXDS_DSPARK_MIN_DRAFT")) {
       dspark_min_draft_ = std::clamp(std::atoi(emd), 0, ds41::Config::kMaxDsparkBlock);

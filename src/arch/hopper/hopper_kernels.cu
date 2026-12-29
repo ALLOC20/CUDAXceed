@@ -2033,12 +2033,10 @@ bool hopper_launch_m5_moe_mxfp4_down(
     const int* exp_ff_opt, const float* h_f32, void* act_q_scratch, int h_stride, float* z_out,
     cudaStream_t stream, const int* d_counts, int R_hint, int n_cells_hint,
     bool fuse_relu2, float clamp_c) {
-  if (ng_max <= 0 || K <= 0 || M <= 0 || (K & 127) != 0 ||
+  if (ng_max <= 0 || K <= 0 || M <= 0 || (K & 63) != 0 ||
       !ptr_down || !starts || !cell_row || !h_f32 || !act_q_scratch || !z_out) {
     return false;
   }
-  // Fail closed for ragged experts: per-expert widths may be 64-aligned rather than 128-aligned.
-  if (exp_ff_opt != nullptr) return false;
   if (R_hint <= 0 || R_hint < 32 || n_cells_hint <= 0) return false;
   const int dev = vx::gpu::current_device_ordinal();
   const auto& env = cached_hopper_env_config();
@@ -2065,15 +2063,15 @@ bool hopper_launch_m5_moe_mxfp4_down(
   }
 
   auto* act_q = static_cast<HopperE4m3Act128*>(act_q_scratch);
-  const int nb_k = K >> 7;
+  const int nb_k = (K + 127) >> 7;
   const int act_ld = h_stride > 0 ? h_stride : K;
   const int total_blks = n_cells_hint * nb_k;
   if (fuse_relu2) {
     k_hopper_m5_quant_act_e4m3<true><<<(total_blks + 3) >> 2, 128u, 0u, stream>>>(
-        h_f32, act_ld, n_cells_hint, K, clamp_c, d_counts, act_q);
+        h_f32, act_ld, n_cells_hint, K, clamp_c, d_counts, act_q, ng_max, starts, exp_ff_opt);
   } else {
     k_hopper_m5_quant_act_e4m3<false><<<(total_blks + 3) >> 2, 128u, 0u, stream>>>(
-        h_f32, act_ld, n_cells_hint, K, 0.0f, d_counts, act_q);
+        h_f32, act_ld, n_cells_hint, K, 0.0f, d_counts, act_q, ng_max, starts, exp_ff_opt);
   }
 
   const int avg_cells = (n_cells_hint + ng_max - 1) / ng_max;
@@ -3045,6 +3043,190 @@ int run_hopper_sm90_kcheck(int device) {
     if (!ok) ++failures;
     std::printf(" [%s] Hopper sm_90a M5 Grouped MXFP4 MoE QGMMA (kBN=128 E4M3 Up+FusedReLU2-Down): relL2_up=%.2e relL2_dn_tanh=%.2e relL2_dn_unclamped=%.2e\n",
                 ok ? "PASS" : "FAIL", rel_u, rel_d, rel_d_uc);
+  }
+
+  // Test 13: Flash-422B Pruned Ragged MXFP4 MoE (D_lat=1536, exp_ff={7168,4096,1792,64,0}, Low-M R=32 + 2WG/1WG WGMMA R=128)
+  {
+    constexpr int ng = 5;
+    constexpr int D_lat = 1536;
+    constexpr int max_ff = 7168;
+    const int h_exp_ff[ng] = {7168, 4096, 1792, 64, 0};
+    const float clamp_c = 16.0f;
+
+    auto pack_mxfp4_mat = [](int rows, int cols, uint32_t seed, std::vector<float>& ref_f32) {
+      const int nb32 = cols >> 5;
+      const size_t rb = static_cast<size_t>(nb32) * kHopperMxfp4BlockBytes;
+      std::vector<uint8_t> raw(static_cast<size_t>(rows) * rb, 0u);
+      ref_f32.assign(static_cast<size_t>(rows) * cols, 0.0f);
+      std::mt19937 lrng(seed);
+      std::normal_distribution<float> lnd(0.0f, 0.25f);
+      std::vector<float> tmp(cols);
+      for (int r = 0; r < rows; ++r) {
+        for (int k = 0; k < cols; ++k) tmp[k] = lnd(lrng);
+        vx::quant::nvfp::quantize_row_mxfp4(tmp.data(), cols, raw.data() + static_cast<size_t>(r) * rb);
+        for (int b = 0; b < nb32; ++b) {
+          vx::quant::nvfp::dequant_block_mxfp4(
+              raw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * kHopperMxfp4BlockBytes,
+              ref_f32.data() + static_cast<size_t>(r) * cols + b * 32);
+        }
+      }
+      return raw;
+    };
+
+    auto cpu_clamped_relu2 = [](double x, double c) -> double {
+      if (x <= 0.0) return 0.0;
+      if (c > 0.0) {
+        const double y = c * std::tanh(x / c);
+        return y * y;
+      }
+      return x * x;
+    };
+
+    std::vector<uint8_t*> dev_wup(ng, nullptr), dev_wdn(ng, nullptr);
+    std::vector<uint64_t> h_pup(ng, 0ull), h_pdn(ng, 0ull);
+    std::vector<std::vector<float>> ref_wup(ng), ref_wdn(ng);
+    for (int g = 0; g < ng; ++g) {
+      if (h_exp_ff[g] <= 0) continue;
+      auto raw_u = pack_mxfp4_mat(h_exp_ff[g], D_lat, 4221u + g * 31u, ref_wup[g]);
+      auto raw_d = pack_mxfp4_mat(D_lat, h_exp_ff[g], 5223u + g * 43u, ref_wdn[g]);
+      (void)cudaMalloc(&dev_wup[g], raw_u.size());
+      (void)cudaMalloc(&dev_wdn[g], raw_d.size());
+      (void)cudaMemcpy(dev_wup[g], raw_u.data(), raw_u.size(), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dev_wdn[g], raw_d.data(), raw_d.size(), cudaMemcpyHostToDevice);
+      h_pup[g] = reinterpret_cast<uint64_t>(dev_wup[g]);
+      h_pdn[g] = reinterpret_cast<uint64_t>(dev_wdn[g]);
+    }
+
+    uint64_t *d_pup = nullptr, *d_pdn = nullptr;
+    int* d_eff = nullptr;
+    (void)cudaMalloc(&d_pup, ng * sizeof(uint64_t));
+    (void)cudaMalloc(&d_pdn, ng * sizeof(uint64_t));
+    (void)cudaMalloc(&d_eff, ng * sizeof(int));
+    (void)cudaMemcpy(d_pup, h_pup.data(), ng * sizeof(uint64_t), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_pdn, h_pdn.data(), ng * sizeof(uint64_t), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_eff, h_exp_ff, ng * sizeof(int), cudaMemcpyHostToDevice);
+
+    double worst_up_lowm = 1.0, worst_dn_lowm = 1.0;
+    double worst_up_2wg = 1.0, worst_dn_2wg = 1.0, worst_dn_1wg = 1.0;
+    bool all_finite = true;
+
+    // Case A: Low-M (`R=32`, `n_cells=15 <= ng * 4`, hits `lowm_{up,down}_sm90` with `nb=48` SMEM)
+    // Case B: Prefill WGMMA (`R=128`, `n_cells=128 > ng * 4`, hits `wgmma_2wg_sm90` AND `wgmma_sm90`!)
+    for (int mode = 0; mode < 2; ++mode) {
+      const int R = (mode == 0) ? 32 : 128;
+      const std::vector<int> h_starts = (mode == 0) ? std::vector<int>{0, 3, 6, 9, 12, 15}
+                                                    : std::vector<int>{0, 26, 52, 78, 104, 128};
+      const int n_cells = h_starts.back();
+      std::vector<int> h_cell_row(n_cells);
+      std::vector<float> h_cell_w(n_cells);
+      for (int i = 0; i < n_cells; ++i) {
+        h_cell_row[i] = (i * 5 + 3) % R;
+        h_cell_w[i] = 0.2f + 0.07f * static_cast<float>(i % 5);
+      }
+      std::vector<float> h_x(static_cast<size_t>(R) * D_lat);
+      for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.013f) * 0.8f;
+
+      // Exact FP64 CPU reference for ragged Up + Down (pruned eff_ff == 0 contributes exactly 0).
+      std::vector<double> ref_h(static_cast<size_t>(n_cells) * max_ff, 0.0);
+      std::vector<double> ref_z(static_cast<size_t>(R) * D_lat, 0.0);
+      for (int g = 0; g < ng; ++g) {
+        const int ff = h_exp_ff[g];
+        if (ff <= 0) continue;
+        for (int c = h_starts[g]; c < h_starts[g + 1]; ++c) {
+          const int sr = h_cell_row[c];
+          for (int m = 0; m < ff; ++m) {
+            double acc = 0.0;
+            const float* wp = ref_wup[g].data() + static_cast<size_t>(m) * D_lat;
+            const float* xp = h_x.data() + static_cast<size_t>(sr) * D_lat;
+            for (int k = 0; k < D_lat; ++k) acc += static_cast<double>(xp[k]) * static_cast<double>(wp[k]);
+            ref_h[static_cast<size_t>(c) * max_ff + m] = acc;
+          }
+          for (int m = 0; m < D_lat; ++m) {
+            double acc = 0.0;
+            const float* wp = ref_wdn[g].data() + static_cast<size_t>(m) * ff;
+            for (int k = 0; k < ff; ++k) {
+              acc += cpu_clamped_relu2(ref_h[static_cast<size_t>(c) * max_ff + k], static_cast<double>(clamp_c)) *
+                     static_cast<double>(wp[k]);
+            }
+            ref_z[static_cast<size_t>(sr) * D_lat + m] += acc * static_cast<double>(h_cell_w[c]);
+          }
+        }
+      }
+
+      int *d_st = nullptr, *d_cr = nullptr;
+      float *d_cw = nullptr, *d_x = nullptr, *d_h = nullptr, *d_z = nullptr;
+      void *d_zq = nullptr, *d_hq = nullptr;
+      (void)cudaMalloc(&d_st, h_starts.size() * sizeof(int));
+      (void)cudaMalloc(&d_cr, h_cell_row.size() * sizeof(int));
+      (void)cudaMalloc(&d_cw, h_cell_w.size() * sizeof(float));
+      (void)cudaMalloc(&d_x, h_x.size() * sizeof(float));
+      (void)cudaMalloc(&d_h, static_cast<size_t>(n_cells) * max_ff * sizeof(float));
+      (void)cudaMalloc(&d_z, static_cast<size_t>(R) * D_lat * sizeof(float));
+      (void)cudaMalloc(&d_zq, static_cast<size_t>(R) * (D_lat >> 7) * sizeof(HopperE4m3Act128));
+      (void)cudaMalloc(&d_hq, static_cast<size_t>(n_cells) * ((max_ff + 127) >> 7) * sizeof(HopperE4m3Act128));
+      (void)cudaMemcpy(d_st, h_starts.data(), h_starts.size() * sizeof(int), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_cr, h_cell_row.data(), h_cell_row.size() * sizeof(int), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_cw, h_cell_w.data(), h_cell_w.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+      // Poison ENTIRE d_h with NaN so any OOB read past per-expert eff_k (including 64-aligned eff_k=64 & eff_k=0) fails!
+      std::vector<float> h_nan(static_cast<size_t>(n_cells) * max_ff, std::nanf(""));
+      (void)cudaMemcpy(d_h, h_nan.data(), h_nan.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemset(d_z, 0, static_cast<size_t>(R) * D_lat * sizeof(float));
+
+      if (hopper_launch_m5_moe_mxfp4_up_2wg(ng, D_lat, max_ff, d_pup, d_st, d_cr, d_eff, d_x, d_zq, d_h, max_ff, nullptr, nullptr, R, n_cells) &&
+          hopper_launch_m5_moe_mxfp4_down_2wg(ng, max_ff, D_lat, true, d_pdn, d_st, d_cr, d_cw, d_eff, d_h, d_hq, max_ff, d_z, nullptr, nullptr, R, n_cells, true, clamp_c) &&
+          cudaDeviceSynchronize() == cudaSuccess) {
+        std::vector<float> got_h(static_cast<size_t>(n_cells) * max_ff, 0.0f);
+        std::vector<float> got_z(static_cast<size_t>(R) * D_lat, 0.0f);
+        (void)cudaMemcpy(got_h.data(), d_h, got_h.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(got_z.data(), d_z, got_z.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+        double eu2 = 0.0, ru2 = 0.0;
+        for (int g = 0; g < ng; ++g) {
+          const int ff = h_exp_ff[g];
+          for (int c = h_starts[g]; c < h_starts[g + 1]; ++c) {
+            for (int m = 0; m < ff; ++m) {
+              const float v = got_h[static_cast<size_t>(c) * max_ff + m];
+              if (!std::isfinite(v)) all_finite = false;
+              const double d = static_cast<double>(v) - ref_h[static_cast<size_t>(c) * max_ff + m];
+              eu2 += d * d;
+              ru2 += ref_h[static_cast<size_t>(c) * max_ff + m] * ref_h[static_cast<size_t>(c) * max_ff + m];
+            }
+          }
+        }
+        const double ru = (ru2 > 0.0) ? std::sqrt(eu2 / ru2) : std::sqrt(eu2);
+        for (float v : got_z) if (!std::isfinite(v)) all_finite = false;
+        const double rd = eval_rel_l2(ref_z, got_z);
+        if (mode == 0) { worst_up_lowm = ru; worst_dn_lowm = rd; }
+        else { worst_up_2wg = ru; worst_dn_2wg = rd; }
+
+        // On R=128 also verify 1-WG WGMMA Down (`hopper_launch_m5_moe_mxfp4_down`) on the same NaN-tailed d_h!
+        if (mode == 1) {
+          (void)cudaMemset(d_z, 0, static_cast<size_t>(R) * D_lat * sizeof(float));
+          if (hopper_launch_m5_moe_mxfp4_down(ng, max_ff, D_lat, true, d_pdn, d_st, d_cr, d_cw, d_eff, d_h, d_hq, max_ff, d_z, nullptr, nullptr, R, n_cells, true, clamp_c) &&
+              cudaDeviceSynchronize() == cudaSuccess) {
+            (void)cudaMemcpy(got_z.data(), d_z, got_z.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (float v : got_z) if (!std::isfinite(v)) all_finite = false;
+            worst_dn_1wg = eval_rel_l2(ref_z, got_z);
+          }
+        }
+      }
+
+      (void)cudaFree(d_st); (void)cudaFree(d_cr); (void)cudaFree(d_cw); (void)cudaFree(d_x);
+      (void)cudaFree(d_h); (void)cudaFree(d_z); (void)cudaFree(d_zq); (void)cudaFree(d_hq);
+    }
+
+    for (int g = 0; g < ng; ++g) {
+      if (dev_wup[g]) (void)cudaFree(dev_wup[g]);
+      if (dev_wdn[g]) (void)cudaFree(dev_wdn[g]);
+    }
+    (void)cudaFree(d_pup); (void)cudaFree(d_pdn); (void)cudaFree(d_eff);
+    const bool ok = all_finite && (worst_up_lowm < 3.5e-2) && (worst_dn_lowm < 7.5e-2) &&
+                    (worst_up_2wg < 3.5e-2) && (worst_dn_2wg < 7.5e-2) && (worst_dn_1wg < 7.5e-2);
+    if (!ok) ++failures;
+    std::printf(" [%s] Hopper sm_90a Test 13 Flash-422B Ragged MXFP4 MoE (D_lat=1536 ff={7168,4096,1792,64,0}, NaN-tail): lowm_up=%.2e lowm_dn=%.2e 2wg_up=%.2e 2wg_dn=%.2e 1wg_dn=%.2e\n",
+                ok ? "PASS" : "FAIL", worst_up_lowm, worst_dn_lowm, worst_up_2wg, worst_dn_2wg, worst_dn_1wg);
   }
 
   // Test 14: Hopper sm_90a Dense Prefill FA3 D=128 RS WGMMA (KV_INT8 GQA=4 SWA+softcap+paged & KV_F16 causal)

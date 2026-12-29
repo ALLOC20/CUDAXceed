@@ -100,7 +100,8 @@ void launch_mhc_mean(const __half* h4, __half* out, int M, int D, cudaStream_t s
 // C[M, N] = A[M, K] @ W_fp8[N, K]^T with block-32x32 UE8M0 scales S[N/32, K/32]
 void launch_linear_fp8_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
                             __half* C, int M, int N, int K, cudaStream_t stream,
-                            bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                            bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                            bool strict_lossless = false);
 
 // C[M, N] (FP32) = A[M, K] (FP16) @ W_f16[N, K]^T (used for lm_head, markov_head, etc.)
 void launch_linear_f16_to_f32_sm70(const __half* A, const __half* W, float* C,
@@ -109,7 +110,8 @@ void launch_linear_f16_to_f32_sm70(const __half* A, const __half* W, float* C,
 // C[M, N] (FP32) = A[M, K] (FP16) @ W_fp8[N, K]^T with block-32x32 UE8M0 scales (2x faster FP8 lm_head!)
 void launch_linear_fp8_to_f32_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
                                    float* C, int M, int N, int K, cudaStream_t stream,
-                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                                   bool strict_lossless = false);
 
 // Wave 8A: Fused shared-expert gate+up+SwiGLU in ONE Volta HMMA.884 kernel (reads A once, 0 intermediate HBM writes!)
 // Falls back to tmp_g/tmp_u + swiglu_clamp when M > 16 (prefill).
@@ -118,23 +120,27 @@ void launch_fused_gate_up_swiglu_fp8_sm70(const __half* A,
                                           const uint8_t* W_up, const uint8_t* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
                                           int M, int N, int K, float limit, cudaStream_t stream,
-                                          bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                                          bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                                          bool strict_lossless = false);
 
 // Volta sm_70 Q8P_BLK32 (Planar GGUF_Q8_0: int8 W[N, K] + FP16 S[N, K/32]) Zero-SMEM 0x6400 HMMA.884 / uint4 GEMV!
 void launch_linear_q8p_sm70(const __half* A, const int8_t* W_i8, const __half* S_f16,
                             __half* C, int M, int N, int K, cudaStream_t stream,
-                            bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                            bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                            bool strict_lossless = false);
 
 void launch_linear_q8p_to_f32_sm70(const __half* A, const int8_t* W_i8, const __half* S_f16,
                                    float* C, int M, int N, int K, cudaStream_t stream,
-                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                                   bool strict_lossless = false);
 
 void launch_fused_gate_up_swiglu_q8p_sm70(const __half* A,
                                           const int8_t* W_gate, const __half* S_gate,
                                           const int8_t* W_up, const __half* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
                                           int M, int N, int K, float limit, cudaStream_t stream,
-                                          bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                                          bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                                          bool strict_lossless = false);
 
 // On-the-fly V100 GPU quantizer: [N, K] FP16 -> FP8 E4M3 + block-32x32 UE8M0 scales (N%32==0, K%32==0)
 void launch_quantize_f16_to_fp8_blk32(const __half* src_f16, uint8_t* dst_fp8, uint8_t* dst_e8m0,
@@ -238,7 +244,8 @@ void launch_reduce_moe_slots_f32(const float* det_y_slots, float* y_accum,
 void launch_csa2_indexer_score(const __half* q_idx, const __half* k_cache, const float* weights,
                                const uint8_t* candidate_mask, float* scores_out,
                                int seqlen, int start_pos, int compress_len, int compress_ratio,
-                               int n_local_heads, int head_dim, cudaStream_t stream);
+                               int n_local_heads, int head_dim, cudaStream_t stream,
+                               bool strict_lossless = false);
 
 void launch_csa2_select_candidates(const float* scores, uint8_t* candidate_mask,
                                    int seqlen, int start_pos, int compress_len, int compress_ratio,
@@ -253,7 +260,8 @@ void launch_csa2_sparse_attn_sm70(const __half* q, const __half* window_kv, int 
                                   const __half* compress_kv, int comp_len,
                                   const float* attn_sink, const int32_t* topk_idxs,
                                   __half* out, int M, int H, int head_dim, int total_topk,
-                                  float softmax_scale, cudaStream_t stream);
+                                  float softmax_scale, cudaStream_t stream,
+                                  bool strict_lossless = false);
 
 // Compute the deterministic Split-K factor used by launch_csa2_sparse_attn_sm70 (used for graph bucket keys).
 int csa2_sparse_attn_splitk(int M, int H, int total_topk);
@@ -264,7 +272,8 @@ void launch_csa2_sparse_attn_sm70_dev(const __half* q, const __half* window_kv,
                                       const float* attn_sink, const int32_t* topk_idxs,
                                       __half* out, int M, int H, int head_dim,
                                       const int* d_total_topk, int fixed_sk,
-                                      float softmax_scale, cudaStream_t stream);
+                                      float softmax_scale, cudaStream_t stream,
+                                      bool strict_lossless = false);
 
 // ---- MoE Router & SwiGLU Experts (MXFP4_BLK32, NVFP3_BLK32, and VTQ_T2..T5 Pre-Swizzled Quadpair) ----
 void launch_moe_router_sm70(const __half* x, const float* w_gate,
@@ -353,6 +362,9 @@ uint64_t dev_vtq_scratch_generation(int dev);
 void ds41_coll_gate_active_begin(int dev);
 void ds41_coll_gate_active_end(int dev);
 bool ds41_coll_gate_is_active_on_dev(int dev);
+void ds41_strict_lossless_begin(int dev);
+void ds41_strict_lossless_end(int dev);
+bool ds41_strict_lossless_is_active(int dev = -1);
 bool preallocate_dev_q8_scratch_for_step(int dev, size_t need_x_blks, size_t need_mid_blks,
                                          size_t need_attn_rows, bool need_argmax,
                                          bool strict_attn_required);

@@ -80,7 +80,7 @@ static int pf_tpep_dev_cc_major(int dev) {
   return pf_tpep_dev_cc(dev) / 10;
 }
 
-static bool pf_hopper_hc_cublas_on(int dev) {
+[[maybe_unused]] static bool pf_hopper_hc_cublas_on(int dev) {
   if (pf_tpep_dev_cc(dev) != 90) return false;
   static const bool env_on = [] {
     const char* s = std::getenv("VX_HOPPER_PF_HC_CUBLAS");
