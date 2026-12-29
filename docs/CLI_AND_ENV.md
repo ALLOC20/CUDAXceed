@@ -356,7 +356,13 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
   - `VX_AUTO_VRAM_PLAN=0` (or `--mode reproducible`/`--mode lossless`/`--mode exact`) disables all dynamic budget rungs.
 - **Workspace Lending (`VX_WS_LEND_ASYNC`)**: Syncs only Wave 0 before Token 0 in non-repro mode to cut post-prefill TTFT.
 
-### 4.7 Architecture-Native & Model-Specific Controls (`Ampere`, `Ada`, `Hopper`, `Blackwell`, `Dense`, `mistral5`, `gemma4`)
+### 4.7 Architecture-Native & Model-Specific Controls (`Volta`, `Ampere`, `Ada`, `Hopper`, `Blackwell`, `Dense`, `mistral5`, `gemma4`)
+
+#### Volta `sm_70` Runtime Controls
+
+| Variable | Default | Description |
+|---|---|---|
+| **`VX_VOLTA_VTQ_HC3`** | `0` | Opt-in (`1`) Volta `sm_70` INT8-activation HC3 MoE routed-expert path on quadpair `VTQ_T2..T5` weights (`0` default keeps FP32 activations; OFF in `exact`, `lossless`, `reproducible`, `verify`, or batch-invariant runs). |
 
 #### Ampere `sm_80+` Core Kernels
 

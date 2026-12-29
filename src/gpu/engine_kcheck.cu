@@ -3169,6 +3169,132 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     }
     cudaFree(dqx), cudaFree(dqh), cudaFree(dqy), cudaFree(dqhdr);
   }
+#if defined(CX_ARCH_PACK_VOLTA)
+  // Volta sm_70 INT8-activation VTQ quadpair HC3 (launch_volta_vtq_qp: fused prep+quant, R<=2 sk4_r1, R>=3 qp HMMA/dp4a)
+  if (dense::tc2x::tx_is_sm70() && hc3::env_on()) {
+    int vtq_sms = 0;
+    VX_CK(cudaDeviceGetAttribute(&vtq_sms, cudaDevAttrMultiProcessorCount, device));
+    const int saved_hc3 = hc3::g_expert_hc3;
+    hc3::g_expert_hc3 = 1;
+    for (const auto& [qH, qff] : {std::pair<int, int>{2560, 640}, std::pair<int, int>{2048, 512}}) {
+      Dims qd{};
+      qd.H = qH, qd.ff = qff, qd.n_expert = 2, qd.n_used = 2;
+      constexpr int kMaxR = 4;
+      const int maxC = kMaxR * qd.n_used;
+      std::mt19937 qrng(0x56544843u + static_cast<uint32_t>(qH));
+      std::normal_distribution<float> qnd(0.0f, 0.5f);
+      std::vector<float> qx(static_cast<size_t>(kMaxR) * qH);
+      for (float& v : qx) v = qnd(qrng);
+      float* dqx = dev_copy(qx.data(), qx.size() * sizeof(float));
+      float *dqh = nullptr, *dqy_ref = nullptr, *dqy_hc3 = nullptr;
+      VX_CK(cudaMalloc(&dqh, static_cast<size_t>(maxC) * qff * sizeof(float)));
+      VX_CK(cudaMalloc(&dqy_ref, static_cast<size_t>(maxC) * qH * sizeof(float)));
+      VX_CK(cudaMalloc(&dqy_hc3, static_cast<size_t>(maxC) * qH * sizeof(float)));
+      std::vector<void*> sc_owned;
+      const hc3::Scratch sc = hc3::make_scratch(
+          [&](size_t n) {
+            void* p = nullptr;
+            VX_CK(cudaMalloc(&p, n + 256));
+            sc_owned.push_back(p);
+            return p;
+          },
+          kMaxR, qd);
+      const std::pair<int, int> fmt_pairs[] = {
+          {T_VTQ_T2, T_VTQ_T2},     {T_VTQ_T2P5, T_VTQ_T2P5}, {T_VTQ_T3, T_VTQ_T3}, {T_VTQ_T3P5, T_VTQ_T3P5},
+          {T_VTQ_T4, T_VTQ_T4},     {T_VTQ_T5, T_VTQ_T5},     {T_VTQ_T2, T_VTQ_T3},
+      };
+      for (const auto& [gu_t, dn_t] : fmt_pairs) {
+        const int64_t gu_rb = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(gu_t), qH));
+        const int64_t dn_rb = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(dn_t), qff));
+        const int64_t slab = gu_rb * qff;
+        const size_t blob = static_cast<size_t>(2 * slab + dn_rb * qH);
+        const size_t gu_bb = ggml_type_info(static_cast<uint32_t>(gu_t))->block_bytes;
+        const size_t dn_bb = ggml_type_info(static_cast<uint32_t>(dn_t))->block_bytes;
+        std::vector<uint8_t*> owned;
+        uint8_t *cn_dev[2] = {}, *qp_dev[2] = {};
+        for (int e = 0; e < 2; ++e) {
+          std::vector<uint8_t> cn(blob), qp(blob);
+          for (auto& v : cn) v = static_cast<uint8_t>(qrng() & 0xffu);
+          for (size_t off = 0; off < static_cast<size_t>(2 * slab); off += gu_bb) {
+            const uint16_t sc_h = static_cast<uint16_t>(0x2000u + ((off / gu_bb + static_cast<size_t>(e) * 37u) & 0x01ffu));
+            cn[off] = static_cast<uint8_t>(sc_h & 0xffu), cn[off + 1] = static_cast<uint8_t>(sc_h >> 8);
+          }
+          for (size_t off = static_cast<size_t>(2 * slab); off < blob; off += dn_bb) {
+            const uint16_t sc_h = static_cast<uint16_t>(0x2000u + (((off - static_cast<size_t>(2 * slab)) / dn_bb +
+                                                                    static_cast<size_t>(e) * 53u) & 0x01ffu));
+            cn[off] = static_cast<uint8_t>(sc_h & 0xffu), cn[off + 1] = static_cast<uint8_t>(sc_h >> 8);
+          }
+          quant::vtq::pack_vtq_matrix_qp(gu_t, cn.data(), gu_rb, qp.data(), qff, qH >> 7);
+          quant::vtq::pack_vtq_matrix_qp(gu_t, cn.data() + slab, gu_rb, qp.data() + slab, qff, qH >> 7);
+          quant::vtq::pack_vtq_matrix_qp(dn_t, cn.data() + 2 * slab, dn_rb, qp.data() + 2 * slab, qH, qff >> 7);
+          cn_dev[e] = dev_copy(cn.data(), blob);
+          qp_dev[e] = dev_copy(qp.data(), blob);
+          owned.push_back(cn_dev[e]);
+          owned.push_back(qp_dev[e]);
+        }
+        // R=1 (nc=1,1) & R=2 (nc=2,2) take cells {0,1,0,1}; R=4 routes 6 cells to exp 0 (nc=6 HMMA) and 2 to exp 1 (nc=2 dp4a).
+        const int route_r2[4] = {0, 1, 0, 1};
+        const int route_r4[8] = {0, 1, 0, 0, 0, 1, 0, 0};
+        auto rel_slice = [](const std::vector<float>& a, const std::vector<float>& ref, size_t n) {
+          double se = 0.0, sr = 0.0;
+          for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(a[i])) return std::numeric_limits<double>::infinity();
+            const double dv = static_cast<double>(a[i]) - ref[i];
+            se += dv * dv, sr += static_cast<double>(ref[i]) * ref[i];
+          }
+          return sr > 0.0 ? std::sqrt(se / sr) : std::numeric_limits<double>::infinity();
+        };
+        auto run_case = [&](int Rcur, const int* route, int sms_arg, std::vector<float>& y_ref,
+                            std::vector<float>& y_got) -> bool {
+          const int Ccur = Rcur * qd.n_used;
+          uint64_t hcp_cn[8] = {}, hcp_qp[8] = {};
+          for (int c = 0; c < Ccur; ++c) {
+            hcp_cn[c] = reinterpret_cast<uint64_t>(cn_dev[route[c]]);
+            hcp_qp[c] = reinterpret_cast<uint64_t>(qp_dev[route[c]]);
+          }
+          exec::WindowHeader wh{Rcur, 1, 1, 0};
+          exec::WindowHeader* dwh = dev_copy(&wh, sizeof(wh));
+          uint64_t* dcn = dev_copy(hcp_cn, static_cast<size_t>(Ccur) * sizeof(uint64_t));
+          uint64_t* dqp = dev_copy(hcp_qp, static_cast<size_t>(Ccur) * sizeof(uint64_t));
+          VX_CK(cudaMemset(dqh, 0, static_cast<size_t>(Ccur) * qff * sizeof(float)));
+          VX_CK(cudaMemset(dqy_ref, 0, static_cast<size_t>(Ccur) * qH * sizeof(float)));
+          VX_CK(cudaMemset(dqy_hc3, 0, static_cast<size_t>(Ccur) * qH * sizeof(float)));
+          dense::launch_expert_gate_up2(gu_t, dwh, dcn, slab, dqx, qd, dqh, Ccur, nullptr, nullptr, false);
+          dense::launch_expert_down2(dn_t, dwh, dcn, slab, dn_rb, dqh, qd, dqy_ref, Ccur, nullptr, false);
+          const bool ok = hc3::launch_volta_vtq_qp(gu_t, dn_t, dwh, dqp, slab, dqx, qd, dqy_hc3, Ccur, sc, nullptr, sms_arg);
+          VX_CK(cudaGetLastError());
+          y_ref.resize(static_cast<size_t>(Ccur) * qH);
+          y_got.resize(static_cast<size_t>(Ccur) * qH);
+          VX_CK(cudaMemcpy(y_ref.data(), dqy_ref, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          VX_CK(cudaMemcpy(y_got.data(), dqy_hc3, y_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          cudaFree(dwh), cudaFree(dcn), cudaFree(dqp);
+          return ok;
+        };
+        std::vector<float> ref1, got1, ref2, got2, ref4, got4, ref4_alt, got4_alt;
+        const bool ok1 = run_case(1, route_r2, vtq_sms, ref1, got1);
+        const bool ok2 = run_case(2, route_r2, vtq_sms, ref2, got2);
+        const bool ok4 = run_case(4, route_r4, vtq_sms, ref4, got4);
+        const bool ok4_alt = run_case(4, route_r4, 28, ref4_alt, got4_alt);
+        const double e_r1 = rel_slice(got1, ref1, ref1.size());
+        const double e_r2 = rel_slice(got2, ref2, ref2.size());
+        const double e_r4 = rel_slice(got4, ref4, ref4.size());
+        // Cells 0..2 share identical (row, expert) assignments between R=2 (sk4_r1 dp4a) and R=4 (qp HMMA + dp4a).
+        const double e_sk4_qp = rel_slice(got2, got4, static_cast<size_t>(3) * qH);
+        size_t sm_diffs = 0;
+        for (size_t i = 0; i < got4.size(); ++i) sm_diffs += std::memcmp(&got4[i], &got4_alt[i], 4) != 0;
+        ck.line(ok1 && ok2 && ok4 && ok4_alt && e_r1 < 2.5e-2 && e_r2 < 2.5e-2 && e_r4 < 2.5e-2 &&
+                    e_sk4_qp < 1e-4 && sm_diffs == 0,
+                std::format("vtq-qp-hc3 {:8}->{:8} {}x{} vs canonical FP32 rel-L2 R=1 {:.2e}, R=2(sk4) {:.2e}, R=4(qp) {:.2e}, sk4-vs-qp {:.2e}, sm-diffs {}",
+                            ggml_type_name(static_cast<uint32_t>(gu_t)), ggml_type_name(static_cast<uint32_t>(dn_t)),
+                            qH, qff, e_r1, e_r2, e_r4, e_sk4_qp, sm_diffs));
+        for (uint8_t* p : owned) cudaFree(p);
+      }
+      for (void* p : sc_owned) cudaFree(p);
+      cudaFree(dqx), cudaFree(dqh), cudaFree(dqy_ref), cudaFree(dqy_hc3);
+    }
+    hc3::g_expert_hc3 = saved_hc3;
+  }
+#endif
   // Ampere sm_80+ native zero-shuffle S4 Prefill T64/Dynamic-NB parity check (GGML + FITQ, sk2 ntok=12 & shared ntok=53)
   {
     const int M = 192, K = 512, Nmax = 53;

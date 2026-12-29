@@ -406,6 +406,20 @@
     // NL3/NL4 gate / up (types 51-54): hc3's gulop_g3/g4 only, on the hc3_expert grade (default mode; see launch_experts)
     const bool nl3 = kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu));
     const int rb = std::min(R, kGemvRows);
+#if defined(CX_ARCH_PACK_VOLTA)
+    // QP changes weight layout only. HC3 additionally quantizes activations, so require opt-in.
+    if (kern::hc3::volta_vtq_hc3_allowed(E->cfg.card, E->cfg.sel) &&
+        w.fitq_sp_gu && w.fitq_sp_dn && !cells && !skip_prep &&
+        !w.exp_tp && de.ff <= D.ff && hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, rb) &&
+        kern::hc3::launch_volta_vtq_qp(static_cast<int>(w.t_gu), static_cast<int>(w.t_down),
+                                      d_hdr, cp, w.slab_gu, mixed, de, dbuf, C, hc3_sc[0], st,
+                                      E->cfg.card.sm_count)) {
+      E->hc3_active = true;
+      E->record_lossy("hc3-int8");
+      ck();
+      return;
+    }
+#endif
     if (hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, rb) &&
         (nl3 || E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), rb)->impl == "dense2") &&
         kern::hc3::serves(static_cast<int>(w.t_gu), de, C, layer)) {
