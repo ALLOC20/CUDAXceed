@@ -32,6 +32,20 @@ void hopper_ds41_preload_kernels(int dev);
 // `VX_HOPPER_PACK != 0`. Uses per-device telemetry (zero global single-GPU mutable static caches).
 bool hopper_ds41_is_sm90(int dev = -1, cudaStream_t stream = nullptr);
 
+// True iff Hopper sm_90a 2-WG INT8 WGMMA MoE path is enabled (`cc == 90 && VX_HOPPER_PACK != 0 && VX_HOPPER_DS41_WGMMA != 0`).
+bool hopper_ds41_wgmma_moe_active(int dev = -1, cudaStream_t stream = nullptr);
+
+// True iff user explicitly forced custom WGMMA linear over cuBLAS for M >= 64 (`VX_HOPPER_DS41_LINEAR_WGMMA=2`).
+bool hopper_ds41_force_linear_wgmma();
+
+// Single-pass Hopper Tensor Core TF32 (`mma.m16n8k8`, 495 TFLOPS) mHC mix projection + exact FP32 inv_rms.
+// Replaces scalar FP32 `k_mhc_mix_proj_tiled_f16_1pass` for M >= 64 on Hopper (`cc == 90`).
+// Writes `scratch_f32[m * 25 + 0..23]` and `scratch_f32[m * 25 + 24]` (exact `inv_rms` when `out_used_splitk == false`,
+// or raw `sum_sq` when `out_used_splitk == true` matching `k_mhc_sinkhorn_only(..., is_splitk)`).
+bool hopper_ds41_try_mhc_mix_proj(const __half* x, const float* hc_fn, float* scratch_f32,
+                                  int M, int D, cudaStream_t stream, bool* out_used_splitk,
+                                  bool strict_lossless = false);
+
 // Graph-safe Hopper L2 persistence guard capped strictly below H100's 25 MiB half-L2 latency cliff
 // (max 24 MiB persisting window). Automatically becomes a no-op on non-Hopper GPUs, when
 // `VX_HOPPER_DS41_L2_PERSIST=0`, or while `stream` is undergoing CUDA Graph capture.
@@ -104,6 +118,33 @@ bool hopper_ds41_try_vtq_moe_unified_m1(const vx::kern::vtq_k::VtqAct128* x_vtq,
                                         int vtype0, int vtype1,
                                         float* y_accum, float* scratch_inter,
                                         int dim, int inter_dim, float swiglu_limit,
+                                        cudaStream_t stream,
+                                        bool strict_lossless = false);
+
+// P4B — Hopper Pipelined Coop4 Small-Expert (`nt in {1, 2}`) GU / Down for multi-token DSpark (`B >= 2`):
+// Accelerates `n_small` (`counts[0]`) experts with 4x CTA parallelism & pipelined streaming HBM3e loads.
+bool hopper_ds41_try_vtq_moe_small_gu(const vx::kern::vtq_k::VtqAct128* x_vtq,
+                                      const int32_t* tok_ids, const float* tok_weights,
+                                      const vx::ds41::kern::HotExpertTask* tasks_dev,
+                                      const uint8_t* task_tiers_dev,
+                                      const int32_t* moe_counts_dev,
+                                      int total_slots,
+                                      int vtype0, int vtype1,
+                                      float* scratch_inter,
+                                      int dim, int inter_dim, float swiglu_limit,
+                                      cudaStream_t stream,
+                                      bool strict_lossless = false);
+
+bool hopper_ds41_try_vtq_moe_small_down(const vx::kern::vtq_k::VtqAct128* mid_vtq,
+                                        const int32_t* tok_ids,
+                                        const vx::ds41::kern::HotExpertTask* tasks_dev,
+                                        const uint8_t* task_tiers_dev,
+                                        const int32_t* moe_counts_dev,
+                                        int total_slots,
+                                        int vtype0, int vtype1,
+                                        float* y_accum,
+                                        int dim, int inter_dim,
+                                        bool direct_store,
                                         cudaStream_t stream,
                                         bool strict_lossless = false);
 

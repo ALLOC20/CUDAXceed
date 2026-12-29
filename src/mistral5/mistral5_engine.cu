@@ -306,6 +306,7 @@ std::vector<float> dequant_tensor_f32_host(const gguf::ModelFiles& mf, const ggu
 
 struct DevMatrix {
   void* ptr = nullptr;
+  void* f16_ptr = nullptr;  // optional non-owning pre-dequantized FP16 shadow inside RankCtx::d_dense_f16_pool
   uint32_t type = 0;
   int rows = 0;
   int cols = 0;
@@ -1035,6 +1036,8 @@ struct RankCtx {
   int moe_timing_bucket = 0;  // 0 = AR (R==1), 1 = verify (2<=R<=8), 2 = prefill (R>8)
   double moe_timing_cpu_ms = 0.0;
   kern::CublasCtx cublas{};
+  void* d_dense_f16_pool = nullptr;
+  size_t dense_f16_pool_bytes = 0;
 
   // Per-rank shard ranges
   int h0 = 0, H_l = 0;
@@ -2492,6 +2495,109 @@ struct Mistral5Engine::Impl {
       if (rank_off || rank_res < rank_exp) any_offload = true;
       if (rank_mmap) any_mmap_offload = true;
     }
+    // Hopper sm_90a Pre-Dequantized FP16 Dense Weight Shadow Pool:
+    // Eliminates repeated Q8_0->FP16 dequantization (19.3% on C=16 TTFT, 4.5% on PF 16K) and upgrades
+    // R >= 8 dense Q8_0 projections from dp4a (17.9%) to CUDA-Graph-safe FP16 cuBLAS Tensor Core WGMMA,
+    // while keeping compact Q8_0 weights for R <= 7 (zero M=1 regression) and requiring >= 6 GiB free VRAM headroom!
+    {
+      static const bool env_hop_dense_f16 = []() {
+        if (const char* e = std::getenv("VX_M5_HOPPER_DENSE_F16"); e && *e) return std::atoi(e) != 0;
+        return true;
+      }();
+      if (env_hop_dense_f16 && !cfg.exact_mode && !det_mode()) {
+        for (int r = 0; r < W; ++r) {
+          auto& Rk = ranks[static_cast<size_t>(r)];
+          if (Rk.cc_major != 9 || !Rk.cublas.usable) continue;
+          std::vector<DevMatrix*> q8_mats;
+          q8_mats.reserve(512);
+          int max_k_mat = D;
+          auto consider = [&](DevMatrix& dm) {
+            if (dm.fitq1_kind == 0 && dm.ptr != nullptr &&
+                dm.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+                dm.rows > 0 && dm.cols > 0 && (dm.cols & 31) == 0) {
+              q8_mats.push_back(&dm);
+              if (dm.cols > max_k_mat) max_k_mat = dm.cols;
+            }
+          };
+          for (auto& lw : Rk.layers) {
+            if (lw.is_gdp) {
+              consider(lw.gdp.qkv_w);
+              consider(lw.gdp.attn_q);
+              consider(lw.gdp.attn_k);
+              consider(lw.gdp.attn_v);
+              consider(lw.gdp.attn_gate);
+              consider(lw.gdp.ssm_out);
+              consider(lw.gdp.ab_w);
+              consider(lw.gdp.ssm_alpha);
+              consider(lw.gdp.ssm_beta);
+            } else {
+              consider(lw.mqa.attn_q);
+              consider(lw.mqa.attn_k);
+              consider(lw.mqa.attn_v);
+              consider(lw.mqa.attn_output);
+              consider(lw.mqa.idx_q_b);
+              consider(lw.mqa.idx_k);
+              consider(lw.mqa.idx_proj);
+            }
+            if (lw.ffn_kind == model::FfnKind::DenseReLU2) {
+              consider(lw.dense.ffn_up);
+              consider(lw.dense.ffn_down);
+            } else if (lw.ffn_kind == model::FfnKind::MoE) {
+              consider(lw.moe.gate_inp);
+              consider(lw.moe.routed_down);
+              consider(lw.moe.routed_up);
+              consider(lw.moe.sh_up);
+              consider(lw.moe.sh_down);
+            }
+          }
+          if (Rk.mtp.loaded) {
+            consider(Rk.mtp.proj);
+            consider(Rk.mtp.mqa.attn_q);
+            consider(Rk.mtp.mqa.attn_k);
+            consider(Rk.mtp.mqa.attn_v);
+            consider(Rk.mtp.mqa.attn_output);
+            consider(Rk.mtp.mqa.idx_q_b);
+            consider(Rk.mtp.mqa.idx_k);
+            consider(Rk.mtp.mqa.idx_proj);
+            consider(Rk.mtp.moe.gate_inp);
+            consider(Rk.mtp.moe.routed_down);
+            consider(Rk.mtp.moe.routed_up);
+            consider(Rk.mtp.moe.sh_up);
+            consider(Rk.mtp.moe.sh_down);
+          }
+          if (q8_mats.empty()) continue;
+          auto align256_m = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+          size_t total_f16_bytes = 0;
+          for (DevMatrix* dm : q8_mats) {
+            total_f16_bytes = align256_m(total_f16_bytes + static_cast<size_t>(dm->rows) * static_cast<size_t>(dm->cols) * sizeof(__half));
+          }
+          if (cudaSetDevice(Rk.dev) != cudaSuccess) continue;
+          size_t free_b = 0, tot_b = 0;
+          if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < total_f16_bytes + (6ULL << 30)) {
+            (void)cudaGetLastError();
+            continue;
+          }
+          const size_t graph_r = static_cast<size_t>(std::max(64, cfg.max_requests));
+          kern::cublas_alloc_graph_x(Rk.cublas, graph_r * static_cast<size_t>(max_k_mat));
+          if (cudaMalloc(&Rk.d_dense_f16_pool, total_f16_bytes) != cudaSuccess || Rk.d_dense_f16_pool == nullptr) {
+            (void)cudaGetLastError();
+            Rk.d_dense_f16_pool = nullptr;
+            Rk.dense_f16_pool_bytes = 0;
+            continue;
+          }
+          Rk.dense_f16_pool_bytes = total_f16_bytes;
+          size_t off = 0;
+          auto* pool_base = static_cast<uint8_t*>(Rk.d_dense_f16_pool);
+          for (DevMatrix* dm : q8_mats) {
+            __half* dst = reinterpret_cast<__half*>(pool_base + off);
+            kern::launch_m5_deq_q8_0_to_f16(dm->ptr, dst, dm->rows, dm->cols, Rk.stream);
+            dm->f16_ptr = dst;
+            off = align256_m(off + static_cast<size_t>(dm->rows) * static_cast<size_t>(dm->cols) * sizeof(__half));
+          }
+          (void)cudaStreamSynchronize(Rk.stream);
+        }
+      }
+    }
     // Evict duplicate OS page-cache pages after pinned host slabs are populated (prevents 192-256 GB host RAM
     // double-residency OOM on offloaded 422B FITQ models!). When 100% VRAM-resident with ample free host RAM,
     // preserve warm OS page cache so subsequent loads finish in seconds instead of re-reading 150 GB from disk.
@@ -3139,6 +3245,8 @@ struct Mistral5Engine::Impl {
     free_dev(reinterpret_cast<void*&>(Rk.d_mtp_x));
     free_dev(reinterpret_cast<void*&>(Rk.d_mtp_res));
     free_dev(reinterpret_cast<void*&>(Rk.d_ar_buf));
+    free_dev(Rk.d_dense_f16_pool);
+    Rk.dense_f16_pool_bytes = 0;
     free_dev(reinterpret_cast<void*&>(Rk.d_ar_peer_f16));
     for (int p = 0; p < 2; ++p) {
       free_dev(reinterpret_cast<void*&>(Rk.d_ar_f16[p]));
@@ -3840,6 +3948,9 @@ struct Mistral5Engine::Impl {
           mat.fitq1_out_signs, mat.fitq1_rot_out,
           Rk.fitq1_act.x_i8, Rk.fitq1_act.x_scale, Rk.fitq1_act.x_sum, Rk.fitq1_act.x_rot_f32,
           R, M, K, ld_y, add_to_y, use_a16, det, y, Rk.fitq1_act.y_tmp, Rk.stream);
+    } else if (mat.fitq1_kind == 0 && mat.f16_ptr != nullptr && !cfg.exact_mode && !det && R >= 8) {
+      kern::launch_m5_linear(&Rk.cublas, static_cast<uint32_t>(GgmlType::F16), mat.f16_ptr, x, y,
+                             R, M, K, ld_x, ld_y, add_to_y, false, false, nullptr, Rk.stream);
     } else if (x_q8_ready && allow_q8_act && !cfg.exact_mode && !det && kern::m5_q8_dp4a_active_for_r(R) &&
                mat.type == static_cast<uint32_t>(GgmlType::Q8_0) && Rk.d_q8_x != nullptr) {
       kern::launch_m5_linear_preq8(&Rk.cublas, mat.type, mat.ptr, x, y,
@@ -7111,7 +7222,11 @@ struct Mistral5Engine::Impl {
         }
 #endif
         if (!bw_qkvg_done) {
-          if (q8_mix_ready && g.qkv_w.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+          if (g.qkv_w.f16_ptr != nullptr && !cfg.exact_mode && !det && R >= 8) {
+            kern::launch_m5_linear_split2(&Rk.cublas, static_cast<uint32_t>(GgmlType::F16), g.qkv_w.f16_ptr, Rk.d_x_mix,
+                                          Rk.d_qkv, conv_C, Rk.d_z_gate, Rk.H_l * 64,
+                                          R, conv_C, Rk.H_l * 768, D, D, false, false, nullptr, Rk.stream);
+          } else if (q8_mix_ready && g.qkv_w.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
             kern::launch_m5_linear_split2_preq8(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix,
                                                 Rk.d_qkv, conv_C, Rk.d_z_gate, Rk.H_l * 64,
                                                 R, conv_C, Rk.H_l * 768, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
@@ -7131,7 +7246,8 @@ struct Mistral5Engine::Impl {
       auto run_mix_q8 = [&](const DevMatrix& mat, float* y, int M, int ldy, bool reuse_f1) {
         run_linear_mat(Rk, mat, Rk.d_x_mix, y, R, M, D, D, ldy, false, det, reuse_f1, true, q8_mix_ready);
         if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
-            mat.fitq1_kind == 0 && mat.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+            mat.fitq1_kind == 0 && mat.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+            !(mat.f16_ptr != nullptr && R >= 8)) {
           q8_mix_ready = true;
         }
       };
@@ -7151,7 +7267,11 @@ struct Mistral5Engine::Impl {
       run_mix_q8(g.attn_gate, Rk.d_z_gate, Rk.H_l * 64, Rk.H_l * 64, rg);
     }
     if (g.ab_fused) {
-      if (q8_mix_ready && g.ab_w.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+      if (g.ab_w.f16_ptr != nullptr && !cfg.exact_mode && !det && R >= 8) {
+        kern::launch_m5_linear_split2(&Rk.cublas, static_cast<uint32_t>(GgmlType::F16), g.ab_w.f16_ptr, Rk.d_x_mix,
+                                      Rk.d_a_buf, Rk.H_l, Rk.d_b_buf, Rk.H_l * 3,
+                                      R, Rk.H_l, Rk.H_l * 4, D, D, false, false, nullptr, Rk.stream);
+      } else if (q8_mix_ready && g.ab_w.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
         kern::launch_m5_linear_split2_preq8(&Rk.cublas, g.ab_w.type, g.ab_w.ptr, Rk.d_x_mix,
                                             Rk.d_a_buf, Rk.H_l, Rk.d_b_buf, Rk.H_l * 3,
                                             R, Rk.H_l, Rk.H_l * 4, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
@@ -7163,7 +7283,8 @@ struct Mistral5Engine::Impl {
     } else {
       run_linear_mat(Rk, g.ssm_alpha, Rk.d_x_mix, Rk.d_a_buf, R, Rk.H_l, D, D, Rk.H_l, false, det, false, true, q8_mix_ready);
       if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
-          g.ssm_alpha.fitq1_kind == 0 && g.ssm_alpha.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+          g.ssm_alpha.fitq1_kind == 0 && g.ssm_alpha.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+          !(g.ssm_alpha.f16_ptr != nullptr && R >= 8)) {
         q8_mix_ready = true;
       }
       run_linear_mat(Rk, g.ssm_beta, Rk.d_x_mix, Rk.d_b_buf, R, Rk.H_l * 3, D, D, Rk.H_l * 3, false, det, false, true, q8_mix_ready);
@@ -7179,6 +7300,7 @@ struct Mistral5Engine::Impl {
       run_linear_mat(Rk, down, Rk.d_ff_h, y_out, R, D, inter, inter, D, false, det, /*reuse_fitq1_input=*/true);
     } else if (!det && !cfg.exact_mode && kern::m5_q8_dp4a_active_for_r(R) && Rk.d_q8_x != nullptr &&
                down.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+               !(down.f16_ptr != nullptr && R >= 8) &&
                kern::m5_hopper_fuse_q8_enabled() && ((static_cast<int64_t>(R) * inter) & 31) == 0) {
       kern::launch_m5_clamped_relu2_q8(Rk.d_ff_h, Rk.d_q8_x, static_cast<int64_t>(R) * inter, clamp_c, Rk.stream);
       run_linear_mat(Rk, down, Rk.d_ff_h, y_out, R, D, inter, inter, D, false, det, false, true, /*x_q8_ready=*/true);
@@ -13240,7 +13362,8 @@ struct Mistral5Engine::Impl {
     bool q8_mix_ready = x_q8_ready && !det && !cfg.exact_mode && r_q8_ok && (Rk.d_q8_x != nullptr);
     auto mark_q8 = [&](const DevMatrix& mat) {
       if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
-          mat.fitq1_kind == 0 && mat.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+          mat.fitq1_kind == 0 && mat.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+          !(mat.f16_ptr != nullptr && R >= 8)) {
         q8_mix_ready = true;
       }
     };

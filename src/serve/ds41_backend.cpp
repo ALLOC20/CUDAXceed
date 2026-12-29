@@ -964,7 +964,15 @@ class Ds41Backend final : public Backend {
     }
 
     const char* fmt_tag = ds41::VxdsShard::source_format_name(pipeline_.source_format());
-    info_.name = std::format("gpu ds41 sm_70 ({}, {})", fmt_tag, ds41::VxdsShard::dtype_name(pipeline_.expert_dtype()));
+    int sm_cc_tag = 70;
+    {
+      const int d0 = pcfg.gpu_ids.empty() ? 0 : pcfg.gpu_ids[0];
+      cudaDeviceProp dp{};
+      if (cudaGetDeviceProperties(&dp, d0) == cudaSuccess && dp.major > 0) {
+        sm_cc_tag = dp.major * 10 + dp.minor;
+      }
+    }
+    info_.name = std::format("gpu ds41 sm_{} ({}, {})", sm_cc_tag, fmt_tag, ds41::VxdsShard::dtype_name(pipeline_.expert_dtype()));
     info_.n_vocab = ds41::Config::kVocabSize;
     for (int32_t e : eos_tokens) {
       if (e >= 0 && e < info_.n_vocab && std::find(info_.eos.begin(), info_.eos.end(), e) == info_.eos.end()) {
@@ -2530,7 +2538,7 @@ class Ds41Backend final : public Backend {
         active_hw_slot_, slot, cur.kv_invalidated, cur.pos, cur.has_saved_kv, prev_needs_save,
         [&](int ps) -> ds41::Ds41SnapshotKvStatus {
           auto& prev = slots_[static_cast<size_t>(ps)];
-          const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err);
+          const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err, /*prefer_gpu=*/true);
           if (st == ds41::Ds41SnapshotKvStatus::Ok) prev.has_saved_kv = true;
           return st;
         },
@@ -2539,7 +2547,7 @@ class Ds41Backend final : public Backend {
           auto& tgt = slots_[static_cast<size_t>(ts)];
           if (!pipeline_.restore_kv(tgt.saved_kv, &op_err)) return false;
           tgt.has_saved_kv = false;
-          tgt.saved_kv = ds41::Ds41KvSnapshot{};
+          tgt.saved_kv.clear_preserving_gpu_slabs();
           return true;
         },
         [&]() { pipeline_.reset_kv(); });

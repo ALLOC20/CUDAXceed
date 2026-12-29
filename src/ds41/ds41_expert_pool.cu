@@ -26,6 +26,9 @@
 
 #include "ds41/ds41_cpu_moe.h"
 #include "ds41/ds41_kernels.cuh"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_ds41_sm90.h"
+#endif
 #include "platform/ram_probe.h"
 #include "quant/nvfp4.h"
 #include "quant/vtq.h"
@@ -2859,9 +2862,17 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     max_tok_pairs_ = new_pairs;
   }
 
-  // Wave D Zero-OOM Bounded Intermediate Scratch: soft-cap scratch_inter_dev_ at 2048 rows (~18 MiB) so
-  // super-chunk prefill (M=4096) NEVER OOMs even at 100.0% VRAM residency, sub-batching hot experts cleanly!
-  constexpr int kScratchInterSoftCap = 2048;
+  // Wave D Zero-OOM Bounded Intermediate Scratch: soft-cap scratch_inter_dev_ at 2048 rows (~18 MiB) on
+  // small/medium GPUs so super-chunk prefill NEVER OOMs at 100% VRAM; on Hopper sm_90a with native VTQ
+  // WGMMA active (80-141 GiB), raise soft-cap to 8192 rows (~64 MiB, with automatic halving fallback on OOM)
+  // so 16K prefill launches large 132-SM-saturating batched WGMMA grids instead of fragmenting sub-batches.
+  const bool hop_wgmma_vtq_active =
+#if defined(CX_ARCH_PACK_HOPPER)
+      !strict_lossless_ && vx::arch::hopper::hopper_ds41_wgmma_moe_active(dev_);
+#else
+      false;
+#endif
+  const int kScratchInterSoftCap = hop_wgmma_vtq_active ? 8192 : 2048;
   const int want_scratch = std::max(max_ntok, std::min(need_pairs, kScratchInterSoftCap));
   if (want_scratch > max_scratch_toks_) {
     cudaStreamSynchronize(compute_stream);
@@ -3104,7 +3115,15 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     dt_batches[di].clear();
     hot_vtq_cublas[di].clear();
   }
-  const int vtq_cublas_min = kern::vtq_cublas_min_nt();
+  static const bool vtq_cublas_min_explicit = []() {
+    const char* e = std::getenv("VXDS_VTQ_CUBLAS_MIN_NT");
+    return (e != nullptr && *e != '\0');
+  }();
+  // On Hopper sm_90a with native INT8 WGMMA active, keep nt >= 17 hot VTQ experts INSIDE dt_batches so
+  // hopper_ds41_try_vtq_moe_batched launches 132-SM-saturating batched grids instead of 10,000+ single-expert
+  // 32-CTA launches (still respects explicit VXDS_VTQ_CUBLAS_MIN_NT override for A/B).
+  const int vtq_cublas_min =
+      (hop_wgmma_vtq_active && !vtq_cublas_min_explicit) ? 0 : kern::vtq_cublas_min_nt();
   const int scr_cap = std::max(1, max_scratch_toks_);
   int write_i = 0;
   for (int di = 0; di < kNumExpertBuckets; ++di) {
@@ -3143,7 +3162,13 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     if (max_nt_dt >= 2 && max_nt_dt <= merge_cap) {
       emit_sub_batches([](int) { return true; });
     } else if (is_vtq_dt) {
-      auto nt_bucket = [](int nt) -> int {
+      auto nt_bucket = [hop_wgmma_vtq_active](int nt) -> int {
+        if (hop_wgmma_vtq_active) {
+          if (nt <= 1) return 0;
+          if (nt <= 7) return 1;
+          if (nt <= 32) return 2;  // BN=32 Hopper INT8 WGMMA batched
+          return 3;                // BN=64 Hopper INT8 WGMMA batched
+        }
         if (nt <= 1) return 0;
         if (nt <= 8) return 1;
         if (nt <= 16) return 2;

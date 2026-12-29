@@ -478,6 +478,87 @@ k_linear_q8p_tc_m16_sm80(const __half* __restrict__ A, const int8_t* __restrict_
 #endif
 }
 
+// Hopper sm_90+ 4-Warp Intra-CTA Split-K 16-Row/CTA W[16,16] @ A[8,16]^T Q8P TC kernel:
+// 2x CTA count (`grd = N/16`, e.g. 320 CTAs on N=5120) x 4 warps = 9.7 warps/SM on 132-SM H200
+// (vs 2.4 warps/SM in k_linear_q8p_tc_m16_sm80<2,1>), with streaming L1-bypass weight loads.
+template <int SPLIT_K, bool OUT_F32>
+__global__ void __launch_bounds__(SPLIT_K * 32, 8)
+k_linear_q8p_tc_m16_splitk_sm80(const __half* __restrict__ A, const int8_t* __restrict__ W,
+                                const __half* __restrict__ S, void* __restrict__ C_void,
+                                int M_total, int m_base, int N, int K) {
+  static_assert(SPLIT_K == 4, "SPLIT_K must be 4");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int gid = lane >> 2;
+  const int tid4 = lane & 3;
+  const int row0 = static_cast<int>(blockIdx.x) * 16;
+  if (row0 >= N) return;
+
+  const int r0 = (row0 + gid < N) ? (row0 + gid) : (N - 1);
+  const int r1 = (row0 + gid + 8 < N) ? (row0 + gid + 8) : (N - 1);
+  const int k_blks = K >> 5;
+  const int m_lim = min(M_total, m_base + 8);
+  const uint2* w8_0 = reinterpret_cast<const uint2*>(W + static_cast<size_t>(r0) * K);
+  const uint2* w8_1 = reinterpret_cast<const uint2*>(W + static_cast<size_t>(r1) * K);
+  const __half* srow0 = S + static_cast<size_t>(r0) * k_blks;
+  const __half* srow1 = S + static_cast<size_t>(r1) * k_blks;
+  const int tok = m_base + gid;
+  const uint4* a16 = (tok < m_lim) ? reinterpret_cast<const uint4*>(A + static_cast<size_t>(tok) * K) : nullptr;
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  for (int kb = wid; kb < k_blks; kb += SPLIT_K) {
+    uint2 wv0, wv1;
+#if __CUDA_ARCH__ >= 900
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(wv0.x), "=r"(wv0.y) : "l"(w8_0 + kb * 4 + tid4));
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(wv1.x), "=r"(wv1.y) : "l"(w8_1 + kb * 4 + tid4));
+#else
+    wv0 = __ldg(w8_0 + kb * 4 + tid4);
+    wv1 = __ldg(w8_1 + kb * 4 + tid4);
+#endif
+    const float sc0 = __half2float(__ldg(srow0 + kb));
+    const float sc1 = __half2float(__ldg(srow1 + kb));
+    uint32_t a0_lo, a2_lo, a0_hi, a2_hi;
+    uint32_t a1_lo, a3_lo, a1_hi, a3_hi;
+    vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(wv0.x), a0_lo, a2_lo);
+    vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(wv0.y), a0_hi, a2_hi);
+    vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(wv1.x), a1_lo, a3_lo);
+    vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(wv1.y), a1_hi, a3_hi);
+    const uint4 av = (a16 != nullptr) ? __ldg(a16 + kb * 4 + tid4) : make_uint4(0u, 0u, 0u, 0u);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    mma_m16n8k16_f16_vtq(d0, d1, d2, d3, a0_lo, a1_lo, a2_lo, a3_lo, av.x, av.y);
+    mma_m16n8k16_f16_vtq(d0, d1, d2, d3, a0_hi, a1_hi, a2_hi, a3_hi, av.z, av.w);
+    acc0 = fmaf(d0, sc0, acc0);
+    acc1 = fmaf(d1, sc0, acc1);
+    acc2 = fmaf(d2, sc1, acc2);
+    acc3 = fmaf(d3, sc1, acc3);
+  }
+
+  __shared__ float smem[SPLIT_K][16][9];
+  smem[wid][gid][2 * tid4] = acc0;
+  smem[wid][gid][2 * tid4 + 1] = acc1;
+  smem[wid][gid + 8][2 * tid4] = acc2;
+  smem[wid][gid + 8][2 * tid4 + 1] = acc3;
+  __syncthreads();
+
+  const int lr = tid >> 3;   // 0..15
+  const int lt = tid & 7;    // 0..7
+  const int out_r = row0 + lr;
+  const int out_t = m_base + lt;
+  if (out_t < m_lim && out_r < N) {
+    const float sum = smem[0][lr][lt] + smem[1][lr][lt] + smem[2][lr][lt] + smem[3][lr][lt];
+    const size_t idx = static_cast<size_t>(out_t) * N + out_r;
+    if constexpr (OUT_F32) reinterpret_cast<float*>(C_void)[idx] = sum;
+    else reinterpret_cast<__half*>(C_void)[idx] = __float2half(sum);
+  }
+#else
+  (void)A; (void)W; (void)S; (void)C_void; (void)M_total; (void)m_base; (void)N; (void)K;
+#endif
+}
+
 template <int WARPS, int NP, bool OUT_F32>
 __global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? 8 : 4)
 k_linear_q8p_tc_sm70(const __half* __restrict__ A, const int8_t* __restrict__ W,
@@ -897,8 +978,10 @@ struct Ds41CublasSlot {
 
 struct Ds41CublasDev {
   static constexpr int kMaxStreamSlots = 8;
+  static constexpr size_t kHopperScratchElems = 28ULL * 1024ULL * 1024ULL; // 56 MiB FP16 (single-tile 5120x5120 on Hopper)
   static constexpr size_t kScratchElems = 12ULL * 1024ULL * 1024ULL;       // 24 MiB FP16 / 6M FP32
   static constexpr size_t kSmallScratchElems = 4ULL * 1024ULL * 1024ULL;   //  8 MiB OOM fallback
+  static constexpr size_t kHopperWsBytes = 32ULL * 1024ULL * 1024ULL;      // 32 MiB Hopper cuBLAS nvjet WGMMA workspace
   static constexpr size_t kWsBytes = 4ULL * 1024ULL * 1024ULL;             //  4 MiB cuBLAS workspace
   std::mutex alloc_mu;  // ONLY locked once on first-time slot registration per stream
   Ds41CublasSlot slots[kMaxStreamSlots];
@@ -938,7 +1021,12 @@ static bool init_cublas_slot_handle(Ds41CublasSlot& S, cudaStream_t stream) {
     return false;
   }
   if (g_ds41_cublas_api.set_math_fn) g_ds41_cublas_api.set_math_fn(S.handle, Ds41CublasApi::kMathTC);
-  if (g_ds41_cublas_api.set_ws_fn && cudaMalloc(&S.ws, Ds41CublasDev::kWsBytes) == cudaSuccess) {
+  const bool is_hopper_ws = (ds41_vtq_cached_cc_packed() >= 90);
+  if (g_ds41_cublas_api.set_ws_fn && is_hopper_ws &&
+      cudaMalloc(&S.ws, Ds41CublasDev::kHopperWsBytes) == cudaSuccess) {
+    S.ws_bytes = Ds41CublasDev::kHopperWsBytes;
+  } else if (g_ds41_cublas_api.set_ws_fn && cudaMalloc(&S.ws, Ds41CublasDev::kWsBytes) == cudaSuccess) {
+    if (is_hopper_ws) cudaGetLastError();
     S.ws_bytes = Ds41CublasDev::kWsBytes;
   } else {
     cudaGetLastError();
@@ -966,6 +1054,13 @@ static bool ensure_cublas_slot_scratch_locked(Ds41CublasSlot& S, bool gate_activ
   // Codex R9 P0-2: Never call cudaMalloc() for lazy cuBLAS weight scratch under an uncommitted TP4 collective gate!
   if (!ds41_cublas_alloc_allowed(true, gate_active)) return false;
   if (!small_w_scratch) {
+    if (ds41_vtq_cached_cc_packed() >= 90) {
+      if (cudaMalloc(&S.w_f16, Ds41CublasDev::kHopperScratchElems * sizeof(__half)) == cudaSuccess) {
+        S.w_f16_elems = Ds41CublasDev::kHopperScratchElems;
+        return true;
+      }
+      cudaGetLastError();
+    }
     if (cudaMalloc(&S.w_f16, Ds41CublasDev::kScratchElems * sizeof(__half)) == cudaSuccess) {
       S.w_f16_elems = Ds41CublasDev::kScratchElems;
       return true;
@@ -1307,6 +1402,24 @@ void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
                               bool allow_cublas = true, bool* cublas_failed_out = nullptr,
                               bool strict_lossless = false) {
   if (M <= 0 || N <= 0 || K <= 0) return;
+  // On Hopper sm_90a prefill (M >= 64, non-capturing), cuBLAS 256x128 FP16 WGMMA + 10us dequant beats
+  // custom 64x128 WGMMA by >3x; keep custom WGMMA for 32 <= M < 64, CUDA Graph capture, or explicit =2 override.
+  bool force_hop_wgmma = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+  force_hop_wgmma = vx::arch::hopper::hopper_ds41_force_linear_wgmma();
+#endif
+  if (allow_cublas && !force_hop_wgmma && ds41_cublas_available() && M >= 64) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                            cap_st != cudaStreamCaptureStatusNone);
+    if (!capturing) {
+      if (try_cublas_linear_q8p<OUT_F32>(A, W, S, C, M, N, K, stream)) return;
+      if (cublas_failed_out != nullptr) {
+        *cublas_failed_out = true;
+        return;
+      }
+    }
+  }
 #if defined(CX_ARCH_PACK_HOPPER)
   const bool eff_strict = strict_lossless || ds41_strict_lossless_is_active();
   if (!eff_strict && M >= 32 &&
@@ -1325,7 +1438,7 @@ void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
     return;
   }
 #endif
-  if (allow_cublas && ds41_cublas_available() && M >= 64) {
+  if (allow_cublas && force_hop_wgmma && ds41_cublas_available() && M >= 64) {
     if (try_cublas_linear_q8p<OUT_F32>(A, W, S, C, M, N, K, stream)) return;
     if (cublas_failed_out != nullptr) {
       *cublas_failed_out = true;
@@ -1372,6 +1485,13 @@ void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
     return;
   }
   if (ds41_vtq_is_ampere_plus() && (K & 31) == 0 && (N & 15) == 0 && N > 1536) {
+    if (cc_q8 >= 90 && M >= 2 && M <= 16 && K >= 1024) {
+      const int grd = (N + 15) / 16;
+      for (int mb = 0; mb < M; mb += 8) {
+        k_linear_q8p_tc_m16_splitk_sm80<4, OUT_F32><<<grd, 128, 0, stream>>>(A, W, S, C, M, mb, N, K);
+      }
+      return;
+    }
     auto launch_w16 = [&]<int kWarps>() {
       const int grd = (N + kWarps * 16 - 1) / (kWarps * 16);
       if (M <= 8) {
@@ -5945,10 +6065,23 @@ void dispatch_vtq_unified_pair(const DevVtqScratch& scr,
     return;
   }
 
-  const unsigned g_s_gu = static_cast<unsigned>(std::min(cap_small, total * tiles_gu));
-  k_moe_vtq_persist_small_gu<VTYPE0, VTYPE1><<<g_s_gu, 128, 0, stream>>>(
-      scr.x_vtq, tok_ids, tok_weights, tasks_dev, task_tiers_dev, moe_counts_dev,
-      scratch_inter, dim, inter_dim, swiglu_limit, sz_w1_0, sz_w1_1);
+  bool hop_small_gu_done = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+  {
+    const bool eff_strict_b2 = strict_lossless || ds41_strict_lossless_is_active();
+    if (!eff_strict_b2) {
+      hop_small_gu_done = vx::arch::hopper::hopper_ds41_try_vtq_moe_small_gu(
+          scr.x_vtq, tok_ids, tok_weights, tasks_dev, task_tiers_dev, moe_counts_dev,
+          total, VTYPE0, VTYPE1, scratch_inter, dim, inter_dim, swiglu_limit, stream, eff_strict_b2);
+    }
+  }
+#endif
+  if (!hop_small_gu_done) {
+    const unsigned g_s_gu = static_cast<unsigned>(std::min(cap_small, total * tiles_gu));
+    k_moe_vtq_persist_small_gu<VTYPE0, VTYPE1><<<g_s_gu, 128, 0, stream>>>(
+        scr.x_vtq, tok_ids, tok_weights, tasks_dev, task_tiers_dev, moe_counts_dev,
+        scratch_inter, dim, inter_dim, swiglu_limit, sz_w1_0, sz_w1_1);
+  }
   if (B >= 3) {
     const unsigned g_l_gu = static_cast<unsigned>(std::min(cap_large, std::max(1, total / 3) * tiles_gu));
     k_moe_vtq_persist_large_gu<VTYPE0, VTYPE1><<<g_l_gu, 128, 0, stream>>>(
@@ -5961,10 +6094,24 @@ void dispatch_vtq_unified_pair(const DevVtqScratch& scr,
       scratch_inter, moe_counts_dev + 2, nb_dn, scr.mid_vtq);
 
   const unsigned g_s_dn = static_cast<unsigned>(std::min(cap_small, total * tiles_dn));
+  bool hop_small_dn_done = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+  {
+    const bool eff_strict_b2 = strict_lossless || ds41_strict_lossless_is_active();
+    if (!eff_strict_b2) {
+      hop_small_dn_done = vx::arch::hopper::hopper_ds41_try_vtq_moe_small_down(
+          scr.mid_vtq, use_direct ? tok_slots_dev : tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
+          total, VTYPE0, VTYPE1, use_direct ? det_y_slots_dev : y_accum, dim, inter_dim,
+          use_direct, stream, eff_strict_b2);
+    }
+  }
+#endif
   if (use_direct) {
-    k_moe_vtq_persist_small_down<VTYPE0, VTYPE1, true><<<g_s_dn, 128, 0, stream>>>(
-        scr.mid_vtq, tok_slots_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
-        det_y_slots_dev, dim, inter_dim, off_w2_0, off_w2_1);
+    if (!hop_small_dn_done) {
+      k_moe_vtq_persist_small_down<VTYPE0, VTYPE1, true><<<g_s_dn, 128, 0, stream>>>(
+          scr.mid_vtq, tok_slots_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
+          det_y_slots_dev, dim, inter_dim, off_w2_0, off_w2_1);
+    }
     if (B >= 3) {
       const unsigned g_l_dn = static_cast<unsigned>(std::min(cap_large, std::max(1, total / 3) * tiles_dn));
       k_moe_vtq_persist_large_down<VTYPE0, VTYPE1, true><<<g_l_dn, 128, 0, stream>>>(
@@ -5973,9 +6120,11 @@ void dispatch_vtq_unified_pair(const DevVtqScratch& scr,
     }
     launch_reduce_moe_slots_masked_f32(det_y_slots_dev, slot_mask_dev, y_accum, B, K, dim, stream);
   } else {
-    k_moe_vtq_persist_small_down<VTYPE0, VTYPE1, false><<<g_s_dn, 128, 0, stream>>>(
-        scr.mid_vtq, tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
-        y_accum, dim, inter_dim, off_w2_0, off_w2_1);
+    if (!hop_small_dn_done) {
+      k_moe_vtq_persist_small_down<VTYPE0, VTYPE1, false><<<g_s_dn, 128, 0, stream>>>(
+          scr.mid_vtq, tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
+          y_accum, dim, inter_dim, off_w2_0, off_w2_1);
+    }
     if (B >= 3) {
       const unsigned g_l_dn = static_cast<unsigned>(std::min(cap_large, std::max(1, total / 3) * tiles_dn));
       k_moe_vtq_persist_large_down<VTYPE0, VTYPE1, false><<<g_l_dn, 128, 0, stream>>>(
@@ -6029,7 +6178,8 @@ void launch_blockdiag_woa_q8p_sm70(const __half* o, const int8_t* wo_a_i8, const
     return;
   }
   if ((o_lora_rank & 7) == 0 && (grp_in & 31) == 0) {
-    if (M >= 2 && M <= 16 && N_tot <= 2048 && grp_in >= 1024) {
+    const int splitk_max_n = (ds41_vtq_cached_cc_packed() >= 90) ? 4096 : 2048;
+    if (M >= 2 && M <= 16 && N_tot <= splitk_max_n && grp_in >= 1024) {
       const int grd = (N_tot + 7) / 8;
       for (int mb = 0; mb < M; mb += 8) {
         k_blockdiag_woa_q8p_tc_splitk_sm70<4><<<grd, 128, 0, stream>>>(
@@ -6101,6 +6251,37 @@ bool ds41_try_cublas_blockdiag_woa_f16(const __half* o, const __half* wo_a, __ha
     if (rc != 0) return false;
   }
   return true;
+}
+
+template <bool OUT_F32>
+static bool try_cublas_linear_f16_impl(const __half* A, const __half* W, void* C,
+                                       int M, int N, int K, cudaStream_t stream) {
+  if (M < 32 || N <= 0 || K <= 0 || !A || !W || !C) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  Ds41CublasLease lease;
+  if (!acquire_ds41_cublas_lease(dev, stream, false, lease)) return false;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const int rc = g_ds41_cublas_api.gemm_ex_fn(
+      lease.slot->handle, Ds41CublasApi::kOpT, Ds41CublasApi::kOpN,
+      N, M, K, &alpha,
+      W, Ds41CublasApi::kR16F, K,
+      A, Ds41CublasApi::kR16F, K,
+      &beta,
+      C, OUT_F32 ? Ds41CublasApi::kR32F : Ds41CublasApi::kR16F, N,
+      Ds41CublasApi::kCompute32F, Ds41CublasApi::kGemmDefaultTC);
+  return rc == 0;
+}
+
+bool ds41_try_cublas_linear_f16(const __half* A, const __half* W, __half* C,
+                                int M, int N, int K, cudaStream_t stream) {
+  return try_cublas_linear_f16_impl<false>(A, W, C, M, N, K, stream);
+}
+
+bool ds41_try_cublas_linear_f16_to_f32(const __half* A, const __half* W, float* C,
+                                       int M, int N, int K, cudaStream_t stream) {
+  return try_cublas_linear_f16_impl<true>(A, W, C, M, N, K, stream);
 }
 
 bool ds41_try_cublas_linear_fp8(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,

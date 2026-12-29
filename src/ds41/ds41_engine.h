@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -189,9 +190,33 @@ inline Ds41TokenLogprob compute_ds41_token_logprob_from_logits(
   return out;
 }
 
+struct Ds41GpuKvSlab {
+  int dev = -1;
+  uint8_t* ptr = nullptr;
+  size_t cap_bytes = 0;
+  size_t used_bytes = 0;
+  Ds41GpuKvSlab() = default;
+  ~Ds41GpuKvSlab();
+  Ds41GpuKvSlab(const Ds41GpuKvSlab&) = delete;
+  Ds41GpuKvSlab& operator=(const Ds41GpuKvSlab&) = delete;
+};
+
 struct DsparkKvSnapshot {
   std::vector<uint16_t> win_kv;  // [kNumMtpLayers * kSlidingWindow * kHeadDim] FP16
-  size_t host_bytes() const { return win_kv.size() * sizeof(uint16_t); }
+  std::vector<std::shared_ptr<Ds41GpuKvSlab>> gpu_slabs;
+  size_t host_bytes() const {
+    size_t b = win_kv.size() * sizeof(uint16_t);
+    for (const auto& sl : gpu_slabs) {
+      if (sl) b += sl->used_bytes;
+    }
+    return b;
+  }
+  void clear_preserving_gpu_slabs() {
+    win_kv.clear();
+    for (auto& sl : gpu_slabs) {
+      if (sl) sl->used_bytes = 0;
+    }
+  }
 };
 
 struct Ds41KvSnapshot {
@@ -212,6 +237,20 @@ struct Ds41KvSnapshot {
     int comp_rows[4] = {0, 0, 0, 0};
     std::vector<uint16_t> main_hiddens;  // [main_hiddens_rows * 3 * kDim] FP16
     int main_hiddens_rows = 0;
+    std::vector<std::shared_ptr<Ds41GpuKvSlab>> gpu_slabs;
+    void clear_preserving_gpu_slabs() {
+      layers.clear();
+      for (int i = 0; i < 4; ++i) {
+        compress_kv[i].clear();
+        index_k[i].clear();
+        comp_rows[i] = 0;
+      }
+      main_hiddens.clear();
+      main_hiddens_rows = 0;
+      for (auto& sl : gpu_slabs) {
+        if (sl) sl->used_bytes = 0;
+      }
+    }
   };
 
   int committed_pos = 0;
@@ -267,6 +306,9 @@ struct Ds41KvSnapshot {
         b += ly.win_kv.size() * sizeof(uint16_t);
         b += (ly.comp_kv_state.size() + ly.comp_sc_state.size()) * sizeof(float);
       }
+      for (const auto& sl : s.gpu_slabs) {
+        if (sl) b += sl->used_bytes;
+      }
       return b;
     };
     size_t tot = engram_slot_cache.size() * sizeof(int32_t);
@@ -276,6 +318,21 @@ struct Ds41KvSnapshot {
     for (const auto& s : post_stages) tot += stage_bytes(s);
     if (has_dspark) tot += dspark.host_bytes();
     return tot;
+  }
+
+  void clear_preserving_gpu_slabs() {
+    committed_pos = -1;
+    for (int i = 0; i < 4; ++i) last_kv_len[i] = 0;
+    last_prefill_seqlen = 0;
+    last_prefill_dspark_rows = 0;
+    ced_pruned = false;
+    ced_target_end_pos = 0;
+    engram_slot_cache.clear();
+    for (auto& s : stages) s.clear_preserving_gpu_slabs();
+    pre_tpep_snap.clear_preserving_gpu_slabs();
+    tpep_snap.clear_preserving_gpu_slabs();
+    for (auto& s : post_stages) s.clear_preserving_gpu_slabs();
+    dspark.clear_preserving_gpu_slabs();
   }
 };
 
@@ -634,8 +691,10 @@ class DsparkEngine {
   bool is_loaded() const { return loaded_; }
   bool is_tpep4() const { return loaded_ && tp_size_ == 4; }
   bool reset_kv(cudaStream_t single_stream_opt = nullptr);
-  bool snapshot_kv(DsparkKvSnapshot* out, std::string* err = nullptr) const;
-  bool restore_kv(const DsparkKvSnapshot& snap, std::string* err = nullptr);
+  bool snapshot_kv(DsparkKvSnapshot* out, std::string* err = nullptr,
+                   bool prefer_gpu = false, cudaStream_t single_stream_opt = nullptr) const;
+  bool restore_kv(const DsparkKvSnapshot& snap, std::string* err = nullptr,
+                  cudaStream_t single_stream_opt = nullptr);
   void evict_expert_mmap_pages() const { shard_.evict_expert_mmap_pages(); }
   void set_embed_host_f16(const uint16_t* p) { embed_host_f16_ = p; }
   bool has_raw_mmap_cold_refs() const;
@@ -1007,7 +1066,8 @@ class Ds41StagePipeline {
                         std::string* err = nullptr);
   void shutdown();
   void reset_kv();
-  Ds41SnapshotKvStatus snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err = nullptr);
+  Ds41SnapshotKvStatus snapshot_kv(Ds41KvSnapshot* out, int committed_pos,
+                                   std::string* err = nullptr, bool prefer_gpu = false);
   bool restore_kv(const Ds41KvSnapshot& snap, std::string* err = nullptr);
   bool compute_embedding(const int32_t* token_ids, int seqlen, std::vector<float>* out_vec,
                          std::string* err = nullptr);
@@ -1687,6 +1747,7 @@ class Ds41StagePipeline {
   bool ll128_enabled_ = false;
   bool lamport_enabled_ = false;
   bool pre_ll16_enabled_ = false;
+  bool pre_lamport_2_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   bool cuda_graph_enabled_ = true;
   bool stage_graph_enabled_ = true;

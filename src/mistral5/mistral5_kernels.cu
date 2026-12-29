@@ -10868,6 +10868,18 @@ void cublas_init(CublasCtx& ctx, int dev, cudaStream_t s) {
   ctx.usable = true;
 }
 
+void cublas_alloc_graph_x(CublasCtx& ctx, size_t elems) {
+  if (!ctx.usable || elems == 0 || ctx.x_f16_graph != nullptr) return;
+  if (cudaSetDevice(ctx.dev) != cudaSuccess) return;
+  if (cudaMalloc(&ctx.x_f16_graph, elems * sizeof(__half)) == cudaSuccess && ctx.x_f16_graph != nullptr) {
+    ctx.x_graph_cap = elems;
+  } else {
+    (void)cudaGetLastError();
+    ctx.x_f16_graph = nullptr;
+    ctx.x_graph_cap = 0;
+  }
+}
+
 void cublas_destroy(CublasCtx& ctx) {
   if (!ctx.tried) return;
   (void)cudaSetDevice(ctx.dev);
@@ -10878,7 +10890,15 @@ void cublas_destroy(CublasCtx& ctx) {
   if (ctx.ws) cudaFree(ctx.ws);
   if (ctx.w_f16) cudaFree(ctx.w_f16);
   if (ctx.x_f16) cudaFree(ctx.x_f16);
+  if (ctx.x_f16_graph) cudaFree(ctx.x_f16_graph);
   ctx = {};
+}
+
+void launch_m5_deq_q8_0_to_f16(const void* W_q8, __half* dst_f16, int M, int K, cudaStream_t s) {
+  if (!W_q8 || !dst_f16 || M <= 0 || K <= 0 || (K & 31) != 0) return;
+  const int64_t blks = static_cast<int64_t>(M) * (K >> 5);
+  const int gw = static_cast<int>(std::min<int64_t>((blks + 255) >> 8, 65535));
+  m5_deq_q8_0_to_f16_kernel<<<gw, 256, 0, s>>>(static_cast<const uint8_t*>(W_q8), 0, M, K, dst_f16);
 }
 
 bool is_supported_m5_ggml_type(uint32_t w_type) {
@@ -10955,7 +10975,9 @@ static size_t m5_row_bytes_for_type(uint32_t w_type, int K) {
 
 static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float* X, float* Y,
                               int R, int M, int K, int ld_x, int ld_y, bool add_to_y, cudaStream_t s) {
-  if (!cb || !cb->usable || R < 16 || (K & 31) != 0) return false;
+  const bool is_hopper_f16 = (w_type == static_cast<uint32_t>(GgmlType::F16) && m5_device_cc_fast() >= 90);
+  const int min_r = is_hopper_f16 ? 8 : 16;
+  if (!cb || !cb->usable || R < min_r || (K & 31) != 0) return false;
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
   const bool is_capturing = (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess &&
                              cap_st != cudaStreamCaptureStatusNone);
@@ -10975,13 +10997,33 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
         M5CublasApi::COMPUTE_32F, -1 /* CUBLAS_GEMM_DEFAULT */);
     return st == 0;
   }
-  // Never capture resizable 16-bit dequant scratch (w_f16/x_f16) into a CUDA graph (prevents UAF on prefill resize).
-  if (is_capturing) return false;
+  const size_t need_x = static_cast<size_t>(R) * static_cast<size_t>(K);
+  // CUDA-Graph-safe direct FP16 cuBLAS using fixed non-resizable `cb->x_f16_graph` (zero cudaMalloc/UAF!).
+  if (is_capturing) {
+    if (w_type != static_cast<uint32_t>(GgmlType::F16) || cb->ws == nullptr ||
+        cb->x_f16_graph == nullptr || need_x > cb->x_graph_cap) {
+      return false;
+    }
+    m5_cublas_bind_stream_ws(cb, s);
+    const float alpha = 1.0f;
+    const float beta = add_to_y ? 1.0f : 0.0f;
+    const size_t total_x4 = static_cast<size_t>(R) * (K >> 2);
+    const int gx = static_cast<int>(std::min<size_t>((total_x4 + 255) >> 8, 65535));
+    m5_x_f32_to_f16_kernel<<<gx, 256, 0, s>>>(X, R, K, ld_x, cb->x_f16_graph);
+    const int st = g_cb_api.gemm_ex_fn(
+        cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
+        M, R, K, &alpha,
+        W, M5CublasApi::R_16F, K,
+        cb->x_f16_graph, M5CublasApi::R_16F, K,
+        &beta,
+        Y, M5CublasApi::R_32F, ld_y,
+        M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
+    return st == 0;
+  }
   if (!is_supported_m5_ggml_type(w_type)) {
     return false;
   }
 
-  const size_t need_x = static_cast<size_t>(R) * static_cast<size_t>(K);
   if (!cb->x_f16 || cb->x_cap < need_x) {
     if (cb->x_f16) {
       (void)cudaStreamSynchronize(s);
@@ -11352,6 +11394,11 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
 #endif
   const bool det = exact_mode || det_mode;
   const int dev_cc = m5_device_cc();
+  // Hopper sm_90a pre-dequantized / native FP16 direct cuBLAS Tensor Core GEMM (R >= 8, CUDA-Graph safe via x_f16_graph).
+  if (!det && dev_cc == 90 && R >= 8 && w_type == static_cast<uint32_t>(GgmlType::F16) &&
+      try_cublas_linear(cb, w_type, W, X, Y, R, M, K, ld_x, ld_y, add_to_y, s)) {
+    return;
+  }
   // Hopper sm_90a prefill (R >= VX_M5_HOPPER_Q8_CUBLAS_MIN_R, default 32): route Q8_0 to FP16 dequant + cuBLAS Hopper WGMMA
   // rather than Ampere 32x64 IMMA (eliminates 371 ms IMMA bottleneck on C=16 prompt TTFT at R=36..76!).
   if (!det && dev_cc == 90 && R >= m5_hopper_q8_cublas_min_r() && w_type == static_cast<uint32_t>(GgmlType::Q8_0) &&
@@ -11455,6 +11502,14 @@ void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, cons
     return;
   }
 #endif
+  // Hopper sm_90a direct FP16 dual-output cuBLAS WGMMA/HMMA (R >= 8, CUDA-Graph safe via x_f16_graph).
+  if (!det && m5_device_cc() == 90 && cb && cb->usable && R >= 8 &&
+      w_type == static_cast<uint32_t>(GgmlType::F16)) {
+    const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
+    if (split_m > 0) launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, det, q8_x_scratch, s);
+    if (m2 > 0) launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, det, q8_x_scratch, s);
+    return;
+  }
   // Hopper sm_90a prefill (R >= VX_M5_HOPPER_Q8_CUBLAS_MIN_R, default 32): route dual Q8_0 linear to Hopper cuBLAS WGMMA.
   if (!det && m5_device_cc() == 90 && cb && cb->usable && R >= m5_hopper_q8_cublas_min_r() &&
       w_type == static_cast<uint32_t>(GgmlType::Q8_0)) {

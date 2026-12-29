@@ -24,10 +24,14 @@ struct CublasCtx {
   size_t w_cap = 0;  // in 16-bit elements
   __half* x_f16 = nullptr;
   size_t x_cap = 0;  // in 16-bit elements (reused as __half or __nv_bfloat16)
+  __half* x_f16_graph = nullptr;
+  size_t x_graph_cap = 0;  // fixed non-resizable FP16 activation staging for CUDA-Graph-safe F16 cuBLAS
 };
 
 void cublas_init(CublasCtx& ctx, int dev, cudaStream_t s);
+void cublas_alloc_graph_x(CublasCtx& ctx, size_t elems);
 void cublas_destroy(CublasCtx& ctx);
+void launch_m5_deq_q8_0_to_f16(const void* W_q8, __half* dst_f16, int M, int K, cudaStream_t s);
 
 // ---- Dense Linear Projections (Q8_0, BF16, F16, F32 + all universal GGML quants) ----
 // Single source of truth for all GGML weight types natively supported by Mistral 5 CUDA linear & MoE kernels.

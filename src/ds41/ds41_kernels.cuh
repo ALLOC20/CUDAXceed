@@ -167,6 +167,12 @@ void launch_blockdiag_woa_q8p_sm70(const __half* o, const int8_t* wo_a_i8, const
 bool ds41_try_cublas_blockdiag_woa_f16(const __half* o, const __half* wo_a, __half* out,
                                        int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream);
 
+// Runtime dlopen("libcublas.so.12") FP16 Tensor-Core prefill GEMM for direct FP16 weights (M >= 32, zero dequant).
+bool ds41_try_cublas_linear_f16(const __half* A, const __half* W, __half* C,
+                                int M, int N, int K, cudaStream_t stream);
+bool ds41_try_cublas_linear_f16_to_f32(const __half* A, const __half* W, float* C,
+                                       int M, int N, int K, cudaStream_t stream);
+
 // Runtime dlopen("libcublas.so.12") FP16 Tensor-Core prefill GEMM for raw FP8 E4M3 + UE8M0 (32x32) (M > 16).
 bool ds41_try_cublas_linear_fp8(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
                                 __half* C, int M, int N, int K, cudaStream_t stream);
@@ -652,6 +658,42 @@ void launch_lamport_allreduce_f16_4_mhc_post_devflag(
 
 void launch_lamport_allreduce_f32_4_mhc_post_devflag(
     int my_rank, const float* local_src, uint4* const peer_buf[4],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {},
+    const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
+
+// Clean-Room MIT 128-bit Lamport Zero-Barrier Sentinel 2-GPU NVLink AllReduce (0-ULP IEEE-754 lossless):
+// Reuses existing 2-rank `d_ll8_buf` (3.75 MiB <= 5.0 MiB, ZERO extra VRAM!), single STG.E.128 / LDG.E.128 NVLink ops.
+void launch_lamport_init_2(uint4* buf, cudaStream_t stream);
+
+void launch_lamport_allreduce_f16_2_mhc_post(
+    int my_rank, const __half* local_src, uint4* const peer_buf[2],
+    int slot_idx, uint32_t flag_val,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint64_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
+
+void launch_lamport_allreduce_f32_2_mhc_post(
+    int my_rank, const float* local_src, uint4* const peer_buf[2],
+    int slot_idx, uint32_t flag_val,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {},
+    const uint64_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
+
+void launch_lamport_allreduce_f16_2_mhc_post_devflag(
+    int my_rank, const __half* local_src, uint4* const peer_buf[2],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
+
+void launch_lamport_allreduce_f32_2_mhc_post_devflag(
+    int my_rank, const float* local_src, uint4* const peer_buf[2],
     const uint32_t* d_flag_val, uint32_t flag_add,
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
